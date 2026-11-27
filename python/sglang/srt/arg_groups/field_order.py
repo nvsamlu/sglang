@@ -636,5 +636,6 @@ POSITIONAL_FIELD_ORDER = (
     "hicache_size_by_headroom",
     "pp_transport_backend",
     "enable_hicache_write_back_device_anchor_lookup",
+    "enable_hicache_exclusive_l3",
 )
 # fmt: on
