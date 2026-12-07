@@ -36,6 +36,7 @@ def _selector_accept(candidates, target_tokens, cutoff_verify_lens):
         _block_verification=False,
         _tp_sync=types.SimpleNamespace(sync=lambda site, tensor: tensor),
         _megakernel_bcast=None,
+        _split_accept_group=None,
         block_size=block,
     )
     worker._selector_sampling_accept = types.MethodType(
