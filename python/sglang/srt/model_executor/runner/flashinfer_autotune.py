@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS = frozenset()
 
 
-def get_flashinfer_autotune_skip_ops(model_runner: ModelRunner) -> set[str]:
+def get_flashinfer_autotune_skip_ops() -> set[str]:
     skip_ops = set(get_exec().kernel.flashinfer_autotune_skip_ops or ())
     skip_ops.update(FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS)
     return skip_ops
@@ -191,7 +191,7 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     model_key_parts.append("candidate_selection=v2_default")
     model_key_parts.append("dummy_tokens=varied")
     # A different skip policy must not reuse previously tuned tactics.
-    skip_ops = get_flashinfer_autotune_skip_ops(mr)
+    skip_ops = get_flashinfer_autotune_skip_ops()
     model_key_parts.append("skip_ops=" + ",".join(sorted(skip_ops)))
     if mr.is_draft_worker:
         model_key_parts.append(f"draft_quant={mr.model_config.quantization}")
@@ -332,7 +332,7 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
             megamoe_autotune_context,
         )
 
-        skip_ops = get_flashinfer_autotune_skip_ops(mr)
+        skip_ops = get_flashinfer_autotune_skip_ops()
         # autotune(cache=...) clears all file-loaded tactics on entry, which would drop
         # the target's tactics when the draft worker loads; load and save them by hand.
         tuner = AutoTuner.get()
@@ -473,6 +473,8 @@ def maybe_flashinfer_autotune_extend(
     if prefill_autotune is not None and mr.is_generation and not mr.is_draft_worker:
         with flashinfer_autotune_context(mr, run_lm_head=False):
             tuned = prefill_autotune(num_tokens, dtype=mr.dtype)
+        # Release the tuning buffers before graph capture measures free memory.
+        torch.cuda.empty_cache()
         if tuned:
             return
 
