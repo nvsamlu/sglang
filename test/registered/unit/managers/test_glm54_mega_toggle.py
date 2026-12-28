@@ -1,5 +1,5 @@
 """CPU checks of the GLM-5.4 mega-unit measurement switch (set_internal_state
-glm54_mega "FRONT,BACK"): idle only, sets both env flags, recaptures the target's
+glm54_mega = FRONT * 10 + BACK): idle only, sets both env flags, recaptures the target's
 decode / verify graphs once, rejects malformed values."""
 
 import os
@@ -60,24 +60,43 @@ class TestGlm54MegaToggle(CustomTestCase):
 
     def test_flip_and_back(self):
         scheduler = _Scheduler()
-        self.assertTrue(self._set(scheduler, "1,2"))
+        self.assertTrue(self._set(scheduler, 12))
         self.assertEqual(int(os.environ["SGLANG_GLM54_MEGA_FRONT"]), 1)
         self.assertEqual(int(os.environ["SGLANG_GLM54_MEGA_BACK"]), 2)
         self.assertEqual((scheduler.waits, scheduler.recaptures), (1, 1))
-        self.assertTrue(self._set(scheduler, "0,0"))
+        self.assertTrue(self._set(scheduler, 0))
         self.assertEqual(int(os.environ["SGLANG_GLM54_MEGA_FRONT"]), 0)
         self.assertEqual(int(os.environ["SGLANG_GLM54_MEGA_BACK"]), 0)
         self.assertEqual(scheduler.recaptures, 2)
+        self.assertTrue(self._set(scheduler, 10))
+        self.assertEqual(int(os.environ["SGLANG_GLM54_MEGA_FRONT"]), 1)
+        self.assertEqual(int(os.environ["SGLANG_GLM54_MEGA_BACK"]), 0)
+        self.assertTrue(self._set(scheduler, 2))
+        self.assertEqual(int(os.environ["SGLANG_GLM54_MEGA_FRONT"]), 0)
+        self.assertEqual(int(os.environ["SGLANG_GLM54_MEGA_BACK"]), 2)
+
+    def test_request_body_carries_the_code(self):
+        # /set_internal_state decodes its JSON body into SetInternalStateReq, whose
+        # values are numbers only: the integer code passes, a "1,2" string is refused
+        # there (HTTP 400) before any handler runs.
+        import pydantic
+
+        adapter = pydantic.TypeAdapter(SetInternalStateReq)
+        req = adapter.validate_json('{"server_args": {"glm54_mega": 12}}')
+        self.assertEqual(req.server_args["glm54_mega"], 12)
+        self.assertTrue(self._set(_Scheduler(), req.server_args["glm54_mega"]))
+        with self.assertRaises(pydantic.ValidationError):
+            adapter.validate_json('{"server_args": {"glm54_mega": "1,2"}}')
 
     def test_rejected_while_busy(self):
         scheduler = _Scheduler(idle=False)
-        self.assertFalse(self._set(scheduler, "1,2"))
+        self.assertFalse(self._set(scheduler, 12))
         self.assertEqual(scheduler.recaptures, 0)
         self.assertNotIn("SGLANG_GLM54_MEGA_FRONT", os.environ)
 
     def test_rejected_values(self):
         scheduler = _Scheduler()
-        for value in ("1", "2,0", "1,3", "a,b", 1, "1,2,0"):
+        for value in (3, 13, 20, -1, 100, True, 1.5, 12.0):
             with self.subTest(value=value):
                 self.assertFalse(self._set(scheduler, value))
         self.assertEqual(scheduler.recaptures, 0)

@@ -395,19 +395,23 @@ class SchedulerInternalStateController:
 
     @staticmethod
     def _parse_glm54_mega(value: Any):
-        parts = value.split(",") if isinstance(value, str) else []
-        if len(parts) != 2 or parts[0] not in ("0", "1") or parts[1] not in ("0", "1", "2"):
+        # SetInternalStateReq carries numbers only: the code is FRONT * 10 + BACK.
+        if isinstance(value, bool) or not isinstance(value, int):
             return None
-        return int(parts[0]), int(parts[1])
+        if value not in (0, 1, 2, 10, 11, 12):
+            return None
+        return value // 10, value % 10
 
     def _validate_glm54_mega(self, key: str, value: Any) -> None:
         """Measurement switch for paired same-server A/Bs of sgl-nvidia-mega's GLM-5.4
-        units: "FRONT,BACK" sets SGLANG_GLM54_MEGA_FRONT (0/1) and SGLANG_GLM54_MEGA_BACK
-        (0/1/2), then recaptures the target's decode / verify CUDA graphs, where the
-        bindings decide. Only on a fully idle scheduler."""
+        units: the integer code FRONT * 10 + BACK (0, 1, 2, 10, 11 or 12) sets
+        SGLANG_GLM54_MEGA_FRONT (0/1) and SGLANG_GLM54_MEGA_BACK (0/1/2), then recaptures
+        the target's decode / verify CUDA graphs, where the bindings decide. Only on a
+        fully idle scheduler."""
         if self._parse_glm54_mega(value) is None:
             raise UpdateRejected(
-                f'{key} must be "FRONT,BACK" with FRONT in 0/1 and BACK in 0/1/2.'
+                f"{key} must be the integer FRONT * 10 + BACK with FRONT in 0/1 and "
+                f"BACK in 0/1/2 (0, 1, 2, 10, 11, 12), got {value!r}."
             )
         if not self.scheduler.is_fully_idle():
             raise UpdateRejected(
