@@ -315,9 +315,30 @@ class L2TransferEngine:
                     None,
                 )
             if bcast_anchor is not None and bcast_anchor.device_indices.numel() > 0:
-                bcast_prepared = broadcaster.prepare_broadcast(
-                    bcast_anchor.device_indices, stream
+                bcast_indices = bcast_anchor.device_indices
+                raw_anchor = next(
+                    raw
+                    for raw, t in zip(raw_transfers, transfers)
+                    if t is bcast_anchor
                 )
+                page_size = broadcaster.device_pool.page_size
+                if (
+                    page_size > 1
+                    and raw_anchor.device_indices.numel()
+                    == bcast_indices.numel() * page_size
+                ):
+                    # Page-row backends (direct_kernel) hand the host pool
+                    # page ids of whole-page token slots; the broadcast moves
+                    # token rows, so expand back to physical token slots.
+                    bcast_indices = (
+                        bcast_indices.to(torch.int64).unsqueeze(1) * page_size
+                        + torch.arange(
+                            page_size,
+                            dtype=torch.int64,
+                            device=bcast_indices.device,
+                        )
+                    ).reshape(-1)
+                bcast_prepared = broadcaster.prepare_broadcast(bcast_indices, stream)
                 for transfer in transfers:
                     is_idx = isinstance(transfer.host_pool, DSAIndexerPoolHost)
                     if transfer.is_draft:
