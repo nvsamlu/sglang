@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch, sentinel
 
 import zmq
 
-from sglang.srt.managers.io_struct import sock_recv
+from sglang.srt.managers import io_struct
 from sglang.srt.managers.scheduler_components import kv_events_publisher as module
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -82,7 +82,8 @@ class TestKvMetricsBackpressure(unittest.TestCase):
             self.assertEqual(receiver.recv(), b"queued")
         self.assertTrue(self.sender.poll(1000, zmq.POLLOUT))
         self.publisher.emit_kv_metrics()
-        metrics = sock_recv(receiver)
+        # Dynamo's DynamoSglangPublisher reads this socket with recv_pyobj.
+        metrics = receiver.recv_pyobj()
         self.assertIsInstance(metrics, module.KvMetrics)
         self.assertEqual(metrics.request_active_slots, 2)
         self.assertEqual(metrics.kv_active_blocks, 256)
@@ -102,6 +103,18 @@ class TestKvMetricsBackpressure(unittest.TestCase):
         self.publisher.kv_event_publisher.snapshot_stats.return_value = None
         self.publisher.emit_kv_metrics()
         observe.assert_called_once()
+
+    def test_pickled_for_dynamo_under_multimodal_ipc(self):
+        # Multimodal models (e.g. glm_loop's vision tower) switch sock_send to
+        # MessagePack; the metrics socket must still carry a pickle for Dynamo.
+        receiver = self.receiver()
+        with patch.object(io_struct, "uses_multimodal_ipc", return_value=True):
+            self.publisher.emit_kv_metrics()
+        metrics = receiver.recv_pyobj()
+        self.assertIsInstance(metrics, module.KvMetrics)
+        self.assertEqual(metrics.request_total_slots, 16)
+        self.assertEqual(metrics.num_requests_waiting, 3)
+        self.assertEqual(metrics.gpu_cache_usage_perc, 0.25)
 
 
 if __name__ == "__main__":

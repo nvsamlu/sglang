@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import pickle
 import time
 from dataclasses import dataclass
 from typing import (
@@ -22,7 +23,7 @@ from sglang.srt.disaggregation.kv_events import (
     is_kv_publisher_rank,
     select_kv_publisher_dp_rank,
 )
-from sglang.srt.managers.io_struct import hook_custom_types, sock_send
+from sglang.srt.managers.io_struct import hook_custom_types
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import is_unreachable_host
 
@@ -164,8 +165,12 @@ class SchedulerKvEventsPublisher:
             # Auxiliary telemetry must not stall the scheduler when the receiver
             # is unavailable or cannot keep up. KV events use a separate publisher.
             try:
-                sock_send(
-                    self.send_metrics_from_scheduler, kv_metrics, flags=zmq.NOBLOCK
+                # Pickle on this socket whatever the IPC mode: its only reader is
+                # an external consumer (Dynamo's publisher, recv_pyobj). Multimodal
+                # models switch sock_send to MessagePack (#58838), which Dynamo
+                # cannot decode ("UnpicklingError: invalid load key, '\\x99'").
+                self.send_metrics_from_scheduler.send_pyobj(
+                    kv_metrics, flags=zmq.NOBLOCK, protocol=pickle.HIGHEST_PROTOCOL
                 )
             except zmq.Again:
                 if not self.metrics_drop_warned:
