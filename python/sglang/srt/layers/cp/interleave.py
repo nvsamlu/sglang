@@ -752,6 +752,7 @@ def indexer_with_cp_kv(
             bcg_indexer_with_kv,
             bcg_indexer_with_kv_prologued,
         )
+        from sglang.srt.model_executor.forward_context import get_attn_backend
 
         output = torch.empty(
             (x.shape[0], indexer.topk_output_width), dtype=torch.int32, device=x.device
@@ -759,6 +760,11 @@ def indexer_with_cp_kv(
         kv_output = kv_local.new_empty(
             (forward_batch.extend_num_tokens, kv_local.shape[-1])
         )
+        # The HiCache load waits of the attention layers captured after this
+        # break (SGLANG_DSA_CP_ATTN_IN_GRAPH), made by this break at replay.
+        attn_backend = get_attn_backend().resolve(forward_batch.forward_mode)
+        open_waits = getattr(attn_backend, "open_cp_graph_layer_waits", None)
+        layer_waits = open_waits() if open_waits is not None else None
         applies = getattr(indexer, "cp_graph_prologue_applies", None)
         if applies is not None and applies(forward_batch):
             # Captured: the context-free indexer prologue on the padded rows.
@@ -766,11 +772,28 @@ def indexer_with_cp_kv(
                 x, q_lora, positions, forward_batch
             )
             bcg_indexer_with_kv_prologued(
-                indexer, x, q_fp8, weights, key, output, layer_id, kv_local, kv_output
+                indexer,
+                x,
+                q_fp8,
+                weights,
+                key,
+                output,
+                layer_id,
+                kv_local,
+                kv_output,
+                layer_waits,
             )
         else:
             bcg_indexer_with_kv(
-                indexer, x, q_lora, positions, output, layer_id, kv_local, kv_output
+                indexer,
+                x,
+                q_lora,
+                positions,
+                output,
+                layer_id,
+                kv_local,
+                kv_output,
+                layer_waits,
             )
         return output, kv_output
     return run_indexer_with_kv_gather(

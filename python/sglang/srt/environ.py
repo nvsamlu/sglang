@@ -2904,6 +2904,11 @@ class Envs:
     # projection, k norm, RoPE, Hadamard, q quant, head gate) runs inside the captured
     # segment; only the index-K gather/store and the ragged top-k stay in the eager break.
     SGLANG_DSA_CP_INDEXER_PROLOGUE_IN_GRAPH = EnvBool(True)
+    # Interleave-CP breakable-graph prefill: single-bank Prims-TS sparse attention
+    # (store, fp8 query, sparse MLA) runs inside the captured segment on the padded
+    # rows, reading per-row lengths from a static buffer init_forward_metadata
+    # refills; HiCache layer waits move to the preceding indexer break.
+    SGLANG_DSA_CP_ATTN_IN_GRAPH = EnvBool(True)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)

@@ -25,15 +25,39 @@ from sglang.srt.runtime_context import get_parallel
 
 
 def _indexer_with_kv(
-    indexer, x, q_lora, positions, output, layer_id, kv_local, kv_output
+    indexer,
+    x,
+    q_lora,
+    positions,
+    output,
+    layer_id,
+    kv_local,
+    kv_output,
+    layer_waits=None,
 ):
     _cp_indexer_break(
-        indexer, x, (q_lora, positions), output, layer_id, kv_local, kv_output
+        indexer,
+        x,
+        (q_lora, positions),
+        output,
+        layer_id,
+        kv_local,
+        kv_output,
+        layer_waits=layer_waits,
     )
 
 
 def _indexer_with_kv_prologued(
-    indexer, x, q_fp8, weights, key, output, layer_id, kv_local, kv_output
+    indexer,
+    x,
+    q_fp8,
+    weights,
+    key,
+    output,
+    layer_id,
+    kv_local,
+    kv_output,
+    layer_waits=None,
 ):
     # q_fp8 / weights / key come from the captured Indexer.cp_graph_prologue.
     _cp_indexer_break(
@@ -45,11 +69,20 @@ def _indexer_with_kv_prologued(
         kv_local,
         kv_output,
         prologued=True,
+        layer_waits=layer_waits,
     )
 
 
 def _cp_indexer_break(
-    indexer, x, rows, output, layer_id, kv_local, kv_output, prologued=False
+    indexer,
+    x,
+    rows,
+    output,
+    layer_id,
+    kv_local,
+    kv_output,
+    prologued=False,
+    layer_waits=None,
 ):
     # Resolve counts, prefix-cache state and destinations on every replay.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
@@ -99,6 +132,10 @@ def _cp_indexer_break(
     kv_output[kv_rows:].zero_()
     output[:logical].copy_(topk[:logical])
     output[logical:].fill_(-1)
+    if layer_waits is not None:
+        # HiCache loads of the attention layers captured after this break
+        # (backend.CPGraphLayerWaits): the next segments wait on them here.
+        layer_waits.wait()
 
 
 bcg_indexer_with_kv = eager_on_graph(True)(_indexer_with_kv)

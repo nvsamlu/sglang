@@ -489,6 +489,33 @@ def _restore_live_rows(output: torch.Tensor, plan: Optional[_RowPlan]) -> torch.
     return output
 
 
+class CPGraphLayerWaits:
+    """HiCache layer-wise load waits of the attention layers a breakable capture
+    put inside its graph segments (SGLANG_DSA_CP_ATTN_IN_GRAPH).
+
+    A captured read skips the Python wait an eager read makes, so the eager
+    break that opened this record (the interleave CP indexer break before them)
+    makes the waits at replay: its stream then holds every later segment until
+    those layers' loads land. The record keeps its identity through capture
+    (not a tensor, tuple or list), so the layers noted after the break was
+    recorded reach its replay."""
+
+    __slots__ = ("kv_layers", "recorder", "layer_ids")
+
+    def __init__(self, kv_layers, recorder):
+        self.kv_layers = kv_layers
+        self.recorder = recorder
+        self.layer_ids: list[int] = []
+
+    def note(self, layer_id: int) -> None:
+        if layer_id not in self.layer_ids:
+            self.layer_ids.append(layer_id)
+
+    def wait(self) -> None:
+        for layer_id in self.layer_ids:
+            self.kv_layers.read(layer_id)
+
+
 def _in_place_attn_out(
     attn_output: Optional[torch.Tensor], *, rows: int, heads: int, head_dim: int
 ) -> Optional[torch.Tensor]:
@@ -1315,6 +1342,23 @@ class DeepseekSparseAttnBackend(
         self._is_blackwell = is_blackwell
 
         self._arange_buf = torch.arange(16384, device=self.device, dtype=torch.int32)
+
+        # Interleave-CP BCG prefill attention captured in the graph segment
+        # (SGLANG_DSA_CP_ATTN_IN_GRAPH): the per-row lengths at an address every
+        # replay refills, sized once before any capture reads it.
+        schedule = get_schedule()
+        self._cp_graph_capacity = max(
+            16384,
+            int(schedule.chunked_prefill_size or 0),
+            int(schedule.max_prefill_tokens or 0),
+        )
+        self._cp_graph_lengths: Optional[torch.Tensor] = None
+        self._cp_graph_filled = 0
+        self._cp_graph_ready = False
+        self._cp_graph_attn = False
+        self._cp_graph_logged = False
+        self._cp_graph_refusals: set = set()
+        self._cp_graph_waits: Optional[CPGraphLayerWaits] = None
 
         # GLM LoopLM: the causal window offsets of a later-cycle slot, built
         # once so decode CUDA graph capture and replay read the same buffer.
@@ -2586,6 +2630,201 @@ class DeepseekSparseAttnBackend(
         )
         self.forward_metadata = metadata
         self.init_kernel_metadata(forward_batch)
+        self._refresh_cp_graph_attention(forward_batch)
+
+    # ---- Interleave-CP BCG prefill attention inside the graph segment ----
+
+    def _refresh_cp_graph_attention(self, forward_batch: ForwardBatch) -> None:
+        """Copy this forward's per-row sparse lengths into the static buffer a
+        captured CP prefill attention reads. Runs eagerly before each capture's
+        warmups (outside the breakable context) and before every replay (DSA
+        plans no captured metadata); an eager CP prefill pays one small copy."""
+        self._cp_graph_waits = None
+        self._cp_graph_ready = False
+        if not (
+            envs.SGLANG_DSA_CP_ATTN_IN_GRAPH.get()
+            and self._prims_ts is not None
+            and dsa_use_prefill_cp(forward_batch)
+        ):
+            return
+        lengths = self.forward_metadata.dsa_cache_seqlens_int32
+        if lengths is None or lengths.ndim != 1:
+            return
+        rows = lengths.shape[0]
+        if rows > self._cp_graph_capacity:
+            return
+        buf = self._cp_graph_lengths
+        if buf is None:
+            # Allocated once, never resized: captured graphs keep its address.
+            buf = torch.zeros(
+                self._cp_graph_capacity, dtype=torch.int32, device=self.device
+            )
+            self._cp_graph_lengths = buf
+        buf[:rows].copy_(lengths)
+        if self._cp_graph_filled > rows:
+            # Padded query rows select nothing: zero length, zero output.
+            buf[rows : self._cp_graph_filled].zero_()
+        self._cp_graph_filled = rows
+        self._cp_graph_ready = True
+
+    def open_cp_graph_layer_waits(self) -> Optional[CPGraphLayerWaits]:
+        """Called by the interleave CP indexer break: the record the captured
+        attention layers after it note their layers in, which that break waits
+        for at replay. None when no attention can go inside the graph."""
+        if not self._cp_graph_ready:
+            return None
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            get_breakable_capture_recorder,
+        )
+
+        waits = CPGraphLayerWaits(self.kv_layers, get_breakable_capture_recorder())
+        self._cp_graph_waits = waits
+        return waits
+
+    def cp_graph_attention_applies(
+        self,
+        layer: RadixAttention,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        kwargs: dict,
+        key_value_num_tokens: Optional[int] = None,
+    ) -> bool:
+        """Whether RadixAttention may run this interleave-CP prefill attention
+        inside the captured segment instead of an eager break: a single-bank
+        Prims-TS layer on the raw FP8 pool, fused top-k, no DCP / HiSparse, a
+        query with no fused RoPE, and a load-wait record opened by an indexer
+        break of this same capture."""
+        reason = self._cp_graph_attention_refusal(
+            layer, q, k, forward_batch, kwargs, key_value_num_tokens
+        )
+        if reason is None:
+            return True
+        if (
+            reason not in self._cp_graph_refusals
+            and torch.cuda.is_current_stream_capturing()
+            and dsa_use_prefill_cp(forward_batch)
+        ):
+            # Once per reason: which captured layers stay eager breaks, and why.
+            self._cp_graph_refusals.add(reason)
+            logger.info(
+                "DSA interleave-CP prefill: layer %d attention stays an eager "
+                "break (%s)",
+                layer.layer_id,
+                reason,
+            )
+        return False
+
+    def _cp_graph_attention_refusal(
+        self, layer, q, k, forward_batch, kwargs, key_value_num_tokens
+    ) -> Optional[str]:
+        """None when the in-graph path applies, else every reason it does not
+        (runs only in warmups and captures: replays skip the model's Python)."""
+        if not self._cp_graph_ready:
+            return "no static lengths this forward"
+        reasons = []
+        waits = self._cp_graph_waits
+        if waits is None:
+            reasons.append("no indexer break opened a load-wait record")
+        else:
+            from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+                get_breakable_capture_recorder,
+            )
+
+            if waits.recorder is not get_breakable_capture_recorder():
+                reasons.append("load-wait record from another capture")
+        checks = (
+            (key_value_num_tokens is None, "key_value_num_tokens"),
+            (not self.use_mha, "MHA"),
+            (self.use_fused_topk, "unfused top-k"),
+            (self.kv_cache_dtype == torch.float8_e4m3fn, "KV dtype"),
+            (self.attn_dcp_size == 1 and not self.dsa_shards_index_k, "DCP"),
+            (self.hisparse_coordinator is None, "HiSparse"),
+            (self._kv_shard_pool is None, "KV shard pool"),
+            (layer.loop_prefix_layer_id is None, "dual bank"),
+            (layer.v_head_dim == self.kv_lora_rank, "v_head_dim"),
+            (
+                getattr(layer, "out_dtype", None) in (None, torch.bfloat16),
+                "out dtype",
+            ),
+            (not layer.is_cross_attention, "cross attention"),
+            (
+                forward_batch.forward_mode.is_extend()
+                and not forward_batch.forward_mode.is_target_verify()
+                and not forward_batch.forward_mode.is_draft_extend_v2(),
+                "forward mode",
+            ),
+            (dsa_use_prefill_cp(forward_batch), "not CP prefill"),
+            (not forward_batch.mha_return_lse, "LSE"),
+        )
+        reasons.extend(why for ok, why in checks if not ok)
+        for name in (
+            "cos_sin_cache",
+            "loop_mrope",
+            "attn_sink",
+            "llama_4_scaling",
+            "return_lse",
+            "idx_q",
+            "head_cls",
+        ):
+            if kwargs.get(name) is not None and kwargs.get(name) is not False:
+                reasons.append(name)
+        topk_indices = kwargs.get("topk_indices")
+        rows = q.shape[0]
+        if topk_indices is None or topk_indices.ndim != 2:
+            reasons.append("no top-k")
+        elif topk_indices.shape[0] != rows:
+            reasons.append(f"top-k rows {topk_indices.shape[0]} vs q rows {rows}")
+        if rows > self._cp_graph_capacity:
+            reasons.append("rows over capacity")
+        out_cache_loc = forward_batch.out_cache_loc
+        if k is not None and (
+            out_cache_loc is None or k.shape[0] != out_cache_loc.shape[0]
+        ):
+            reasons.append(
+                f"K rows {k.shape[0]} vs out_cache_loc "
+                f"{None if out_cache_loc is None else out_cache_loc.shape[0]}"
+            )
+        if dsa_loop._in_window_pool(self, layer):
+            reasons.append("window sub-pool")
+        if topk_indices is not None:
+            impl = self._resolve_kpool_tail_backend(
+                topk_indices, self.dsa_prefill_impl
+            )
+            if impl != "prims_ts":
+                reasons.append(f"prefill impl {impl}")
+        return ", ".join(reasons) if reasons else None
+
+    def forward_cp_graph_attention(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ) -> torch.Tensor:
+        """The interleave-CP prefill attention on the graph's padded rows: K
+        rows store at the bucket's out_cache_loc (its zero tail is the reserved
+        slot 0), lengths come from the static buffer (zero on padded rows, which
+        come back zero). Returns [rows, heads, kv_lora_rank]."""
+        self._cp_graph_waits.note(layer.layer_id)
+        if not self._cp_graph_logged and torch.cuda.is_current_stream_capturing():
+            self._cp_graph_logged = True
+            logger.info(
+                "DSA interleave-CP prefill: Prims-TS attention captured in the "
+                "graph segment (first layer %d, %d rows)",
+                layer.layer_id,
+                q.shape[0],
+            )
+        self._cp_graph_attn = True
+        try:
+            return self.forward(
+                q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+            )
+        finally:
+            self._cp_graph_attn = False
 
     def init_dcp_prefill_crossover(
         self, *, route: DcpOwnedRoute, partial_dtype: torch.dtype
@@ -3490,7 +3729,12 @@ class DeepseekSparseAttnBackend(
                 v,
                 layer,
                 forward_batch,
-                metadata.dsa_cache_seqlens_int32,
+                (
+                    # The captured CP prefill attention reads the static copy.
+                    self._cp_graph_lengths[: q.shape[0]]
+                    if self._cp_graph_attn
+                    else metadata.dsa_cache_seqlens_int32
+                ),
                 save_kv_cache,
                 q_rope,
                 k_rope,
@@ -6020,7 +6264,16 @@ class DeepseekSparseAttnBackend(
             assert k is not None and k_rope is not None, (
                 "For populating trtllm_mla kv cache, both k_nope and k_rope should be not None."
             )
-            if cp_store_cache_loc is None and dsa_use_prefill_cp(forward_batch):
+            if self._cp_graph_attn:
+                # Captured CP prefill attention: every gathered bucket row goes
+                # to the static out_cache_loc, whose padded tail is the reserved
+                # slot 0 (the padded K rows are the gather's zeroed tail).
+                assert k.shape[0] == forward_batch.out_cache_loc.shape[0], (
+                    f"CP graph attention: {k.shape[0]} K rows, "
+                    f"{forward_batch.out_cache_loc.shape[0]} out_cache_loc rows"
+                )
+                cp_store_cache_loc = forward_batch.out_cache_loc
+            elif cp_store_cache_loc is None and dsa_use_prefill_cp(forward_batch):
                 # NoPE layers skip the fused RoPE branch above; slice off any
                 # Interleave BCG padding rows before storing MLA KV.
                 n_store = cp_live_store_rows(forward_batch, k.shape[0], "MLA KV")
@@ -6042,7 +6295,13 @@ class DeepseekSparseAttnBackend(
                 k_rope,
             )
 
-        k_cache = self.kv_layers.read(layer.layer_id).key()
+        k_cache = (
+            # A captured read: the indexer break before it waits at replay
+            # (CPGraphLayerWaits).
+            self.kv_layers.layer(layer.layer_id).key()
+            if self._cp_graph_attn
+            else self.kv_layers.read(layer.layer_id).key()
+        )
         # A DCP gather builds fresh rows per forward; only the pool's own
         # per-layer view is stable enough to memoize.
         k_cache_is_pool_view = True

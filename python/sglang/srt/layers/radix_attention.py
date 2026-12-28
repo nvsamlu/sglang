@@ -74,6 +74,22 @@ def init_tp_attention_heads(
     layer.num_kv_heads = max(1, layer.total_num_kv_heads // tp_size)
 
 
+_NO_CP_GRAPH_ATTENTION_NOTED: set = set()
+
+
+def _note_no_cp_graph_attention(backend) -> None:
+    name = type(backend).__name__
+    if name not in _NO_CP_GRAPH_ATTENTION_NOTED:
+        _NO_CP_GRAPH_ATTENTION_NOTED.add(name)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "Prefill graph attention through %s stays an eager break "
+            "(no in-graph CP attention)",
+            name,
+        )
+
+
 def _note_attention_break(layer: RadixAttention, *_args, **_kwargs) -> None:
     note_prefill_attention_break(layer, get_forward_batch())
 
@@ -243,6 +259,21 @@ class RadixAttention(nn.Module):
             and forward_batch.forward_mode.is_extend()
             and (breakable_cg or full_cg)
         )
+        if use_eager_attention and breakable_cg:
+            backend = get_attn_backend().resolve(forward_batch.forward_mode)
+            in_graph = getattr(backend, "cp_graph_attention_applies", None)
+            if in_graph is None:
+                _note_no_cp_graph_attention(backend)
+            elif in_graph(
+                self, q, k, forward_batch, kwargs, key_value_num_tokens
+            ):
+                # Interleave-CP DSA prefill: captured in this graph segment on
+                # the padded rows (SGLANG_DSA_CP_ATTN_IN_GRAPH); padded rows
+                # read zero lengths and come back zero, as the break zeroes them.
+                out = backend.forward_cp_graph_attention(
+                    q, k, v, self, forward_batch, save_kv_cache, **kwargs
+                )
+                return out.view(q.shape[0], self.tp_q_head_num * self.v_head_dim)
         if use_eager_attention:
             # `head_cls` identifies DASH: its 2D router inputs return one
             # tensor, unlike MiniMax-M3's 3D dual-output path.
