@@ -629,5 +629,6 @@ POSITIONAL_FIELD_ORDER = (
     "pp_stage_cp_sizes",
     "pp_stage_ep_sizes",
     "pp_stage_cp_min_tokens",
+    "speculative_use_chain_top_p_sampling",
 )
 # fmt: on
