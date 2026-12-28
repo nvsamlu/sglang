@@ -138,6 +138,8 @@ class _StagedL2Engine:
     def __init__(self, counter):
         self._counter = counter
         self._loads = []
+        # The layer-striped host dedup's H2D context yields it (unused here).
+        self.host_to_device_stream = None
 
     def submit_device_to_host(self, transfers):
         return TransferCompletion(_FakeEvent(), _FakeEvent(), False)
@@ -2013,6 +2015,7 @@ class _ExclusiveL3Suite:
         self.writes.assert_not_called()
         # Writes start; each landed write releases its node's pin.
         self.tracker.start_used_tokens = 0
+        self.tracker.reserve_tokens = self.tracker.host_tokens
         self._settle_writes()
         self.assertEqual(self._written_nodes(nodes), nodes[:2])
         self.assertEqual(list(self._pins()), [])
