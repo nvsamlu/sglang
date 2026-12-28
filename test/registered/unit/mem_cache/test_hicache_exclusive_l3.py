@@ -1942,6 +1942,41 @@ class _ExclusiveL3Suite:
         self.assertIsNone(self.cache._exclusive_l3)
         self.assertEqual(self.engine.pending_copies, 0)
 
+    def test_wide_fence_covers_overlap_and_non_disaggregated(self):
+        """SGLANG_HICACHE_EXCLUSIVE_L3_WIDE_FENCE: the eviction fence also takes
+        overlap scheduling and a non-disaggregated server (never decode), and an
+        L3 write still reads host pages only after every fenced copy landed."""
+        waits = self._build_fenced_prefill()
+        self.cc.forward_on_fence_stream = True
+        self.assertFalse(self.cache._can_fence_write_back_on_streams())
+        self.enterContext(envs.SGLANG_HICACHE_EXCLUSIVE_L3_WIDE_FENCE.override(True))
+        self.assertTrue(self.cache._can_fence_write_back_on_streams())
+        with get_disagg().override(disaggregation_mode="null"):
+            self.assertTrue(self.cache._can_fence_write_back_on_streams())
+        with get_disagg().override(disaggregation_mode="decode"):
+            self.assertFalse(self.cache._can_fence_write_back_on_streams())
+
+        nodes = self._insert_seqs(_DEVICE_SEQS + 2)
+        self.assertEqual(self.engine.pending_copies, 2)
+        fenced = [ack.finish_event for ack in self.cache._fenced_write_acks]
+        self.assertEqual(len(fenced), 2)
+        # Overlap: the forward runs on the fence stream, which waits on each copy.
+        self.assertEqual(
+            sorted(id(event) for stream, event in waits if stream == "forward"),
+            sorted(id(e) for e in fenced),
+        )
+        pending_at_write = []
+        write_storage = self.writes.side_effect
+
+        def write_after_the_copies(*args, **kwargs):
+            pending_at_write.append(self.engine.pending_copies)
+            return write_storage(*args, **kwargs)
+
+        self.writes.side_effect = write_after_the_copies
+        self._settle_writes()
+        self.assertEqual(self._written_nodes(nodes), nodes[:2])
+        self.assertEqual(pending_at_write, [0, 0])
+
     def test_reclaiming_a_device_duplicate_counts_no_loss(self):
         self._build(watermark=1.0)
         nodes = self._insert_seqs(_DEVICE_SEQS + 1)

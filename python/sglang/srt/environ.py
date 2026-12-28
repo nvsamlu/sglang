@@ -1110,6 +1110,14 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    # Exclusive L3: also fence write-back eviction copies on the streams (instead of
+    # a host wait) under overlap scheduling, outside PD prefill (never decode) and
+    # with window (SWA) tree components; upstream #56676 fences only PD prefill
+    # without overlap and full-attention KV. Off: upstream scope.
+    SGLANG_HICACHE_EXCLUSIVE_L3_WIDE_FENCE = EnvBool(False)
+    # Log a breakdown of write-back eviction host time (fence / host wait / evict)
+    # on TP rank 0 every N seconds; 0 disables.
+    SGLANG_HICACHE_EVICT_TRACE_S = EnvFloat(0.0)
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)

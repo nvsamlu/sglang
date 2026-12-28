@@ -309,6 +309,36 @@ class _OngoingPrefetch(NamedTuple):
     rotation_base: Optional[int] = None
 
 
+class _EvictTrace:
+    """SGLANG_HICACHE_EVICT_TRACE_S: write-back eviction host time by section,
+    logged on TP rank 0 every ``period_s`` seconds (cumulative)."""
+
+    def __init__(self, period_s: float, describe: Callable[[], str]):
+        self.period_s = period_s
+        self.describe = describe
+        self.calls: dict[str, int] = {}
+        self.seconds: dict[str, float] = {}
+        self.evicted_tokens = 0
+        self.last_log = time.perf_counter()
+
+    def add(self, name: str, seconds: float, tokens: int = 0) -> None:
+        self.calls[name] = self.calls.get(name, 0) + 1
+        self.seconds[name] = self.seconds.get(name, 0.0) + seconds
+        self.evicted_tokens += tokens
+        now = time.perf_counter()
+        if now - self.last_log >= self.period_s:
+            self.last_log = now
+            parts = " ".join(
+                f"{k}={self.seconds[k]:.3f}s/{self.calls[k]}" for k in sorted(self.calls)
+            )
+            logger.info(
+                "hicache evict trace: %s evicted_tokens=%d %s",
+                parts,
+                self.evicted_tokens,
+                self.describe(),
+            )
+
+
 class UnifiedRadixCache(BasePrefixCache):
     @property
     def supports_media_prefix(self):
@@ -360,6 +390,7 @@ class UnifiedRadixCache(BasePrefixCache):
     _exclusive_l3: Optional[exclusive_l3.ExclusiveL3Tracker] = None
     # Whether this rank logs the exclusive L3 summary (TP rank 0 of its stage).
     _exclusive_l3_reports: bool = False
+    _evict_trace: Optional["_EvictTrace"] = None
     # Exclusive L3 move on reload (--enable-hicache-exclusive-l3-move-on-reload)
     # and its reloads waiting for their L3 copy's removal, oldest first.
     _l3_moves_on_reload: bool = False
@@ -908,6 +939,19 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         if get_memory().enable_hicache_exclusive_l3:
             self._init_exclusive_l3()
+        trace_s = envs.SGLANG_HICACHE_EVICT_TRACE_S.get()
+        if trace_s and (
+            self.tp_world_size == 1 or torch.distributed.get_rank(group=self.tp_group) == 0
+        ):
+            self._evict_trace = _EvictTrace(
+                trace_s,
+                lambda: (
+                    f"fence_ok={self._can_fence_write_back_on_streams()} "
+                    f"storage={self.enable_storage} "
+                    f"exclusive_l3={self._exclusive_l3 is not None} "
+                    f"overlap={self.cache_controller.forward_on_fence_stream}"
+                ),
+            )
         if get_memory().enable_hicache_exclusive_l3_move_on_reload:
             self._init_l3_move_on_reload()
         if get_memory().enable_hicache_l3_settle_miss_at_pp0:
@@ -1531,6 +1575,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Report full-layer tokens only
         self.update_eviction_metrics(tracker[BASE_COMPONENT_TYPE], start_time)
+        if self._evict_trace is not None:
+            self._evict_trace.add(
+                "evict", time.perf_counter() - start_time, tracker[BASE_COMPONENT_TYPE]
+            )
         return EvictResult(
             num_tokens_evicted=tracker[BASE_COMPONENT_TYPE],
             mamba_num_evicted=tracker.get(self.slot_id(TREE_STATE), 0),
@@ -5919,9 +5967,21 @@ class UnifiedRadixCache(BasePrefixCache):
         # fenced copies (storage write, prefetch hand-off, reset); other storage
         # modes write on the copy's ack. Checked only for PD prefill without
         # overlap scheduling and full-attention KV.
+        if self._exclusive_l3 is None:
+            return False
+        if envs.SGLANG_HICACHE_EXCLUSIVE_L3_WIDE_FENCE.get():
+            # The three storage hand-offs wait on the host for every fenced copy,
+            # whatever stream the forward runs on and whichever pool the copy
+            # wrote, so the L2 fence's own conditions (overlap included; never
+            # decode, checked by the caller) carry over. Window (SWA) components
+            # back up through the same queued copies; state (Mamba) slots do not.
+            window = set(self.window_slots())
+            return all(
+                ct == BASE_COMPONENT_TYPE or ct in window
+                for ct in self.tree_components
+            )
         return (
-            self._exclusive_l3 is not None
-            and get_disagg().disaggregation_mode == "prefill"
+            get_disagg().disaggregation_mode == "prefill"
             and not self.cache_controller.forward_on_fence_stream
             and all(ct == BASE_COMPONENT_TYPE for ct in self.tree_components)
         )
@@ -5930,6 +5990,7 @@ class UnifiedRadixCache(BasePrefixCache):
         """Submit queued write-backs and order the forward stream (and through it
         the load stream) behind them instead of blocking the host on the copies."""
         cc = self.cache_controller
+        t0 = time.perf_counter() if self._evict_trace is not None else 0.0
         cc.start_writing()
         # Without overlap the forward and state copies run on the current stream.
         # Frees that act at once take effect on the current stream too.
@@ -5950,6 +6011,8 @@ class UnifiedRadixCache(BasePrefixCache):
         cc.ack_write_queue.clear()
         assert len(self.ongoing_write_through) == 0
         self._log_fenced_write_acks()
+        if self._evict_trace is not None:
+            self._evict_trace.add("fence", time.perf_counter() - t0)
 
     def _log_fenced_write_acks(self) -> None:
         acks = self._fenced_write_acks
@@ -5960,10 +6023,13 @@ class UnifiedRadixCache(BasePrefixCache):
         """Wait for the stream-fenced write-back copies, which
         ongoing_write_through no longer tracks."""
         acks = self._fenced_write_acks
+        t0 = time.perf_counter() if self._evict_trace is not None and acks else None
         while acks:
             ack = acks.popleft()
             ack.finish_event.synchronize()
             self._log_write_ack_metrics(ack)
+        if t0 is not None:
+            self._evict_trace.add("wait_fenced", time.perf_counter() - t0)
 
     def writing_check(
         self, write_back: bool = False, finish_count: Optional[int] = None
@@ -5977,6 +6043,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if write_back:
             # Blocking: submit what is still queued, then wait for every ack.
+            t0 = (
+                time.perf_counter()
+                if self._evict_trace is not None
+                and (self.ongoing_write_through or self.queued_backups)
+                else None
+            )
             if self.queued_backups:
                 self._drain_queued_backups()
             cc.start_writing()
@@ -5989,6 +6061,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     self._log_write_ack_metrics(ack)
                 cc.ack_write_queue.clear()
                 assert len(self.ongoing_write_through) == 0
+            if t0 is not None:
+                self._evict_trace.add("host_wait", time.perf_counter() - t0)
             return
 
         if finish_count is None:
