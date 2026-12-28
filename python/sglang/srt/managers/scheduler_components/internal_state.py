@@ -258,6 +258,9 @@ class SchedulerInternalStateController:
             "dspark_clear_info_records": _UpdateHandler(
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
             ),
+            "simulate_acc_len": _UpdateHandler(
+                self._validate_simulate_acc_len, self._apply_simulate_acc_len
+            ),
         }
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
@@ -322,6 +325,70 @@ class SchedulerInternalStateController:
             metrics_reporter.spec_total_num_forward_ct
         ) = 0
         return {key: value}
+
+    def _validate_simulate_acc_len(self, key: str, value: Any) -> None:
+        """Measurement switch between forced (synthetic) acceptance at a given
+        mean length and real verification, without a restart. EAGLE-family
+        workers only: they read the forced length at every verify (eager and
+        post-verify graphs, which key their captures on it); DFlash-family
+        workers fix it at import. Only on a fully idle scheduler, so no request
+        straddles the flip and the prefix-cache flush that goes with it succeeds."""
+        from sglang.srt.speculative import spec_utils
+
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise UpdateRejected(f"{key} must be a number (<= 0 turns it off).")
+        algorithm = self.scheduler.spec_algorithm
+        if not algorithm.is_eagle():
+            raise UpdateRejected(
+                f"Updating {key} needs an EAGLE-family speculative worker, got "
+                f"{algorithm.name}."
+            )
+        if float(value) > 0:
+            # Method and token mode stay the ones the server started with.
+            token_mode = spec_utils.SIMULATE_ACC_TOKEN_MODE
+            if token_mode not in ("fixed", "real-draft-token"):
+                raise UpdateRejected(
+                    f"{key}: SGLANG_SIMULATE_ACC_TOKEN_MODE={token_mode!r} is not "
+                    "'fixed' or 'real-draft-token'."
+                )
+            if (
+                token_mode == "real-draft-token"
+                and get_spec().speculative_eagle_topk != 1
+            ):
+                raise UpdateRejected(
+                    f"{key} with real draft tokens needs speculative_eagle_topk=1."
+                )
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_simulate_acc_len(self, key: str, value: Any) -> None:
+        from sglang.srt.speculative import spec_utils
+
+        before = spec_utils.SIMULATE_ACC_LEN
+        accept_length = self._average_accept_length()
+        new = float(value) if float(value) > 0 else -1.0
+        # Readers through envs (sampling-mask checks, DSpark validation) and the
+        # verify path (spec_utils, read at every call) flip together.
+        envs.SGLANG_SIMULATE_ACC_LEN.set(new)
+        spec_utils.SIMULATE_ACC_LEN = new
+        # Cached prefixes were computed under the previous acceptance mode; a
+        # flush also zeroes the acceptance counters, so the next readback
+        # describes the new mode only.
+        if not self.scheduler.flush_cache():
+            logger.warning(f"{key}: the cache flush after the switch did not run")
+        metrics_reporter = self.scheduler.metrics_reporter
+        metrics_reporter.spec_total_num_accept_tokens = (
+            metrics_reporter.spec_total_num_forward_ct
+        ) = 0
+        logger.info(
+            f"{key}: {before} -> {new} (method={spec_utils.SIMULATE_ACC_METHOD}, "
+            f"token_mode={spec_utils.SIMULATE_ACC_TOKEN_MODE}); "
+            f"avg_spec_accept_length before the switch: {accept_length}"
+        )
+        return None
 
     def _validate_dspark_budget_frac(self, key: str, value: Any) -> None:
         self._require_dspark_worker(key, "set_dspark_forced_budget_frac")
