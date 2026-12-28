@@ -1461,6 +1461,8 @@ class Scheduler(
         self.maybe_init_draft_worker()
 
         # Prepare KV cache pools for all workers
+        # Before KV sizing, whose free-memory reading must exclude the staging.
+        self.maybe_init_pp_copy_engine()
         tic = time.perf_counter()
         self.init_memory_pools()
         self.kv_cache_allocation_time = time.perf_counter() - tic

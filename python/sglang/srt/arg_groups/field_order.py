@@ -634,5 +634,6 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_admission_max_wait_ms",
     "disaggregation_decode_late_dp_placement",
     "hicache_size_by_headroom",
+    "pp_transport_backend",
 )
 # fmt: on
