@@ -298,7 +298,7 @@ class TestMLAHostDedupLayerStripe(unittest.TestCase):
             def backup_from_device_all_layer_physical(self, dp, hi, di, backend):
                 raise AssertionError("Dummy rank must skip D2H backup")
 
-        dev_pool = SimpleNamespace(layer_num=4)
+        dev_pool = SimpleNamespace(layer_num=4, page_size=1)
 
         class _FakeBroadcaster:
             device_pool = dev_pool
