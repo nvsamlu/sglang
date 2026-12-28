@@ -437,6 +437,18 @@ def _push_ar_max_rows() -> int:
     return _PUSH_AR_MAX_ROWS if override is None else int(override)
 
 
+def _push_ar_multinode_max_rows() -> int:
+    """The multi-node push-plane row cap: SGLANG_GLM_PUSH_AR_MULTINODE_MAX_ROWS, else 64."""
+    override = envs.SGLANG_GLM_PUSH_AR_MULTINODE_MAX_ROWS.get()
+    return _PUSH_AR_MULTINODE_MAX_ROWS if override is None else int(override)
+
+
+def _push_ar_multinode_two_shot_min_rows() -> int:
+    """Multi-node 1-shot -> 2-shot row switch: SGLANG_PUSH_AR_MULTINODE_TWO_SHOT_MIN_TOKENS, else 32."""
+    override = envs.SGLANG_PUSH_AR_MULTINODE_TWO_SHOT_MIN_TOKENS.get()
+    return _PUSH_AR_MULTINODE_TWO_SHOT_MIN_ROWS if override is None else int(override)
+
+
 def _push_ar_comm_disabled() -> bool:
     if not get_context().is_config_namespace_published("exec"):
         return False
@@ -1252,7 +1264,7 @@ class Glm5NextDecoderLayer(nn.Module):
             fusion_options["fusions"] = CustomAllReduceFusion(
                 hidden_size=config.hidden_size,
                 max_rows=_push_ar_max_rows(),
-                multinode_max_rows=_PUSH_AR_MULTINODE_MAX_ROWS,
+                multinode_max_rows=_push_ar_multinode_max_rows(),
                 max_finalize_rows=_PUSH_AR_MAX_FINALIZE_ROWS,
                 defers_finalize=self.is_layer_sparse
                 and (
@@ -2002,7 +2014,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             register_fused_all_reduce_comm(
                 max_push_size=4 * 1024 * 1024,
                 max_push_blocks=512,
-                multinode_two_shot_min_tokens=_PUSH_AR_MULTINODE_TWO_SHOT_MIN_ROWS,
+                multinode_two_shot_min_tokens=_push_ar_multinode_two_shot_min_rows(),
             )
         # The weight scales are packed to int32 only once loading is done.
         from sglang.srt.layers.moe.mega_moe import (

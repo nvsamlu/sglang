@@ -36,9 +36,9 @@ from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 from sglang.srt.models.glm5_next import (
     _PUSH_AR_MAX_FINALIZE_ROWS,
-    _PUSH_AR_MULTINODE_MAX_ROWS,
     Glm5NextForConditionalGeneration,
     _push_ar_max_rows,
+    _push_ar_multinode_max_rows,
     _uses_push_ar_fusion,
 )
 from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
@@ -86,7 +86,7 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
             fusion = CustomAllReduceFusion(
                 hidden_size=self.config.hidden_size,
                 max_rows=_push_ar_max_rows(),
-                multinode_max_rows=_PUSH_AR_MULTINODE_MAX_ROWS,
+                multinode_max_rows=_push_ar_multinode_max_rows(),
                 max_finalize_rows=_PUSH_AR_MAX_FINALIZE_ROWS,
                 defers_finalize=defers_finalize,
             )

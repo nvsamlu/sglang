@@ -1682,6 +1682,12 @@ class Envs:
     # kv_a norms, q_b, the W_UK absorb, MRoPE and the e4m3 KV row write in one launch.
     # 0: stock. kernel_plugins/nvidia/glm_loop_front_binding.py.
     SGLANG_GLM54_MEGA_FRONT = EnvInt(0)
+    # Multi-node (MNNVL) TP groups, e.g. TP16 over 4 GB300 trays: the push-plane boundary
+    # row cap (unset: the model's 64; 0 sends every boundary to FlashInfer's MNNVL
+    # all-reduce + norm fusion) and the row count from which the push all-reduce runs
+    # 2-shot instead of 1-shot (unset: the model's 32).
+    SGLANG_GLM_PUSH_AR_MULTINODE_MAX_ROWS = EnvInt(None)
+    SGLANG_PUSH_AR_MULTINODE_TWO_SHOT_MIN_TOKENS = EnvInt(None)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,
