@@ -476,7 +476,19 @@ class ExpertLocationMetadata:
             )
         # Every replica on every rank: logical_to_all_physical_map may narrow the
         # dispatch candidates to one replica, but the loaders must fill every slot.
-        return (cpu_map[layer_id] == logical_expert_id).nonzero().flatten().tolist()
+        # Weight loading asks once per expert tensor (~10^5 calls), so each layer's
+        # inverse is built once per map (rebinding or writing the map rebuilds it).
+        cache = self.__dict__.get("_logical_to_all_physical_cache")
+        if cache is None or cache[0] is not cpu_map or cache[1] != cpu_map._version:
+            cache = (cpu_map, cpu_map._version, {})
+            self.__dict__["_logical_to_all_physical_cache"] = cache
+        inverse = cache[2].get(layer_id)
+        if inverse is None:
+            inverse = {}
+            for physical_expert_id, logical in enumerate(cpu_map[layer_id].tolist()):
+                inverse.setdefault(logical, []).append(physical_expert_id)
+            cache[2][layer_id] = inverse
+        return list(inverse.get(logical_expert_id, ()))
 
 
 def format_expert_location_layout(

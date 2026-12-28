@@ -1719,6 +1719,196 @@ def buffered_multi_thread_safetensors_weights_iterator(
         prefetch_handle.stop()
 
 
+_SAFETENSORS_TORCH_DTYPES = {
+    name: dtype
+    for name, dtype in (
+        ("F64", torch.float64),
+        ("F32", torch.float32),
+        ("F16", torch.float16),
+        ("BF16", torch.bfloat16),
+        ("I64", torch.int64),
+        ("I32", torch.int32),
+        ("I16", torch.int16),
+        ("I8", torch.int8),
+        ("U8", torch.uint8),
+        ("BOOL", torch.bool),
+        ("U16", getattr(torch, "uint16", None)),
+        ("U32", getattr(torch, "uint32", None)),
+        ("U64", getattr(torch, "uint64", None)),
+        ("F8_E4M3", getattr(torch, "float8_e4m3fn", None)),
+        ("F8_E5M2", getattr(torch, "float8_e5m2", None)),
+        ("F8_E8M0", getattr(torch, "float8_e8m0fnu", None)),
+    )
+    if dtype is not None
+}
+
+
+def _read_safetensors_layout(fd: int, path: str) -> Tuple[int, int, dict]:
+    """(data start, data length, tensor entries) of one safetensors file."""
+    (header_len,) = struct.unpack("<Q", os.pread(fd, 8, 0))
+    header = os.pread(fd, header_len, 8)
+    if len(header) != header_len:
+        raise IOError(f"{path}: short safetensors header")
+    entries = json.loads(header)
+    entries.pop("__metadata__", None)
+    data_start = 8 + header_len
+    data_len = os.fstat(fd).st_size - data_start
+    for name, entry in entries.items():
+        begin, end = entry["data_offsets"]
+        if not 0 <= begin <= end <= data_len:
+            raise IOError(f"{path}: {name} lies outside the file")
+        if entry["dtype"] not in _SAFETENSORS_TORCH_DTYPES:
+            raise ValueError(f"{path}: {name} has unsupported dtype {entry['dtype']}")
+    return data_start, data_len, entries
+
+
+def _tensor_from_staged_bytes(staged: torch.Tensor, entry: dict) -> torch.Tensor:
+    """A view of ``entry`` in a uint8 buffer holding its file's data section."""
+    dtype = _SAFETENSORS_TORCH_DTYPES[entry["dtype"]]
+    shape = list(entry["shape"])
+    begin, end = entry["data_offsets"]
+    if begin == end:
+        return torch.empty(shape, dtype=dtype, device=staged.device)
+    raw = staged[begin:end]
+    if begin % dtype.itemsize:
+        raw = raw.clone()  # a fresh allocation is aligned for any dtype
+    return raw.view(dtype).view(shape)
+
+
+def gpu_staged_safetensors_weights_iterator(
+    hf_weights_files: List[str],
+    num_threads: int = 8,
+    chunk_bytes: int = 64 << 20,
+    files_ahead: int = 2,
+    drop_cache_after_load: bool = False,
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """Stage each shard's bytes on this rank's GPU and yield views into them.
+
+    Threads read every shard in ``chunk_bytes`` pieces with ``preadv`` into a
+    small ring of pinned host buffers and copy each piece to the GPU on a side
+    stream, so shard bytes cross host memory once (page cache -> pinned) and
+    reach the GPU at DMA speed. The tensors yielded are CUDA views into one
+    buffer per shard: the model's weight loaders slice and copy them on the
+    GPU (device-to-device) instead of making pageable host-to-device copies of
+    host slices. Bytes, dtypes, shapes and yield order (names sorted within a
+    shard, shards in the given order) match the other safetensors iterators.
+
+    A shard's buffer lives as long as any yielded view of it: a loader that
+    holds a tensor across shards (e.g. a fused q/kv_a cache) keeps it valid.
+    At most ``files_ahead + 1`` shards are staged at once beyond those held.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    copy_stream = torch.cuda.Stream(device=device)
+    enable_tqdm = (
+        not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+    )
+    import queue
+
+    pinned_pool: "queue.Queue" = queue.Queue()
+    for _ in range(max(2, 2 * num_threads)):
+        pinned_pool.put(
+            (torch.empty(chunk_bytes, dtype=torch.uint8, pin_memory=True), None)
+        )
+
+    def read_chunk(fd, file_offset, length, dst, dst_ready):
+        with torch.cuda.device(device):
+            pinned, last_copy = pinned_pool.get()
+            try:
+                if last_copy is not None:
+                    last_copy.synchronize()
+                view = memoryview(pinned.numpy())[:length]
+                got = 0
+                while got < length:
+                    n = os.preadv(fd, [view[got:]], file_offset + got)
+                    if n <= 0:
+                        raise IOError(
+                            f"short read at {file_offset + got} ({got}/{length})"
+                        )
+                    got += n
+                with torch.cuda.stream(copy_stream):
+                    copy_stream.wait_event(dst_ready)
+                    dst.copy_(pinned[:length], non_blocking=True)
+                    last_copy = torch.cuda.Event()
+                    last_copy.record(copy_stream)
+            finally:
+                pinned_pool.put((pinned, last_copy))
+
+    def stage(executor, path):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            data_start, data_len, entries = _read_safetensors_layout(fd, path)
+            # Allocated on the consuming stream: the side stream waits for it.
+            staged = torch.empty(max(data_len, 1), dtype=torch.uint8, device=device)
+            ready = torch.cuda.Event()
+            ready.record(torch.cuda.current_stream(device))
+            futures = [
+                executor.submit(
+                    read_chunk,
+                    fd,
+                    data_start + offset,
+                    min(chunk_bytes, data_len - offset),
+                    staged[offset : offset + min(chunk_bytes, data_len - offset)],
+                    ready,
+                )
+                for offset in range(0, data_len, chunk_bytes)
+            ]
+        except BaseException:
+            os.close(fd)
+            raise
+        return path, fd, entries, staged, futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as executor:
+        files = iter(hf_weights_files)
+        pending: collections.deque = collections.deque()
+        try:
+            for path in itertools.islice(files, files_ahead + 1):
+                pending.append(stage(executor, path))
+            with tqdm(
+                total=len(hf_weights_files),
+                desc="GPU-staged loading shards",
+                disable=not enable_tqdm,
+                bar_format=BAR_FORMAT,
+                position=tqdm._get_free_pos(),
+            ) as pbar:
+                while pending:
+                    path, fd, entries, staged, futures = pending.popleft()
+                    try:
+                        for future in futures:
+                            future.result()
+                    finally:
+                        os.close(fd)
+                    # Every chunk copy of this shard is queued on the side
+                    # stream by now; later shards' copies only add waiting.
+                    copied = torch.cuda.Event()
+                    copied.record(copy_stream)
+                    torch.cuda.current_stream(device).wait_event(copied)
+                    next_path = next(files, None)
+                    if next_path is not None:
+                        pending.append(stage(executor, next_path))
+                    for name in sorted(entries):
+                        yield name, _tensor_from_staged_bytes(staged, entries[name])
+                    del staged, entries, futures
+                    if drop_cache_after_load:
+                        _drop_file_cache_after_load(path)
+                    pbar.update(1)
+        finally:
+            for _, fd, _, _, futures in pending:
+                for future in futures:
+                    future.cancel()
+                concurrent.futures.wait(futures)
+                os.close(fd)
+            pending.clear()
+    # Pinned buffers return to torch's host cache; release them to the OS.
+    while not pinned_pool.empty():
+        pinned, last_copy = pinned_pool.get()
+        if last_copy is not None:
+            last_copy.synchronize()
+        del pinned
+    empty_host_cache = getattr(torch._C, "_host_emptyCache", None)
+    if empty_host_cache is not None:
+        empty_host_cache()
+
+
 def _load_pt_file(bin_file: str) -> dict:
     """Load a PyTorch checkpoint file with weights_only=True (no pickle execution)."""
     return torch.load(bin_file, map_location="cpu", weights_only=True)

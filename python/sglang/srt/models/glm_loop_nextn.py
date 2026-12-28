@@ -25,7 +25,10 @@ from typing import Iterable, Tuple
 
 import torch
 
-from sglang.srt.configs.glm_loop import resolve_glm_loop_layout
+from sglang.srt.configs.glm_loop import (
+    normalize_glm_loop_weight_name,
+    resolve_glm_loop_layout,
+)
 from sglang.srt.layers.attention.dsa.dsa_loop import PaddedQueryBuffer
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
@@ -254,6 +257,22 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
                 False,
                 mxfp8_g32=True,
             )
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """True for every checkpoint tensor outside the MTP/NextN layer.
+
+        The loader skips safetensors shards holding only such tensors
+        (``filter_safetensors_files_by_weight_name``). ``load_weights`` keeps
+        exactly the same set (``iter_glm_loop_nextn_weights``), so the loaded
+        draft is unchanged; what changes is that the draft no longer reads the
+        whole checkpoint: with ``--weight-loader-disable-mmap`` it read all 282
+        shards (780 GB) to keep one layer.
+        """
+        prefix = self.__dict__.get("_mtp_checkpoint_prefix")
+        if prefix is None:
+            prefix = f"model.layers.{_require_layout(self.config).physical_layers}."
+            self.__dict__["_mtp_checkpoint_prefix"] = prefix
+        return not normalize_glm_loop_weight_name(name).startswith(prefix)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         # The parent keeps the draft layer at the expanded num_hidden_layers and
