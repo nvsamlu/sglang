@@ -431,6 +431,12 @@ _MEGA_MOE_SHARED_EXPERT_SMS = 16
 _PUSH_AR_MULTINODE_TWO_SHOT_MIN_ROWS = 32
 
 
+def _push_ar_max_rows() -> int:
+    """The single-node push-plane row cap: SGLANG_GLM_PUSH_AR_MAX_ROWS, else 28."""
+    override = envs.SGLANG_GLM_PUSH_AR_MAX_ROWS.get()
+    return _PUSH_AR_MAX_ROWS if override is None else int(override)
+
+
 def _push_ar_comm_disabled() -> bool:
     if not get_context().is_config_namespace_published("exec"):
         return False
@@ -1245,7 +1251,7 @@ class Glm5NextDecoderLayer(nn.Module):
         if _uses_push_ar_fusion() and not is_nextn and not config.mhc:
             fusion_options["fusions"] = CustomAllReduceFusion(
                 hidden_size=config.hidden_size,
-                max_rows=_PUSH_AR_MAX_ROWS,
+                max_rows=_push_ar_max_rows(),
                 multinode_max_rows=_PUSH_AR_MULTINODE_MAX_ROWS,
                 max_finalize_rows=_PUSH_AR_MAX_FINALIZE_ROWS,
                 defers_finalize=self.is_layer_sparse

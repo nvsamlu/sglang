@@ -668,6 +668,9 @@ def register_fused_all_reduce_comm(
         if multinode_two_shot_min_tokens is not None and lease.multinode
         else None
     )
+    single_node_override = envs.SGLANG_PUSH_AR_TWO_SHOT_MIN_TOKENS.get()
+    if single_node_override is not None and not lease.multinode:
+        two_shot_min_tokens = int(single_node_override)
     ar_fusion.register_comm(
         partial(lease.get_communicator, push_blocks=max_push_blocks),
         world_size=lease.world_size,

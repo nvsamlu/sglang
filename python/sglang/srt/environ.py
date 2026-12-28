@@ -1658,6 +1658,13 @@ class Envs:
     # MoE router prediction / expert prefetch) in each sparse decoder layer's
     # decode/verify step. Off: the seam is never called.
     SGLANG_MOE_DECODE_PRELUDE = EnvBool(False)
+    # GLM-5.x push-plane boundary (one-kernel TP all-reduce + residual add + RMSNorm) row
+    # cap on a single-node TP group; past it the boundary takes FlashInfer's all-reduce +
+    # norm fusion (two kernels at 2-shot sizes). Unset: the model's measured 28.
+    SGLANG_GLM_PUSH_AR_MAX_ROWS = EnvInt(None)
+    # Single-node row count from which the push-plane all-reduce runs 2-shot instead of
+    # 1-shot (ar_fusion's measured table: 44 at TP4, 25 at TP8). Unset: the table.
+    SGLANG_PUSH_AR_TWO_SHOT_MIN_TOKENS = EnvInt(None)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,
