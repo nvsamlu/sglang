@@ -1654,6 +1654,10 @@ class Envs:
     # plus an all-gather (same per-output dot products). Empty: replicated.
     # Applies only with tp > 1, no attention DP and no attention CP.
     SGLANG_NEXTN_EH_PROJ_TP = EnvStr("")
+    # Call sglang.srt.layers.moe.decode_prelude.moe_decode_prelude (a plugin seam:
+    # MoE router prediction / expert prefetch) in each sparse decoder layer's
+    # decode/verify step. Off: the seam is never called.
+    SGLANG_MOE_DECODE_PRELUDE = EnvBool(False)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,

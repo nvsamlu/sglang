@@ -5,6 +5,7 @@ decoder layer calls it through the module so a HookRegistry hook reaches it."""
 import inspect
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -17,6 +18,14 @@ register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 class TestMoeDecodePrelude(CustomTestCase):
+    def test_off_by_default(self):
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        with patch.object(decode_prelude, "ENABLED", False):
+            self.assertFalse(
+                decode_prelude.applies(SimpleNamespace(is_layer_sparse=True), batch)
+            )
+
+    @patch.object(decode_prelude, "ENABLED", True)
     def test_applies_only_to_sparse_decode_steps(self):
         sparse = SimpleNamespace(is_layer_sparse=True)
         dense = SimpleNamespace(is_layer_sparse=False)
