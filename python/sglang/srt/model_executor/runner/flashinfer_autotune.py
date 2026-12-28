@@ -247,6 +247,7 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     # A different skip policy must not reuse previously tuned tactics.
     skip_ops = get_flashinfer_autotune_skip_ops()
     model_key_parts.append("skip_ops=" + ",".join(sorted(skip_ops)))
+    model_key_parts.extend(_tactic_policy_key_parts())
     if mr.is_draft_worker:
         model_key_parts.append(f"draft_quant={mr.model_config.quantization}")
     model_key = "|".join(model_key_parts)
@@ -274,6 +275,16 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
         # must use separate SGLANG_CACHE_DIRs.
         rank_key += f"_gpu{current_platform.get_device_uuid(mr.gpu_id)}"
     return cache_dir / f"{rank_key}.json"
+
+
+def _tactic_policy_key_parts() -> list[str]:
+    """Key parts for tuning policies that change which tactics a store holds; a
+    non-default policy gets a store of its own, so an A/B arm that turns tuning off
+    never serves tactics a tuning arm stored (the default keeps existing stores)."""
+    parts = []
+    if not envs.SGLANG_GLM_MXFP8_PREFILL_AUTOTUNE.get():
+        parts.append("glm_mxfp8_prefill_autotune=0")
+    return parts
 
 
 def _rank_key() -> str:
@@ -339,6 +350,7 @@ def flashinfer_managed_autotune_cache_root() -> Path:
             "candidate_selection=v2_default",
             "dummy_tokens=varied",
             "skip_ops=" + ",".join(sorted(skip_ops)),
+            *_tactic_policy_key_parts(),
         ]
     )
     cache_key = hashlib.sha256(model_key.encode()).hexdigest()[:16]
