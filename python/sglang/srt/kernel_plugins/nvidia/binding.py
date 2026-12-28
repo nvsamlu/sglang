@@ -59,6 +59,11 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
+from sglang.srt.kernel_plugins.nvidia.glm_loop_binding import (
+    GlmLoopSlotView,  # noqa: F401  (re-exported for megakernel packages)
+    GlmLoopView,
+    glm_loop_view,
+)
 from sglang.srt.kernel_plugins.nvidia.settings import (
     ENTRY_POINT,
     FLAG,
@@ -498,8 +503,11 @@ class ForwardView:
         seal_cache: Optional[Callable] = None,
         *,
         forward_batch: Any = None,
+        model: Any = None,
     ):
         self._backend = backend
+        self._model = model
+        self._forward_batch = forward_batch
         self.kv_pool = KvPoolView(backend.token_to_kv_pool, seal_cache)
         self.write: Optional[WriteView] = (
             None
@@ -547,6 +555,14 @@ class ForwardView:
     def dsa(self) -> Optional[DsaView]:
         """The DSA backend's view, or None when the running backend is not DSA."""
         return _dsa_view(self._backend)
+
+    @property
+    def glm_loop(self) -> Optional[GlmLoopView]:
+        """The GLM LoopLM (GLM-5.4) schedule and dual-bank inputs, or None when
+        the bound model is not a GLM LoopLM target."""
+        if self._model is None:
+            return None
+        return glm_loop_view(self._backend, self._model, self._forward_batch)
 
 
 class MegakernelBinding:
@@ -621,7 +637,9 @@ class MegakernelBinding:
                     aux_hidden_states=aux,
                 )
             )
-        view = ForwardView(backend, self._seal_cache, forward_batch=forward_batch)
+        view = ForwardView(
+            backend, self._seal_cache, forward_batch=forward_batch, model=self.model
+        )
         dsa = view.dsa
         if dsa is not None:
             self._seal_dsa_buffers(backend, dsa)
