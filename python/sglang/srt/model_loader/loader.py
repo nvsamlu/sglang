@@ -477,8 +477,16 @@ _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS = {
         }
     ),
     "enable_gds": frozenset({LoadFormat.FASTSAFETENSORS}),
-    # Only the buffered multithreaded safetensors iterator honors it.
+    # Only the buffered multithreaded safetensors iterator honors these.
     "stage_to_gpu": frozenset(
+        {
+            LoadFormat.AUTO,
+            LoadFormat.SAFETENSORS,
+            LoadFormat.MISTRAL,
+            LoadFormat.FLASH_RL,
+        }
+    ),
+    "stage_split_reads": frozenset(
         {
             LoadFormat.AUTO,
             LoadFormat.SAFETENSORS,
@@ -544,10 +552,9 @@ def _validate_default_loader_extra_config(
         return
 
     allowed_keys = default_loader_allowed_extra_config_keys(load_format)
-    if "stage_to_gpu" in extra_config and not isinstance(
-        extra_config["stage_to_gpu"], bool
-    ):
-        raise ValueError("stage_to_gpu in --model-loader-extra-config must be a boolean")
+    for key in ("stage_to_gpu", "stage_split_reads"):
+        if key in extra_config and not isinstance(extra_config[key], bool):
+            raise ValueError(f"{key} in --model-loader-extra-config must be a boolean")
     if load_format == LoadFormat.FASTSAFETENSORS:
         if "enable_gds" in extra_config and not isinstance(
             extra_config["enable_gds"], bool
@@ -992,14 +999,17 @@ class DefaultModelLoader(BaseModelLoader):
                     ),
                 )
             elif extra_config.get("stage_to_gpu", False) and torch.cuda.is_available():
-                # Shard bytes go page cache -> pinned -> this GPU; loaders
-                # slice on the GPU. Prefetch and mmap settings do not apply.
+                # Shard bytes go page cache -> pinned -> this GPU (with
+                # stage_split_reads: read by one rank, broadcast over NCCL);
+                # loaders slice on the GPU. Prefetch and mmap do not apply.
                 weights_iterator = gpu_staged_safetensors_weights_iterator(
                     hf_weights_files,
                     num_threads=extra_config.get(
                         "num_threads", self.DEFAULT_NUM_THREADS
                     ),
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    split_reads=extra_config.get("stage_split_reads", False),
+                    load_group=self.load_config.load_group,
                 )
             elif use_multithread:
                 weights_iterator = buffered_multi_thread_safetensors_weights_iterator(

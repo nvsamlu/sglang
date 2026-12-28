@@ -1775,12 +1775,56 @@ def _tensor_from_staged_bytes(staged: torch.Tensor, entry: dict) -> torch.Tensor
     return raw.view(dtype).view(shape)
 
 
+def _staged_load_comm(load_group: LoadGroup, files: List[str]):
+    """(group, its temporary communicator or None) for split reads, or (None, None).
+
+    Mirrors InstantTensor's choice: the stage's TP group under PP, else the
+    world over a temporary NCCL communicator (destroyed after loading, so its
+    buffers do not stay resident). Every rank of the group must stage the same
+    shards in the same order; when they do not, each rank reads all of them.
+    """
+    if not torch.distributed.is_initialized():
+        return None, None
+    if load_group is _DEFAULT_LOAD_GROUP:
+        load_group = get_parallel().world_group
+    if load_group is None or load_group.world_size <= 1:
+        return None, None
+    temporary = None
+    if load_group is get_parallel().world_group:
+        temporary = torch.distributed.new_group(backend="nccl")
+        group = temporary
+    else:
+        group = load_group.device_group
+    listing = hashlib.sha256(
+        json.dumps([(os.path.basename(f), os.path.getsize(f)) for f in files]).encode()
+    ).digest()
+    mine = torch.tensor(
+        [int.from_bytes(listing[:7], "little")],
+        dtype=torch.int64,
+        device=torch.device("cuda", torch.cuda.current_device()),
+    )
+    every = [torch.empty_like(mine) for _ in range(torch.distributed.get_world_size(group))]
+    torch.distributed.all_gather(every, mine, group=group)
+    if any(int(x) != int(mine) for x in every):
+        logger.warning(
+            "GPU-staged loading: ranks stage different shard lists; each rank "
+            "reads every shard itself"
+        )
+        if temporary is not None:
+            torch.cuda.current_stream().synchronize()
+            torch.distributed.destroy_process_group(temporary)
+        return None, None
+    return group, temporary
+
+
 def gpu_staged_safetensors_weights_iterator(
     hf_weights_files: List[str],
     num_threads: int = 8,
     chunk_bytes: int = 64 << 20,
     files_ahead: int = 2,
     drop_cache_after_load: bool = False,
+    split_reads: bool = False,
+    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Stage each shard's bytes on this rank's GPU and yield views into them.
 
@@ -1793,9 +1837,16 @@ def gpu_staged_safetensors_weights_iterator(
     host slices. Bytes, dtypes, shapes and yield order (names sorted within a
     shard, shards in the given order) match the other safetensors iterators.
 
+    With ``split_reads`` the ranks of the load group (as InstantTensor's) share
+    the reading: shard i is read by group rank i % size and broadcast to the
+    others over NCCL, so a node reads the checkpoint once instead of once per
+    rank.
+
     A shard's buffer lives as long as any yielded view of it: a loader that
     holds a tensor across shards (e.g. a fused q/kv_a cache) keeps it valid.
-    At most ``files_ahead + 1`` shards are staged at once beyond those held.
+    Buffers come from a private memory pool, so allocations made during or
+    after loading are not carved out of them. At most ``files_ahead + 1``
+    shards per reader are staged ahead.
     """
     device = torch.device("cuda", torch.cuda.current_device())
     copy_stream = torch.cuda.Stream(device=device)
@@ -1803,6 +1854,25 @@ def gpu_staged_safetensors_weights_iterator(
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
     import queue
+
+    group, temporary_group = (
+        _staged_load_comm(load_group, hf_weights_files) if split_reads else (None, None)
+    )
+    group_rank = torch.distributed.get_rank(group) if group is not None else 0
+    group_size = torch.distributed.get_world_size(group) if group is not None else 1
+    pool = (
+        torch.cuda.MemPool()
+        if hasattr(torch.cuda, "use_mem_pool") and hasattr(torch.cuda, "MemPool")
+        else None
+    )
+
+    def allocate(nbytes):
+        with (
+            torch.cuda.use_mem_pool(pool)
+            if pool is not None
+            else contextlib.nullcontext()
+        ):
+            return torch.empty(max(nbytes, 1), dtype=torch.uint8, device=device)
 
     pinned_pool: "queue.Queue" = queue.Queue()
     for _ in range(max(2, 2 * num_threads)):
@@ -1833,12 +1903,17 @@ def gpu_staged_safetensors_weights_iterator(
             finally:
                 pinned_pool.put((pinned, last_copy))
 
-    def stage(executor, path):
+    def stage(executor, index, path):
+        """Parse the shard's header; when this rank reads it, start reading."""
+        owner = index % group_size
         fd = os.open(path, os.O_RDONLY)
         try:
             data_start, data_len, entries = _read_safetensors_layout(fd, path)
+            if owner != group_rank:
+                os.close(fd)
+                return path, owner, None, entries, data_len, None, []
             # Allocated on the consuming stream: the side stream waits for it.
-            staged = torch.empty(max(data_len, 1), dtype=torch.uint8, device=device)
+            staged = allocate(data_len)
             ready = torch.cuda.Event()
             ready.record(torch.cuda.current_stream(device))
             futures = [
@@ -1855,49 +1930,68 @@ def gpu_staged_safetensors_weights_iterator(
         except BaseException:
             os.close(fd)
             raise
-        return path, fd, entries, staged, futures
+        return path, owner, fd, entries, data_len, staged, futures
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as executor:
-        files = iter(hf_weights_files)
-        pending: collections.deque = collections.deque()
-        try:
-            for path in itertools.islice(files, files_ahead + 1):
-                pending.append(stage(executor, path))
-            with tqdm(
-                total=len(hf_weights_files),
-                desc="GPU-staged loading shards",
-                disable=not enable_tqdm,
-                bar_format=BAR_FORMAT,
-                position=tqdm._get_free_pos(),
-            ) as pbar:
-                while pending:
-                    path, fd, entries, staged, futures = pending.popleft()
-                    try:
-                        for future in futures:
-                            future.result()
-                    finally:
+    window = (files_ahead + 1) * group_size
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as executor:
+            files = enumerate(hf_weights_files)
+            pending: collections.deque = collections.deque()
+            try:
+                for index, path in itertools.islice(files, window):
+                    pending.append(stage(executor, index, path))
+                with tqdm(
+                    total=len(hf_weights_files),
+                    desc="GPU-staged loading shards",
+                    disable=not enable_tqdm,
+                    bar_format=BAR_FORMAT,
+                    position=tqdm._get_free_pos(),
+                ) as pbar:
+                    while pending:
+                        path, owner, fd, entries, data_len, staged, futures = (
+                            pending.popleft()
+                        )
+                        if fd is not None:
+                            try:
+                                for future in futures:
+                                    future.result()
+                            finally:
+                                os.close(fd)
+                            # Every chunk copy of this shard is queued on the
+                            # side stream by now; later shards' only add waiting.
+                            copied = torch.cuda.Event()
+                            copied.record(copy_stream)
+                            torch.cuda.current_stream(device).wait_event(copied)
+                        else:
+                            staged = allocate(data_len)
+                        if group is not None:
+                            torch.distributed.broadcast(
+                                staged, group=group, group_src=owner
+                            )
+                        nxt = next(files, None)
+                        if nxt is not None:
+                            pending.append(stage(executor, *nxt))
+                        for name in sorted(entries):
+                            yield name, _tensor_from_staged_bytes(
+                                staged, entries[name]
+                            )
+                        del staged, entries, futures
+                        if drop_cache_after_load and owner == group_rank:
+                            _drop_file_cache_after_load(path)
+                        pbar.update(1)
+            finally:
+                for item in pending:
+                    fd, futures = item[2], item[6]
+                    for future in futures:
+                        future.cancel()
+                    concurrent.futures.wait(futures)
+                    if fd is not None:
                         os.close(fd)
-                    # Every chunk copy of this shard is queued on the side
-                    # stream by now; later shards' copies only add waiting.
-                    copied = torch.cuda.Event()
-                    copied.record(copy_stream)
-                    torch.cuda.current_stream(device).wait_event(copied)
-                    next_path = next(files, None)
-                    if next_path is not None:
-                        pending.append(stage(executor, next_path))
-                    for name in sorted(entries):
-                        yield name, _tensor_from_staged_bytes(staged, entries[name])
-                    del staged, entries, futures
-                    if drop_cache_after_load:
-                        _drop_file_cache_after_load(path)
-                    pbar.update(1)
-        finally:
-            for _, fd, _, _, futures in pending:
-                for future in futures:
-                    future.cancel()
-                concurrent.futures.wait(futures)
-                os.close(fd)
-            pending.clear()
+                pending.clear()
+    finally:
+        if temporary_group is not None:
+            torch.cuda.current_stream().synchronize()
+            torch.distributed.destroy_process_group(temporary_group)
     # Pinned buffers return to torch's host cache; release them to the OS.
     while not pinned_pool.empty():
         pinned, last_copy = pinned_pool.get()
