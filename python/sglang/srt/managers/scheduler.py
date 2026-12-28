@@ -293,7 +293,10 @@ from sglang.srt.managers.schedule_batch import (
     schedule_batch_field_names,
     schedule_batch_field_values,
 )
-from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.planner import (
+    WAITING_QUEUE_PREFIX_MATCH_MAX,
+    SchedulePlanner,
+)
 from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -5687,17 +5690,34 @@ class Scheduler(
         )
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
+        # Size-class chunk sharing (SGLANG_PREFILL_SHARE_SMALL_TOKENS): the waiting
+        # requests that may join this pass ahead of the chunk's next part.
+        share_allows = None
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             chunk_tokens = adder.chunk_budget(resumed_req)
             if adder.has_chunk_budget:
-                chunk_tokens = self.schedule_planner.next_chunk_tokens(
-                    resumed_req,
-                    self.waiting_queue,
-                    chunk_tokens,
-                    self.page_size,
-                    processed_tokens=self.processed_tokens_counter,
-                )
+                share_small = envs.SGLANG_PREFILL_SHARE_SMALL_TOKENS.get()
+                if share_small > 0:
+                    chunk_tokens, share_allows = (
+                        self.schedule_planner.share_chunk_tokens(
+                            resumed_req,
+                            self.waiting_queue,
+                            chunk_tokens,
+                            self.page_size,
+                            processed_tokens=self.processed_tokens_counter,
+                            small_tokens=share_small,
+                            floor_tokens=envs.SGLANG_PREFILL_SHARE_FLOOR_TOKENS.get(),
+                        )
+                    )
+                else:
+                    chunk_tokens = self.schedule_planner.next_chunk_tokens(
+                        resumed_req,
+                        self.waiting_queue,
+                        chunk_tokens,
+                        self.page_size,
+                        processed_tokens=self.processed_tokens_counter,
+                    )
             if (
                 adder.add_chunked_req(
                     resumed_req, chunk_tokens, self.truncation_align_size
@@ -5706,6 +5726,9 @@ class Scheduler(
             ):
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
+                share_allows = None
+            elif adder.chunked_req_waits:
+                share_allows = None
 
         running_loras = (
             self._prefill_running_loras(adder=adder, running_batch=running_batch)
@@ -5721,6 +5744,7 @@ class Scheduler(
                 scan=scan,
                 waiting_held_rows=waiting_held_rows,
                 running_loras=running_loras,
+                chunk_share_allows=share_allows,
             )
 
         return self._finish_prefill_batch(
@@ -5871,8 +5895,11 @@ class Scheduler(
         scan: PrefillScan,
         waiting_held_rows: int,
         running_loras: Optional[set[Optional[str]]],
+        chunk_share_allows: Optional[Callable[[Req, int], bool]] = None,
     ) -> None:
-        """Admit compatible waiting requests and abort permanently unschedulable ones."""
+        """Admit compatible waiting requests and abort permanently unschedulable ones.
+        With ``chunk_share_allows`` (size-class chunk sharing), only the requests it
+        allows join the resumed chunk's pass; the others are passed over."""
         if (
             adder.chunked_req_waits
             and self.disaggregation_mode == DisaggregationMode.PREFILL
@@ -5890,6 +5917,7 @@ class Scheduler(
             else self.waiting_queue
         )
         enable_mis = get_exec().features.enable_mis
+        passed_over = 0
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5903,6 +5931,19 @@ class Scheduler(
                 running_loras=running_loras,
                 enable_mis=enable_mis,
             ):
+                if bounded_active:
+                    self.schedule_planner.mark_admission_skipped(req)
+                continue
+            if chunk_share_allows is not None and not chunk_share_allows(
+                req, adder.rem_chunk_tokens
+            ):
+                # Too large to share the chunk's pass: later, smaller ones may.
+                passed_over += 1
+                if (
+                    adder.rem_chunk_tokens < self.page_size
+                    or passed_over >= WAITING_QUEUE_PREFIX_MATCH_MAX
+                ):
+                    break
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue

@@ -370,6 +370,106 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             )
 
 
+class TestSizeClassChunkShare(_ServerArgsTestCase):
+    """SGLANG_PREFILL_SHARE_SMALL_TOKENS: waiting requests up to a size class share
+    the resumed chunk's pass, passing over larger ones; the chunk keeps a floor."""
+
+    PAGE = 256
+
+    def make_req(self, rid, uncached, *, cached=0, arrived=0):
+        req = _make_req(rid, "", list(range(uncached + cached)))
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.num_matched_prefix_tokens = cached
+        req.prefix_len = cached
+        req.time_stats.wait_queue_entry_time = arrived
+        return req
+
+    def share(
+        self, planner, waiting, *, budget=4096, small=1024, floor=2048, cont=None, at=0
+    ):
+        cont = cont if cont is not None else self.make_req("continuation", 40000)
+        return planner.share_chunk_tokens(
+            cont,
+            waiting,
+            budget,
+            self.PAGE,
+            processed_tokens=at,
+            small_tokens=small,
+            floor_tokens=floor,
+        )
+
+    def test_an_aged_continuation_shares_with_a_fresh_small_request(self):
+        aging = _make_planner(
+            "shortest-prefill-first", shortest_prefill_aging_factor=0.5
+        )
+        cont = self.make_req("continuation", 40000)
+        fresh = self.make_req("fresh_short", 10)
+        fresh.arrival_processed_tokens = 100000
+        # The policy's own rule: the aged continuation out-ranks it, no room left.
+        self.assertEqual(
+            aging.next_chunk_tokens(
+                cont, [fresh], 4096, self.PAGE, processed_tokens=100000
+            ),
+            4096,
+        )
+        tokens, allows = self.share(aging, [fresh], cont=cont, at=100000)
+        self.assertEqual(tokens, 4096 - self.PAGE)
+        self.assertTrue(allows(fresh, self.PAGE))
+        self.assertFalse(allows(fresh, self.PAGE - 1))
+
+    def test_larger_requests_are_passed_over_under_any_policy(self):
+        for policy in ("fcfs", "shortest-prefill-first"):
+            with self.subTest(policy=policy):
+                planner = _make_planner(policy)
+                big = self.make_req("big", 3000)
+                small = self.make_req("small", 500)
+                tokens, allows = self.share(planner, [big, small], floor=1024)
+                if policy == "fcfs":
+                    self.assertEqual(tokens, 4096 - 512)
+                    self.assertFalse(allows(big, 4096))
+                else:
+                    # Ranked ahead of the chunk, but 3072 + 512 exceed the 3072 room.
+                    self.assertEqual(tokens, 4096 - 3072)
+                self.assertTrue(allows(small, 512))
+                self.assertEqual(tokens % self.PAGE, 0)
+
+    def test_the_chunk_keeps_its_floor(self):
+        planner = _make_planner("fcfs")
+        waiting = [self.make_req(f"s{i}", 1000) for i in range(3)]
+        for floor in (2048, 2000):
+            with self.subTest(floor=floor):
+                tokens, allows = self.share(planner, waiting, floor=floor)
+                # Two whole-page charges of 1024 fill the 2048 room; the third waits.
+                self.assertEqual(tokens, 2048)
+                self.assertTrue(allows(waiting[2], 1024))
+                self.assertFalse(allows(waiting[2], 1023))
+
+    def test_unshared_passes(self):
+        planner = _make_planner("fcfs")
+        for name, waiting, kw in [
+            ("nothing waits", [], {}),
+            ("no small request", [self.make_req("mid", 2000)], {}),
+            ("the floor leaves no page", [self.make_req("s", 10)], dict(floor=4096)),
+            (
+                "not below the chunk's rest",
+                [self.make_req("same", 5000)],
+                dict(small=8192, cont=self.make_req("continuation", 5000)),
+            ),
+        ]:
+            with self.subTest(name):
+                self.assertEqual(self.share(planner, waiting, **kw), (4096, None))
+        with self.subTest("its last chunk follows the policy's own rule"):
+            spf = _make_planner("shortest-prefill-first")
+            cont = self.make_req("continuation", 3000)
+            waiting = [self.make_req("s", 500)]
+            tokens, allows = self.share(spf, waiting, cont=cont)
+            self.assertIsNone(allows)
+            self.assertEqual(
+                tokens,
+                spf.next_chunk_tokens(cont, waiting, 4096, self.PAGE, processed_tokens=0),
+            )
+
+
 class TestForcedChunkSkip(_ServerArgsTestCase):
     def skips(self, planner, passes):
         chunked = _make_req("chunked", "", list(range(64)))

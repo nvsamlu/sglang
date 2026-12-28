@@ -265,7 +265,38 @@ class SchedulerInternalStateController:
                 self._validate_glm54_mega, self._apply_glm54_mega
             ),
             "mk2_k2b": _UpdateHandler(self._validate_mk2_k2b, self._apply_mk2_k2b),
+            "prefill_share_small_tokens": _UpdateHandler(
+                self._validate_prefill_share, self._apply_prefill_share
+            ),
+            "prefill_share_floor_tokens": _UpdateHandler(
+                self._validate_prefill_share, self._apply_prefill_share
+            ),
         }
+
+    _PREFILL_SHARE_ENVS = {
+        "prefill_share_small_tokens": "SGLANG_PREFILL_SHARE_SMALL_TOKENS",
+        "prefill_share_floor_tokens": "SGLANG_PREFILL_SHARE_FLOOR_TOKENS",
+    }
+
+    def _validate_prefill_share(self, key: str, value: Any) -> None:
+        """Measurement switch for same-server A/Bs of size-class prefill chunk sharing:
+        sets SGLANG_PREFILL_SHARE_SMALL_TOKENS (0: off) or
+        SGLANG_PREFILL_SHARE_FLOOR_TOKENS. Only on a fully idle scheduler, so every
+        rank of the attention group switches between the same two passes."""
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise UpdateRejected(f"{key} must be an integer >= 0, got {value!r}.")
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_prefill_share(self, key: str, value: Any) -> None:
+        field = getattr(envs, self._PREFILL_SHARE_ENVS[key])
+        before = field.get()
+        field.set(value)
+        logger.info(f"{key}: {before} -> {value}")
+        return None
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
         upper = self.scheduler.max_running_requests // get_parallel().pp_size

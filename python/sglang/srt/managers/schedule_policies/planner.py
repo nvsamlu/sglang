@@ -551,3 +551,107 @@ class SchedulePlanner:
             return budget
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
+
+    def share_chunk_tokens(
+        self,
+        chunked_req: Req,
+        waiting_queue: Iterable[Req],
+        budget: int,
+        page_size: int,
+        *,
+        processed_tokens: int,
+        small_tokens: int,
+        floor_tokens: int,
+    ) -> tuple[int, Optional[Callable[[Req, int], bool]]]:
+        """Size-class prefill chunk sharing (SGLANG_PREFILL_SHARE_SMALL_TOKENS).
+
+        Returns ``(tokens, allows)``: the most tokens the chunked request takes this
+        pass, and ``allows(req, rem_chunk_tokens)``, which admission applies to the
+        waiting queue instead of stopping at the first request that does not fit.
+        ``allows`` is None when the pass is not shared.
+
+        A waiting request shares the pass when its uncached work is below the chunked
+        request's remaining work and at most ``small_tokens`` (or, under a policy that
+        ranks by prefill work, it is ranked ahead of the chunk, as in
+        `next_chunk_tokens`), and its whole prefill fits. Requests are taken in queue
+        order, passing over the others; the chunk keeps at least ``floor_tokens``.
+        Inputs are the queue order and uncached prefill sizes only, the same on every
+        rank of the attention group."""
+        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        if remaining <= budget:
+            # Its last chunk: the rest of the pass admits in queue order as usual.
+            return (
+                self.next_chunk_tokens(
+                    chunked_req,
+                    waiting_queue,
+                    budget,
+                    page_size,
+                    processed_tokens=processed_tokens,
+                ),
+                None,
+            )
+        if self._forced_skip.skips():
+            return 0, None
+        keep = max(page_size, ceil_div(min(floor_tokens, budget), page_size) * page_size)
+        room = budget - keep
+        if room < page_size:
+            return budget, None
+        waiting = list(waiting_queue)
+        if not waiting:
+            return budget, None
+        candidates = waiting[:WAITING_QUEUE_PREFIX_MATCH_MAX]
+        if (
+            not self.tree_cache.disable
+            and not self.waiting_queue_prefix_matched(waiting)
+            and get_disagg().disaggregation_mode != "decode"
+        ):
+            # Cache-agnostic policies rank without matching: size the head of the
+            # queue by its uncached length. Head last, so LRU evicts in reverse
+            # queue order.
+            for r in reversed(candidates):
+                self._match_for_ranking(r)
+        ranked = self.ranker.ranks_by_prefill_work
+        chunked_rank = (
+            self.ranker.prefill_rank(chunked_req, remaining, processed_tokens)
+            if ranked
+            else None
+        )
+        sign = self._priority_fcfs.priority_sign
+        chunked_tier = chunked_req.priority * sign if sign is not None else 0
+
+        def eligible(req: Req, work: int) -> bool:
+            if work >= remaining:
+                return False
+            if sign is not None and req.priority * sign > chunked_tier:
+                return False
+            if work <= small_tokens:
+                return True
+            return (
+                ranked
+                and self.ranker.prefill_rank(req, work, processed_tokens) < chunked_rank
+            )
+
+        def charge(req: Req, work: int) -> int:
+            # As in `next_chunk_tokens`: a hit's encoder replay rows share the chunk.
+            cached = len(req.origin_input_ids) + len(req.output_ids) - work
+            return ceil_div(work, page_size) * page_size + prefill_replay_len(
+                req, cached
+            )
+
+        reserved = 0
+        for req in candidates:
+            work = prefill_work(self.tree_cache, req)
+            if not eligible(req, work):
+                continue
+            c = charge(req, work)
+            if reserved + c <= room:
+                reserved += c
+        if not reserved:
+            return budget, None
+
+        def allows(req: Req, rem_chunk_tokens: int) -> bool:
+            work = prefill_work(self.tree_cache, req)
+            return eligible(req, work) and charge(req, work) <= rem_chunk_tokens
+
+        # Page alignment keeps continuation boundaries allocator-compatible.
+        return (budget - reserved) // page_size * page_size, allows

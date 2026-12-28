@@ -1727,6 +1727,17 @@ class Envs:
     # CTAs; the MoE routes in its prologue (no route grid, one PDL boundary fewer). Bit-exact
     # vs stock. Read at capture; the mk2_k2b set_internal_state key flips it and recaptures.
     SGLANG_MK2_K2B = EnvInt(0)
+    # Prefill chunk sharing by size class (any schedule policy; length-blind: uncached
+    # prefill sizes only). While a prompt is prefilled in chunks, waiting requests with at
+    # most this many uncached tokens join each pass ahead of the chunk's next part, in
+    # queue order, passing over larger ones; the chunk keeps at least
+    # SGLANG_PREFILL_SHARE_FLOOR_TOKENS of the pass so it keeps progressing. Under
+    # shortest-prefill-first it also lifts the aged-rank cutoff: an admitted long prompt
+    # no longer out-ranks every fresh small request for the rest of its prefill. 0: off
+    # (the policy's own rule). Runtime switch: /set_internal_state
+    # {"prefill_share_small_tokens": N, "prefill_share_floor_tokens": F} on an idle server.
+    SGLANG_PREFILL_SHARE_SMALL_TOKENS = EnvInt(0)
+    SGLANG_PREFILL_SHARE_FLOOR_TOKENS = EnvInt(8192)
     # Multi-node (MNNVL) TP groups, e.g. TP16 over 4 GB300 trays: the push-plane boundary
     # row cap (unset: the model's 64; 0 sends every boundary to FlashInfer's MNNVL
     # all-reduce + norm fusion) and the row count from which the push all-reduce runs

@@ -464,6 +464,58 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
                 self.assertGreaterEqual(adder.rem_total_tokens, 0)
 
+    def test_size_class_share_admits_small_requests_beside_an_aged_chunk(self):
+        """SGLANG_PREFILL_SHARE_SMALL_TOKENS: an aged continuation out-ranks fresh
+        small requests under shortest-prefill-first aging, yet they are admitted
+        whole beside its shortened chunk; a larger request is passed over."""
+        planner = SchedulePlanner(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            shortest_prefill_aging_factor=0.5,
+        )
+        adder = self.create_shortest_prefill_adder()
+        continuation = self.create_shared_req("continuation")
+        continuation.full_untruncated_fill_ids = list(range(16384))
+        waiting = []
+        for rid, length in (("big", 3000), ("a", 512), ("b", 1024)):
+            req = self.create_shared_req(rid)
+            req.origin_input_ids = list(range(length))
+            req.full_untruncated_fill_ids = list(range(length))
+            req.num_matched_prefix_tokens = 0
+            req.arrival_processed_tokens = 50000
+            waiting.append(req)
+        budget = adder.chunk_budget(continuation)
+        self.assertEqual(
+            planner.next_chunk_tokens(
+                continuation, waiting, budget, adder.page_size, processed_tokens=50000
+            ),
+            budget,
+        )
+        tokens, allows = planner.share_chunk_tokens(
+            continuation,
+            waiting,
+            budget,
+            adder.page_size,
+            processed_tokens=50000,
+            small_tokens=1024,
+            floor_tokens=2048,
+        )
+        self.assertEqual(tokens, budget - 512 - 1024)
+        self.assertIs(adder.add_chunked_req(continuation, tokens), continuation)
+        self.assertEqual(continuation.extend_end - continuation.prefix_len, tokens)
+        for req in waiting:
+            if allows(req, adder.rem_chunk_tokens):
+                _add_req(adder, req, has_chunked_req=True)
+        self.assertEqual(
+            [r.rid for r in adder.can_run_list], ["continuation", "a", "b"]
+        )
+        self.assertIsNone(adder.new_chunked_req)
+        self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
+        self.assertGreaterEqual(adder.rem_total_tokens, 0)
+
     def test_a_second_unfinished_chunk_is_refused(self):
         """Only one chunked request is tracked: a request that needs a chunk
         while one is unfinished is refused and leaves the budget unchanged,
