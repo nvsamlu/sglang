@@ -1097,6 +1097,11 @@ class Envs:
     # over CUDA IPC rings) in MLAHostDedupBroadcaster, falling back to NCCL when
     # multi-node or P2P access is unavailable.
     SGLANG_MLA_DEDUP_P2P_CE = EnvBool(False)
+    # pfk-2: with the P2P CE transport and the layer stripe, receivers pull each loaded layer straight from the
+    # owner's pool over NVLink (one kernel per layer, GPU-side flags; no slot ring or CPU handshakes), so the
+    # load is enqueued in a few ms and overlaps the forward. 0 keeps the P2P CE chain.
+    SGLANG_MLA_DEDUP_PULL = EnvBool(False)
+    SGLANG_MLA_DEDUP_PULL_CTAS = EnvInt(16)
     # Fail fast instead of falling back to NCCL if SGLANG_MLA_DEDUP_P2P_CE=1
     # cannot initialize the P2P Copy Engine transport.
     SGLANG_MLA_DEDUP_P2P_CE_STRICT = EnvBool(False)

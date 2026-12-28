@@ -129,6 +129,7 @@ class MLAHostDedupBroadcaster:
         self.src_global_rank = src_global_rank
         self.p2p_ce = p2p_ce
         self.use_p2p_ce = p2p_ce is not None
+        self.pull = None
         if p2p_ce is not None:
             self.dedup_rank = p2p_ce.dedup_rank
             self.dedup_size = p2p_ce.dedup_size
@@ -300,6 +301,7 @@ class MLAHostDedupBroadcaster:
             dedup_rank = torch.distributed.get_rank(base_group)
             device = _infer_pool_device(device_pool)
             p2p_ce: Optional[P2PCETransport] = None
+            built = None
             if dedup_size > 1 and device.type == "cuda":
                 init_group = create_custom_parallel_group(
                     group_ranks=group_ranks, backend="gloo"
@@ -311,20 +313,35 @@ class MLAHostDedupBroadcaster:
                         dedup_size=dedup_size,
                         device=device,
                     )
+                    if p2p_ce is not None:
+                        built = cls(
+                            device_pool,
+                            group=None,
+                            src_global_rank=group_ranks[0],
+                            p2p_ce=p2p_ce,
+                            group_ranks=group_ranks,
+                            **extra_kwargs,
+                        )
+                        # Every rank reads the same env, so all or none enter
+                        # the build's collectives.
+                        if (
+                            envs.SGLANG_MLA_DEDUP_PULL.get()
+                            and built.layer_stripe_enabled
+                        ):
+                            from sglang.srt.mem_cache.mla_host_dedup_pull import (
+                                MlaDedupPull,
+                            )
+
+                            built.pull = MlaDedupPull.try_build(
+                                built, init_group, dedup_rank, dedup_size, device
+                            )
                 finally:
                     try:
                         torch.distributed.destroy_process_group(init_group)
                     except Exception:
                         pass
-            if p2p_ce is not None:
-                return cls(
-                    device_pool,
-                    group=None,
-                    src_global_rank=group_ranks[0],
-                    p2p_ce=p2p_ce,
-                    group_ranks=group_ranks,
-                    **extra_kwargs,
-                )
+            if built is not None:
+                return built
             msg = (
                 "MLA host-dedup P2P CE was requested (SGLANG_MLA_DEDUP_P2P_CE=1) "
                 "but initialization failed; falling back to NCCL broadcast."
@@ -558,6 +575,12 @@ class MLAHostDedupBroadcaster:
                 layer_buf.index_copy_(0, idx, chunk_rows)
 
     def destroy(self) -> None:
+        if getattr(self, "pull", None) is not None:
+            try:
+                self.pull.destroy()
+            except Exception:
+                pass
+            self.pull = None
         if getattr(self, "p2p_ce", None) is not None:
             try:
                 self.p2p_ce.destroy()

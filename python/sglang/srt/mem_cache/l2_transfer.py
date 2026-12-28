@@ -433,6 +433,10 @@ class L2TransferEngine:
                             )
                 # Every rank pulls its owned layers over its own C2C link on
                 # h2d_local_stream; this stream drains the per-layer broadcasts.
+                pull = getattr(broadcaster, "pull", None)
+                pull_epoch = (
+                    pull.begin(bcast_prepared, stream) if pull is not None else 0
+                )
                 self.h2d_local_stream.wait_stream(stream)
                 recorded_local_layers: set[int] = set()
                 with device_module.stream(self.h2d_local_stream):
@@ -444,12 +448,36 @@ class L2TransferEngine:
                                 self._local_h2d_events[layer_id] = ev
                             ev.record(self.h2d_local_stream)
                             recorded_local_layers.add(layer_id)
+                            if pull is not None:
+                                # Release this layer to the peers' pulls.
+                                pull.signal(layer_id, pull_epoch)
                 for layer_id in range(transfer_layer_id_max):
                     if delay_cycles:
                         torch.cuda._sleep(delay_cycles)
                     if layer_id in recorded_local_layers:
                         stream.wait_event(self._local_h2d_events[layer_id])
-                    broadcast_layer(layer_id)
+                    if pull is not None:
+                        local_layer_id = (
+                            anchor_mapper(layer_id)
+                            if anchor_mapper is not None
+                            else layer_id
+                        )
+                        if (
+                            local_layer_id is not None
+                            and local_layer_id < broadcaster.layer_num
+                        ):
+                            pull.pull_layer(
+                                local_layer_id,
+                                layer_id,
+                                bcast_prepared,
+                                pull_epoch,
+                                include_target_kv=include_target_kv,
+                                include_target_idx=include_target_idx,
+                                include_draft_kv_pools=include_draft_kv_pools,
+                                include_draft_idx_pools=include_draft_idx_pools,
+                            )
+                    else:
+                        broadcast_layer(layer_id)
                     if on_layer_done is not None:
                         on_layer_done(layer_id)
                 stream.wait_stream(self.h2d_local_stream)

@@ -1,0 +1,250 @@
+"""GPU-driven MLA host-dedup load-back (pfk-2): receivers pull layer rows from the owner's pool over NVLink.
+
+The P2P CE transport moves each loaded layer owner -> slot ring -> peers under per-chunk CPU handshakes, all issued
+from the scheduler thread before the forward can launch, so a host hit pays the whole CPU issue cost serially
+(~37 ms at 143k tokens). Here every rank maps every peer's pool layer buffers once (CUDA IPC), the owner releases a
+per-transfer-layer flag after the layer's H2D on its h2d stream, and each receiver enqueues ONE pull kernel per layer
+on the load stream (thread 0 acquires the owner's flag, then the CTAs copy rows owner_pool[owner_idx] ->
+pool[idx]). The load is enqueued in a few ms and the forward's per-layer event waits overlap it. Bit-exact copies.
+
+Owner row indices are published through a small IPC ring (one slot per load epoch, ``RING`` deep); the load stream's
+fence on the previous forward bounds peer skew to well under one load, so a slot is never rewritten while read.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+from typing import Optional
+
+import torch
+
+from sglang.srt.environ import envs
+
+logger = logging.getLogger(__name__)
+
+RING = 4
+_FLAGS = 4096  # transfer-layer ids
+
+
+def _ipc_export(t: torch.Tensor) -> tuple[bytes, int]:
+    """(IPC handle of the allocation holding ``t``, byte offset of ``t`` in it)."""
+    storage = t.untyped_storage()
+    shared = storage._share_cuda_()
+    handle, storage_offset = shared[1], int(shared[3])
+    return bytes(handle), storage_offset + t.storage_offset() * t.element_size()
+
+
+class MlaDedupPull:
+    def __init__(self, broadcaster, rt, dedup_rank: int, dedup_size: int, device):
+        self.b = broadcaster
+        self.rt = rt
+        self.rank = dedup_rank
+        self.size = dedup_size
+        self.device = device
+        self.ctas = max(1, envs.SGLANG_MLA_DEDUP_PULL_CTAS.get())
+        self.epoch = 0
+        self.flags: Optional[torch.Tensor] = None
+        self.ring: Optional[torch.Tensor] = None
+        self.pring: Optional[torch.Tensor] = None
+        self.peer: dict = {}  # key -> list[int ptr] per rank
+        self._opened: dict[bytes, int] = {}
+        self._mod = None
+        self._cur = (None, None)
+
+    # ------------------------------------------------------------------ build
+    def _buffers(self) -> dict:
+        """key -> (tensor, row_bytes) for every pool layer buffer the broadcaster moves."""
+        b = self.b
+        out = {}
+        for layer_id in range(b.layer_num):
+            t = b.device_pool.kv_buffer[layer_id]
+            if t.numel() > 0:
+                out[("kv", layer_id)] = t
+        if b.idx_bufs is not None:
+            for layer_id in sorted(b.owned_idx_layers):
+                t = b.idx_bufs[layer_id]
+                if t.numel() > 0:
+                    out[("idx", layer_id)] = t
+        for depth, pool in enumerate(b.packed_draft_device_pools):
+            t = pool.kv_buffer[0]
+            if t.numel() > 0:
+                out[("dkv", depth)] = t
+            ib = getattr(pool, "index_k_with_scale_buffer", None)
+            if ib and ib[0].numel() > 0:
+                out[("didx", depth)] = ib[0]
+        return out
+
+    @classmethod
+    def try_build(cls, broadcaster, init_group, dedup_rank: int, dedup_size: int, device) -> Optional["MlaDedupPull"]:
+        p2p = broadcaster.p2p_ce
+        self = cls(broadcaster, p2p.rt, dedup_rank, dedup_size, device)
+        ok = True
+        err = None
+        payload = None
+        try:
+            bufs = self._buffers()
+            for key, t in bufs.items():
+                rb = t[0].numel() * t.element_size() if t.dim() > 1 else t.element_size()
+                if not t.is_contiguous() or rb % 16 != 0:
+                    raise ValueError(f"pool buffer {key} not pullable (contiguous={t.is_contiguous()}, row_bytes={rb})")
+            pool = broadcaster.device_pool
+            page = max(1, getattr(pool, "page_size", 1))
+            max_rows = int(pool.size) + page
+            self.flags = torch.zeros(_FLAGS, dtype=torch.int32, device=device)
+            self.ring = torch.zeros((RING, max_rows), dtype=torch.int64, device=device)
+            self.pring = torch.zeros((RING, max_rows // page + 1), dtype=torch.int64, device=device)
+            self.max_rows = max_rows
+            self.row_bytes = {}
+            exports = {}
+            for key, t in bufs.items():
+                self.row_bytes[key] = t[0].numel() * t.element_size()
+                exports[key] = _ipc_export(t)
+            for key, t in (("flags", self.flags), ("ring", self.ring), ("pring", self.pring)):
+                exports[key] = _ipc_export(t)
+            local_ptrs = {key: int(t.data_ptr()) for key, t in bufs.items()}
+            local_ptrs.update(flags=self.flags.data_ptr(), ring=self.ring.data_ptr(), pring=self.pring.data_ptr())
+            payload = (exports, local_ptrs)
+        except Exception as exc:  # noqa: BLE001
+            ok, err = False, exc
+        oks: list = [None] * dedup_size
+        torch.distributed.all_gather_object(oks, ok, group=init_group)
+        if not all(oks):
+            logger.warning("MLA dedup pull: build refused (%s); keeping the P2P CE chain", err or "peer refused")
+            return None
+        alls: list = [None] * dedup_size
+        torch.distributed.all_gather_object(alls, payload, group=init_group)
+        try:
+            for r, (exports, local_ptrs) in enumerate(alls):
+                for key, (handle, off) in exports.items():
+                    if r == dedup_rank:
+                        ptr = local_ptrs[key]
+                    else:
+                        base = self._opened.get(handle)
+                        if base is None:
+                            from sglang.srt.mem_cache.mla_host_dedup_p2p import _CudaIpcHandle
+
+                            raw = ctypes.c_void_p()
+                            p2p._check(
+                                self.rt.cudaIpcOpenMemHandle(
+                                    ctypes.byref(raw), _CudaIpcHandle.from_buffer_copy(handle), 1
+                                ),
+                                f"cudaIpcOpenMemHandle(pull peer={r})",
+                            )
+                            base = int(raw.value)
+                            self._opened[handle] = base
+                        ptr = base + off
+                    self.peer.setdefault(key, [0] * dedup_size)[r] = ptr
+            from sglang.kernels.jit.utils import load_jit
+
+            self._mod = load_jit(
+                "mla_dedup_pull",
+                cuda_files=["communication/mla_dedup_pull.cuh"],
+                cuda_wrappers=[("pull", "MlaDedupPull::pull"), ("signal", "MlaDedupPull::signal")],
+            )
+            ok = True
+        except Exception as exc:  # noqa: BLE001
+            ok, err = False, exc
+        torch.distributed.all_gather_object(oks, ok, group=init_group)
+        if not all(oks):
+            logger.warning("MLA dedup pull: mapping failed (%s); keeping the P2P CE chain", err or "peer failed")
+            self.destroy()
+            return None
+        logger.info(
+            "MLA dedup pull ready: rank %d/%d, %d pool buffers mapped from %d peer allocations, %d CTAs/pull",
+            dedup_rank, dedup_size, len(self.row_bytes), len(self._opened), self.ctas,
+        )
+        return self
+
+    # ------------------------------------------------------------------ per load
+    def begin(self, prepared, stream) -> int:
+        """Publish this rank's row indices for the load on ``stream`` (before any flag); return the epoch."""
+        self.epoch += 1
+        slot = self.epoch % RING
+        indices, page_idx = prepared
+        with torch.cuda.stream(stream):
+            indices = indices.contiguous()
+            n = indices.numel()
+            if n > self.max_rows:
+                raise RuntimeError(f"MLA dedup pull: {n} rows > ring capacity {self.max_rows}")
+            self.ring[slot, :n].copy_(indices, non_blocking=True)
+            if page_idx is not None:
+                page_idx = page_idx.contiguous()
+                self.pring[slot, : page_idx.numel()].copy_(page_idx, non_blocking=True)
+        # The pull kernels read these (local destination rows) on the load stream.
+        for t in (indices, page_idx):
+            if t is not None:
+                t.record_stream(stream)
+        self._cur = (indices, page_idx)
+        return self.epoch & 0x7FFFFFFF
+
+    def signal(self, transfer_layer_id: int, epoch: int) -> None:
+        """On the h2d stream, after this rank's H2D of ``transfer_layer_id``."""
+        self._mod.signal(self.flags, self.flags.data_ptr() + 4 * transfer_layer_id, epoch)
+
+    def pull_layer(
+        self,
+        layer_id: int,
+        transfer_layer_id: int,
+        prepared,
+        epoch: int,
+        *,
+        include_target_kv: bool,
+        include_target_idx: bool,
+        include_draft_kv_pools,
+        include_draft_idx_pools,
+    ) -> None:
+        """On the load stream: pull every buffer of ``layer_id`` another rank owns."""
+        b = self.b
+        indices, page_idx = self._cur
+        slot = self.epoch % RING
+        me = self.rank
+        descs = []
+
+        def add(key, owner, local_idx, ring_key):
+            if owner == me or key not in self.row_bytes:
+                return
+            rb = self.row_bytes[key]
+            ring_peer = self.peer[ring_key][owner]
+            stride = (self.max_rows if ring_key == "ring" else self.pring.shape[1]) * 8
+            descs.append(
+                (
+                    self.peer[key][me],
+                    self.peer[key][owner],
+                    ring_peer + slot * stride,
+                    local_idx.data_ptr(),
+                    self.peer["flags"][owner] + 4 * transfer_layer_id,
+                    local_idx.numel(),
+                    rb,
+                )
+            )
+
+        if include_target_kv:
+            add(("kv", layer_id), b.kv_owner_for_layer(layer_id), indices, "ring")
+        if include_target_idx and page_idx is not None and ("idx", layer_id) in self.row_bytes:
+            add(("idx", layer_id), b.idx_owner_for_layer(layer_id), page_idx, "pring")
+        draft_map = getattr(b, "_draft_pools_by_layer", None)
+        if draft_map:
+            for depth, pool in draft_map.get(layer_id, ()):
+                owner = b.draft_owner(depth)
+                if include_draft_kv_pools is None or id(pool) in include_draft_kv_pools:
+                    add(("dkv", depth), owner, indices, "ring")
+                if (include_draft_idx_pools is None or id(pool) in include_draft_idx_pools) and page_idx is not None:
+                    add(("didx", depth), owner, page_idx, "pring")
+        while descs:
+            batch, descs = descs[:3], descs[3:]
+            flat = []
+            for d in batch:
+                flat.extend(d)
+            flat.extend([0] * (7 * (3 - len(batch))))
+            rows = max(d[5] for d in batch)
+            blocks = max(1, min(self.ctas, (rows + 15) // 16))
+            self._mod.pull(self.flags, len(batch), epoch, blocks, *flat)
+
+    def destroy(self) -> None:
+        for base in self._opened.values():
+            try:
+                self.rt.cudaIpcCloseMemHandle(ctypes.c_void_p(base))
+            except Exception:  # noqa: BLE001
+                pass
+        self._opened.clear()
