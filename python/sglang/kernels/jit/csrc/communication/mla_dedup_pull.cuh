@@ -67,7 +67,7 @@ __global__ void __launch_bounds__(kThreads) pull_kernel(const __grid_constant__ 
     for (uint64_t r = warp; r < d.rows; r += nwarps) {
       int64_t si = 0, di = 0;
       if (lane == 0) {
-        si = __ldcg(d.src_idx + r);
+        si = static_cast<int64_t>(__ldcg(reinterpret_cast<const long long*>(d.src_idx + r)));
         di = d.dst_idx[r];
       }
       si = __shfl_sync(0xffffffffu, si, 0);
