@@ -87,6 +87,12 @@ def _invoke_provider(
     return declared
 
 
+# Read-only names of renamed fields that out-of-tree plugins built against the older name
+# still read (campaign): the image's sgl-nvidia-mega 9a9e6a16 reads
+# enable_nvidia_megakernel in a resolution hook on every start; #53202 renamed it.
+LEGACY_READ_ALIASES = {"enable_nvidia_megakernel": "enable_megakernel"}
+
+
 class ResolvedView:
     """Read-only snapshot of declarations over raw inputs, used by post-process passes."""
 
@@ -97,6 +103,7 @@ class ResolvedView:
         object.__setattr__(self, "_overlay", overlay or {})
 
     def __getattr__(self, name: str) -> Any:
+        name = LEGACY_READ_ALIASES.get(name, name)
         overlay = object.__getattribute__(self, "_overlay")
         if name in overlay:
             return overlay[name]
@@ -120,6 +127,7 @@ class ResolvingConfig:
         object.__setattr__(self, "_server_args", server_args)
 
     def __getattr__(self, name: str) -> Any:
+        name = LEGACY_READ_ALIASES.get(name, name)
         server_args = object.__getattribute__(self, "_server_args")
         for _source, declared in reversed(
             getattr(server_args, "_resolved_overrides", None) or ()

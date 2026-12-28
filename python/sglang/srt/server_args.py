@@ -352,6 +352,12 @@ class ServerArgs:
         self._resolution_finished = True
 
     @property
+    def enable_nvidia_megakernel(self) -> bool:
+        """Read-only alias of enable_megakernel (renamed by #53202) for plugins built
+        against the old name, e.g. the image's sgl-nvidia-mega."""
+        return self.enable_megakernel
+
+    @property
     def launch_command(self) -> str | None:
         """Original CLI arguments or Engine call, with secrets redacted."""
         return getattr(self, "_launch_command", None)
