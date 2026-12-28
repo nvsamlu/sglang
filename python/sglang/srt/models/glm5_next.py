@@ -2499,8 +2499,81 @@ class Glm5NextForConditionalGeneration(nn.Module):
             ):
                 experts.forward_deferred_finalize(hidden_states, topk_output)
             del hidden_states, router_logits, topk_output
+        n_linear = self._autotune_prefill_mxfp8_linears(num_tokens, dtype=dtype)
         if envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND.get():
             return 0
+        return len(seen) + n_linear
+
+    @torch.inference_mode()
+    def _autotune_prefill_mxfp8_linears(
+        self, num_tokens: int, *, dtype: torch.dtype
+    ) -> int:
+        """Tune resident MXFP8 dense linears for every M bucket up to ``num_tokens``.
+
+        The decode-shaped autotune only covers M up to the verify-row ceiling, so
+        prefill-sized GEMMs (e.g. 4096 rows per attention-CP rank, 16384 gathered
+        rows for the shared expert at a 16k chunk) miss the tuned buckets and run
+        FlashInfer's fallback tactic (~50% of MXFP8 peak on SM103). Port of
+        DeepseekV4ForCausalLM.autotune_prefill_kernels: the quant method is called
+        directly, so no collectives run; the runner owns the autotune context.
+        A tactic only changes the fp32 accumulation order of the GEMM.
+        """
+        if not envs.SGLANG_GLM_MXFP8_PREFILL_AUTOTUNE.get():
+            return 0
+        from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
+
+        num_tokens = map_to_hybrid_bucket_uncapped(num_tokens)
+        seen = set()
+        t0 = time.perf_counter()
+        # self.model is the text backbone: vision tower and lm_head are excluded.
+        for layer in self.model.modules():
+            method = getattr(layer, "quant_method", None)
+            if not isinstance(method, Fp8LinearMethod):
+                continue
+            if not (method.use_mxfp8 or method.block_fp8_as_mxfp8):
+                continue
+            if method.block_fp8_as_mxfp8 and not getattr(
+                layer, "block_fp8_mxfp8_ready", False
+            ):
+                continue
+            backend = method.mxfp8_dense_backend
+            if backend is None or not (
+                backend.is_flashinfer_cutedsl() or backend.is_flashinfer_cutlass()
+            ):
+                continue
+            if method.block_fp8_as_mxfp8:
+                # Deterministic execution keeps its pinned tactic.
+                method.mxfp8_prefill_autotune_min_tokens = 1
+            weight = layer.weight
+            if weight.numel() == 0:
+                continue
+            scale = getattr(layer, "weight_scale_inv_swizzled", None)
+            if scale is None:
+                continue
+            key = (
+                weight.shape,
+                weight.stride(),
+                weight.dtype,
+                scale.shape,
+                scale.stride(),
+                scale.dtype,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            # Non-zero activations: tactic timings under realistic power draw.
+            x = torch.randn(
+                (num_tokens, weight.shape[1]), dtype=dtype, device=weight.device
+            )
+            method.apply(layer, x)
+            del x
+        if seen:
+            logger.info(
+                "GLM prefill autotune: %d MXFP8 linear layouts at M<=%d in %.1f s.",
+                len(seen),
+                num_tokens,
+                time.perf_counter() - t0,
+            )
         return len(seen)
 
     def set_eagle3_layers_to_capture(self, layer_ids: Optional[List[int]] = None):

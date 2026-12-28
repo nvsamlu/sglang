@@ -1847,6 +1847,9 @@ class Envs:
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.
     SGLANG_FLASHINFER_AUTOTUNE_EXTEND = EnvBool(False)
+    # GLM-5.x (glm5_next / glm_loop) prefill hook: also autotune resident MXFP8 dense linears (FlashInfer
+    # cute-dsl/cutlass) at every M bucket up to the prefill token ceiling. Off = MoE-only prefill tuning.
+    SGLANG_GLM_MXFP8_PREFILL_AUTOTUNE = EnvBool(True)
     # Opt-in BF16 GEMM dispatch for measured Cosmos3 GEN shapes on RTX PRO 6000.
     SGLANG_OPT_COSMOS3_SM120_GEMM = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)
