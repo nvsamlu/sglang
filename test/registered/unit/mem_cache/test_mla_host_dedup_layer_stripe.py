@@ -291,6 +291,10 @@ class TestMLAHostDedupLayerStripe(unittest.TestCase):
             ):
                 loaded_layers.append((lid, fake_dev.current_stream()))
 
+            def make_host_to_device_layer_loader(self):
+                # as HostKVCache: one loader bound per physical transfer
+                return self.load_to_device_per_layer_physical
+
             def backup_from_device_all_layer_physical(self, dp, hi, di, backend):
                 raise AssertionError("Dummy rank must skip D2H backup")
 
