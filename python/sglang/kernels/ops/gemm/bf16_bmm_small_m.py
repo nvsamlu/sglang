@@ -40,6 +40,17 @@ _SHAPE_CONFIGS = {
     (16, 512, 192): (6, 1, 4),  # H=16 W_UK: 128 CTAs
     (16, 256, 512): (8, 2, 2),  # H=16 W_UV: 128 CTAs
 }
+# H=4 (GLM LoopLM TP16, 64 heads): the H=8 configs (tp16-1, untuned).
+_H4_SHAPE_CONFIGS = {
+    (4, 512, 192): (6, 1, 1),  # W_UK: 4 * (512 / 16) = 128 CTAs
+    (4, 256, 512): (8, 2, 1),  # W_UV: 4 * (256 / 16) = 64 CTAs
+}
+
+
+def _h4_coverage() -> bool:
+    from sglang.srt.environ import envs
+
+    return bool(envs.SGLANG_GLM_LOOP_H4_COVERAGE.get())
 
 
 def bmm_small_m_config(
@@ -47,6 +58,8 @@ def bmm_small_m_config(
 ) -> Optional[Tuple[int, int, int]]:
     if not 1 <= m <= MAX_ROWS or k % _CHUNK_K or n % _TILE_N:
         return None
+    if h == 4 and _h4_coverage():
+        return _H4_SHAPE_CONFIGS.get((h, n, k))
     return _SHAPE_CONFIGS.get((h, n, k))
 
 
@@ -196,6 +209,13 @@ _MXFP8_SHAPE_CONFIGS = {
     (32, 256, 512): (8, 2, False),
     (64, 256, 512): (8, 2, False),
 }
+_H4_MXFP8_SHAPE_CONFIGS = {(4, 256, 512): (8, 2, True)}  # tp16-1: as H=8, untuned
+
+
+def _mxfp8_config(h: int, n: int, k: int):
+    if h == 4 and _h4_coverage():
+        return _H4_MXFP8_SHAPE_CONFIGS.get((h, n, k))
+    return _MXFP8_SHAPE_CONFIGS.get((h, n, k))
 
 
 @cache_once
@@ -263,7 +283,7 @@ def can_use_bf16_bmm_small_m_mxfp8(x: torch.Tensor, w: torch.Tensor) -> bool:
     if not 1 <= m <= max(MAX_MXFP8_ROWS, _MXFP8_MT_MAX_ROWS) or w.shape[0] != h or w.shape[1] != k:
         return False
     n = w.shape[2]
-    cfg = _MXFP8_SHAPE_CONFIGS.get((h, n, k))
+    cfg = _mxfp8_config(h, n, k)
     if cfg is None or not _mxfp8_rows_ok(m, cfg) or n % 32 != 0:
         return False
     if x.stride(2) != 1 or (x.stride(0) * 2) % 16 != 0 or (x.stride(1) * 2) % 16 != 0:
@@ -279,7 +299,7 @@ def bf16_bmm_small_m_mxfp8(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     m, h, k = x.shape
     n = w.shape[2]
-    cfg = _MXFP8_SHAPE_CONFIGS.get((h, n, k))
+    cfg = _mxfp8_config(h, n, k)
     if cfg is None:
         raise ValueError(
             f"Unsupported bf16_bmm_small_m_mxfp8 shape: M={m}, H={h}, N={n}, K={k}"

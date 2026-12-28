@@ -42,6 +42,14 @@ def select_mxfp8_small_m_push_config(
 ) -> Optional[Tuple[int, int, int, int]]:
     if k % 128 != 0 or n % 128 != 0 or m <= 0:
         return None
+    if k == 1024 and n == 6144:
+        # GLM LoopLM o_proj at TP16 (4 heads x 256): the K=2048 configs (tp16-1, untuned);
+        # the mainloop clamps its prologue to the 8 (or 4 per split) K tiles.
+        from sglang.srt.environ import envs
+
+        if not envs.SGLANG_GLM_LOOP_H4_COVERAGE.get():
+            return None
+        k = 2048
     if m <= 8:
         return _SM100_SMALL_M_PUSH_CONFIGS_LE8.get((n, k))
     if m <= 16:

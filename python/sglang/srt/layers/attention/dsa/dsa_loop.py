@@ -456,7 +456,10 @@ def split_prep_applies(
         and 0 < q_pe.shape[0] <= TRTLLM_SPLIT_DECODE_MAX_ROWS
         and _split_decode_call(backend, layer=layer, forward_batch=forward_batch)
         and backend.loop_padded_query_is_split(forward_batch)
-        and layer.tp_q_head_num in (8, 16)
+        and (
+            layer.tp_q_head_num in (8, 16)
+            or (layer.tp_q_head_num == 4 and envs.SGLANG_GLM_LOOP_H4_COVERAGE.get())
+        )
         and backend.device_sm_major >= 9
         and backend.kv_cache_dtype == torch.float8_e4m3fn
         and backend.kv_cache_dim == 576

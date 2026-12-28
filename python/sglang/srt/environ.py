@@ -1687,6 +1687,11 @@ class Envs:
     # all-reduce + norm fusion) and the row count from which the push all-reduce runs
     # 2-shot instead of 1-shot (unset: the model's 32).
     SGLANG_GLM_PUSH_AR_MULTINODE_MAX_ROWS = EnvInt(None)
+    # GLM LoopLM at 4 query heads per rank (TP16): the W_UK / W_UV small-M BMMs (and the
+    # W_UV MXFP8 epilogue), the fused decode prep (MRoPE + FP8 KV store) and the o_proj push
+    # GEMM at K=1024 take the same kernels as 8 heads per rank instead of nvjet + separate
+    # MRoPE / quant / KV-store kernels and a dense o_proj. 0 restores the stock fallbacks.
+    SGLANG_GLM_LOOP_H4_COVERAGE = EnvBool(True)
     SGLANG_PUSH_AR_MULTINODE_TWO_SHOT_MIN_TOKENS = EnvInt(None)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
