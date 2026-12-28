@@ -1626,6 +1626,7 @@ class HybridCacheController(BaseHiCacheController):
             return True
 
     def pp_prefetch_command_thread_func(self) -> None:
+        self._bind_storage_worker_device()
         group = self.pp_prefetch_command_group
         assert group is not None
         rank = torch.distributed.get_rank()

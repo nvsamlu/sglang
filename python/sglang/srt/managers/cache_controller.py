@@ -87,6 +87,37 @@ def storage_model_name(
     return "-".join(part for part in parts if part)
 
 
+def storage_worker_device_index(device: Any) -> Optional[int]:
+    """CUDA device a storage worker thread binds to (None: leave the thread as is).
+
+    New threads start on CUDA device 0. A storage backend that issues device work
+    from its caller's thread uses that thread's current device: Mooncake's NVLink
+    transport records its caller-sync event, and creates its copy stream for a
+    host buffer, on it. Unbound, every non-zero rank's storage worker opened a
+    context, streams and events on device 0 (another rank's GPU) and failed once
+    that GPU was full ("cudaSetDevice(0) failed when creating event", every L3 get
+    of the rank failing). The pool's explicit index wins; else the constructing
+    thread's current device (the scheduler binds its rank's GPU before building
+    the cache)."""
+    if not torch.cuda.is_available():
+        return None
+    try:
+        dev = torch.device(device)
+    except (TypeError, RuntimeError, ValueError):
+        return None
+    if dev.type != "cuda":
+        return None
+    if dev.index is not None:
+        return dev.index
+    return torch.cuda.current_device()
+
+
+def bind_storage_worker_device(device_index: Optional[int]) -> None:
+    """Make ``device_index`` the calling thread's current CUDA device."""
+    if device_index is not None:
+        torch.cuda.set_device(device_index)
+
+
 class LayerLoadingEvent:
     def __init__(self, num_layers: int):
         self._num_layers = num_layers
@@ -458,6 +489,7 @@ class HiCacheController:
         self.host_mem_release_queue: Optional[Queue[torch.Tensor]] = None
 
         self.device = self.mem_pool_device.device
+        self._storage_worker_device = storage_worker_device_index(self.device)
         self.transfer_layer_id_max = self.mem_pool_device.layer_num
         self.layer_done_counter = LayerDoneCounter(self.transfer_layer_id_max)
         self.mem_pool_device.register_layer_transfer_counter(self.layer_done_counter)
@@ -576,6 +608,10 @@ class HiCacheController:
         """Create and start the four storage workers; their queues must exist.
         The IO worker starts before the sync thread, which reads its handle."""
         self._storage_worker_failures = {}
+        logger.info(
+            "HiCache storage workers bind to CUDA device %s",
+            getattr(self, "_storage_worker_device", None),
+        )
         self.prefetch_thread = self._start_storage_worker(
             "hicache-prefetch", self.prefetch_thread_func
         )
@@ -599,13 +635,18 @@ class HiCacheController:
     def _run_storage_worker(self, name: str, target: Callable[[], None]) -> None:
         """Run a worker loop. An exception that escapes it is recorded by
         thread name, so dead_storage_workers() reports the death even while a
-        stop is pending, and re-raised: the worker is gone, the rank follows."""
+        stop is pending, and re-raised: the worker is gone, the rank follows.
+        The thread first binds this rank's CUDA device (storage_worker_device_index)."""
         try:
+            self._bind_storage_worker_device()
             target()
         except BaseException as exc:
             self._storage_worker_failures[name] = repr(exc)
             logger.exception("HiCache storage worker %s exited on an exception", name)
             raise
+
+    def _bind_storage_worker_device(self) -> None:
+        bind_storage_worker_device(getattr(self, "_storage_worker_device", None))
 
     def _storage_worker_threads(self) -> List[threading.Thread]:
         """The storage workers started and not yet stopped (a handle that was

@@ -345,8 +345,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.total_prefetch_tokens = 0
         self.total_prefetch_busy_us = 0
         self.total_prefetch_reqs = 0
+        # Every worker below calls the store from its own thread: bind it to this
+        # rank's device first, or Mooncake's NVLink transport opens a context,
+        # streams and events on device 0 (cache_controller.storage_worker_device_index).
         self.load_io_executor = ThreadPoolExecutor(
-            self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
+            self.load_threads,
+            thread_name_prefix=f"mooncake-load-io-tp{tp_rank}",
+            initializer=self._bind_worker_device,
         )
         self.lookup_thread: threading.Thread | None = None
         if self.load_mode == "prefetch" and self.prefetch_async_lookup:
@@ -368,6 +373,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-offload-tp{tp_rank}",
         )
         self.offload_thread.start()
+
+    def _bind_worker_device(self) -> None:
+        from sglang.srt.managers.cache_controller import (
+            bind_storage_worker_device,
+            storage_worker_device_index,
+        )
+
+        bind_storage_worker_device(
+            storage_worker_device_index(torch.device("cuda", self.device))
+            if isinstance(self.device, int)
+            else storage_worker_device_index(self.device)
+        )
 
     def register_buffers(self) -> None:
         from sglang.srt.mem_cache.memory_pool import KVCache
@@ -712,6 +729,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             )
 
     def load_thread_func(self) -> None:
+        self._bind_worker_device()
         while True:
             task = self.load_queue.get()
             try:
@@ -749,6 +767,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.load_queue.task_done()
 
     def lookup_thread_func(self) -> None:
+        self._bind_worker_device()
         while True:
             task = self.lookup_queue.get()
             try:
@@ -1059,6 +1078,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return True
 
     def offload_thread_func(self) -> None:
+        self._bind_worker_device()
         while True:
             task = self.offload_queue.get()
             try:
