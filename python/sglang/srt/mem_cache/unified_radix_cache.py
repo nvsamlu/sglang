@@ -403,6 +403,9 @@ class UnifiedRadixCache(BasePrefixCache):
     _l3_loss_window: Optional[exclusive_l3.L3LossWindow] = None
     _l3_write_keys: Optional[dict] = None
     _evict_trace: Optional["_EvictTrace"] = None
+    # Host evictions that freed less than asked, per pool kind ("kv",
+    # "window"): [calls, tokens short]; logged in the evict trace line.
+    _host_shortfalls: Optional[dict] = None
     # Exclusive L3 move on reload (--enable-hicache-exclusive-l3-move-on-reload)
     # and its reloads waiting for their L3 copy's removal, oldest first.
     _l3_moves_on_reload: bool = False
@@ -973,7 +976,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     f"fence_ok={self._can_fence_write_back_on_streams()} "
                     f"storage={self.enable_storage} "
                     f"exclusive_l3={self._exclusive_l3 is not None} "
-                    f"overlap={self.cache_controller.forward_on_fence_stream}"
+                    f"overlap={self.cache_controller.forward_on_fence_stream} "
+                    f"host_shortfalls={self._format_host_shortfalls()}"
                 ),
             )
         if get_memory().enable_hicache_exclusive_l3_move_on_reload:
@@ -2868,6 +2872,8 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
         freed = result.tracker.get(component_type, 0)
+        if freed < num_tokens:
+            self._note_host_shortfall(component_type, num_tokens - freed)
         if freed < num_tokens and self._victim_pins:
             counters = self._exclusive_l3.counters
             if component_type == BASE_COMPONENT_TYPE:
@@ -2882,6 +2888,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 counters.window_shortfalls += 1
                 counters.window_shortfall_tokens += num_tokens - freed
         return freed
+
+    def _note_host_shortfall(self, component_type: ComponentType, tokens: int) -> None:
+        kind = "kv" if component_type == BASE_COMPONENT_TYPE else "window"
+        if self._host_shortfalls is None:
+            self._host_shortfalls = {}
+        entry = self._host_shortfalls.setdefault(kind, [0, 0])
+        entry[0] += 1
+        entry[1] += tokens
+
+    def _format_host_shortfalls(self) -> str:
+        counts = self._host_shortfalls or {}
+        return ",".join(
+            f"{kind}:{counts.get(kind, (0, 0))[0]}/{counts.get(kind, (0, 0))[1]}"
+            for kind in ("kv", "window")
+        )
 
     # ---- Decode retraction ----
 

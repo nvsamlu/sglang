@@ -2080,6 +2080,12 @@ class _ExclusiveL3Suite:
         self.assertEqual(list(self._pins()), nodes[1:2])
         self.assertEqual(self.tracker.counters.forced_unpins, 1)
         self.assertEqual(self._lost_tokens(), _SEQ)
+        # The shortfall is counted for the evict trace in any mode.
+        calls, short = self.cache._host_shortfalls["kv"]
+        self.assertEqual(calls, 1)
+        self.assertTrue(0 < short <= _SEQ)
+        self.assertEqual(self.tracker.counters.kv_shortfalls, 1)
+        self.assertIn("window:0/0", self.cache._format_host_shortfalls())
 
     def test_victim_mode_releases_a_node_back_on_device(self):
         self._build(lossless=True, watermark=1.0)
