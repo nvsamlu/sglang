@@ -1686,9 +1686,11 @@ class Envs:
     # NextN (MTP) draft: shard eh_proj (2H -> H, BF16, replicated by default)
     # across TP so each draft step reads 1/tp of it. "row": K-sharded plus an
     # all-reduce (standard TP rounding of BF16 partials); "col": N-sharded
-    # plus an all-gather (same per-output dot products). Empty: replicated.
+    # plus an all-gather (same per-output dot products). Empty / "off": replicated.
     # Applies only with tp > 1, no attention DP and no attention CP.
-    SGLANG_NEXTN_EH_PROJ_TP = EnvStr("")
+    # Default "row" (campaign: TP8 K5 C1 -0.137 ms/verify step on fresh servers, real AL and
+    # arith unchanged).
+    SGLANG_NEXTN_EH_PROJ_TP = EnvStr("row")
     # Call sglang.srt.layers.moe.decode_prelude.moe_decode_prelude (a plugin seam:
     # MoE router prediction / expert prefetch) in each sparse decoder layer's
     # decode/verify step. Off: the seam is never called.
