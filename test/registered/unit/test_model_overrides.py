@@ -85,6 +85,7 @@ class TestBoundaryParallelismResolution(CustomTestCase):
                     moe_dp_size=1,
                     cp_strategy=None,
                     cp_kv_layout=None,
+                    pp_stage_cp_min_tokens=0,
                     enable_unified_memory=False,
                     tp_size=4,
                     dp_size=1,
