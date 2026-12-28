@@ -29,9 +29,16 @@ _D_LATENT = 512
 def fp8_sparse_decode_supported(*, kv_dtype: torch.dtype, num_heads: int) -> bool:
     return (
         kv_dtype == torch.float8_e4m3fn
-        and num_heads % 8 == 0
+        and (num_heads % 8 == 0 or (num_heads == 4 and _h4_coverage()))
         and _toolchain_supported()
     )
+
+
+def _h4_coverage() -> bool:
+    # TP16 (4 heads per rank): one 8-head group whose heads 4..7 are padding.
+    from sglang.srt.environ import envs
+
+    return bool(envs.SGLANG_GLM_LOOP_H4_COVERAGE.get())
 
 
 @cache_once
@@ -90,11 +97,18 @@ def _launch_config(*, rows: int, num_heads: int) -> tuple[int, int]:
 
     def cost(config):
         heads_per_group, cluster = config
-        clusters = rows * num_heads // heads_per_group
+        clusters = rows * -(-num_heads // heads_per_group)
         waves = -(-clusters // _clusters_per_wave(cluster))
         return waves * _WAVE_COST[config]
 
-    return min((c for c in _WAVE_COST if num_heads % c[0] == 0), key=cost)
+    return min(
+        (
+            c
+            for c in _WAVE_COST
+            if num_heads % c[0] == 0 or (num_heads == 4 and c[0] == 8)
+        ),
+        key=cost,
+    )
 
 
 def _kv_rows(kv: Optional[torch.Tensor]) -> Optional[torch.Tensor]:

@@ -151,6 +151,9 @@ struct Params {
   int64_t out_row_stride, out_head_stride;
   int head_groups;
   float scale_log2;  // sm_scale * log2(e)
+  // Heads that exist (TP16: 4 < kHeads = 8). Group heads at or past it read a real head's query
+  // (their scores stay finite) and store nothing.
+  int valid_heads;
 };
 
 namespace ptx {
@@ -361,6 +364,12 @@ struct CtaContext {
             (params.keys_b + kTileRowsB - 1) / kTileRowsB);
   }
 
+  // The query head that group head `head` reads: itself, or (past valid_heads) a real one.
+  SGL_DEVICE int q_head(int head) const {
+    const int h = head_begin + head;
+    return h < params.valid_heads ? h : h % params.valid_heads;
+  }
+
   // Tile `tile` holds bank-A keys [tile * kTileRowsA, ...) in rows 0..127 and bank-B keys
   // [tile * kTileRowsB, ...) in rows 128..143 of this CTA's share.
   SGL_DEVICE int bank_a_keys(int tile) const {
@@ -393,9 +402,9 @@ struct CtaContext {
     for (int chunk = tid; chunk < kHeads * (int)kChunksPerHead; chunk += kThreads) {
       const int head = chunk / kChunksPerHead, dim = (chunk % kChunksPerHead) * 8;
       const bf16_t* src = dim < (int)kDv
-                              ? params.q + row * params.q_row_stride + (head_begin + head) * params.q_head_stride + dim
+                              ? params.q + row * params.q_row_stride + q_head(head) * params.q_head_stride + dim
                               : params.q_rope + row * params.q_rope_row_stride +
-                                    (head_begin + head) * params.q_rope_head_stride + (dim - (int)kDv);
+                                    q_head(head) * params.q_rope_head_stride + (dim - (int)kDv);
       device::ptx::cp_async_16B(device::ptx::to_shared(&smem.q_staging[head][dim]), src);
     }
     ptx::cp_async_commit_group();
@@ -490,6 +499,7 @@ struct CtaContext {
     const bool row_ok = params.valid_rows == nullptr || params.valid_rows[row] != 0;
     for (int flat = tid * kDimsPerThread; flat < kHeads * kSliceDims; flat += kThreads * kDimsPerThread) {
       const int head = flat / kSliceDims, slice_dim = flat % kSliceDims;
+      if (head_begin + head >= params.valid_heads) continue;  // a padding head: nothing to store
       float max_all = kNegInf;
 #pragma unroll
       for (int src = 0; src < (int)kCluster; ++src)
@@ -550,8 +560,8 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
       const bool rope = lane & 1;
       const bf16_t* src =
           rope
-              ? params.q_rope + cta.row * params.q_rope_row_stride + (cta.head_begin + head) * params.q_rope_head_stride
-              : params.q + cta.row * params.q_row_stride + (cta.head_begin + head) * params.q_head_stride;
+              ? params.q_rope + cta.row * params.q_rope_row_stride + cta.q_head(head) * params.q_rope_head_stride
+              : params.q + cta.row * params.q_row_stride + cta.q_head(head) * params.q_head_stride;
       device::ptx::cp_async_bulk_g2s(
           &smem.q_staging[head][rope ? kDv : 0], src, rope ? kDrope * 2 : kDv * 2, &smem.q_bar);
     }
@@ -1083,11 +1093,13 @@ struct GlmLoopFp8SparseDecode {
         .verify(idx_a);
 
     const int64_t rows = R.unwrap(), heads = H.unwrap();
-    CHECK_HOST(heads % kHeadsPerGroup == 0)
+    // TP16 GLM LoopLM: 4 heads run as one 8-head group (heads 4..7 padding).
+    CHECK_HOST(heads % kHeadsPerGroup == 0 || (heads < kHeadsPerGroup && kHeadsPerGroup % heads == 0))
         << "glm_loop_fp8_sparse_decode: " << heads << " heads for groups of " << kHeadsPerGroup;
+    const int64_t head_groups = (heads + kHeadsPerGroup - 1) / kHeadsPerGroup;
     CHECK_HOST(Ka.unwrap() % kCluster == 0) << "glm_loop_fp8_sparse_decode: topk_a " << Ka.unwrap();
     CHECK_HOST(kv_b.has_value() == idx_b.has_value()) << "glm_loop_fp8_sparse_decode: kv_b and idx_b go together";
-    const int64_t z = rows * (heads / kHeadsPerGroup);
+    const int64_t z = rows * head_groups;
     CHECK_HOST(z <= 65535) << "glm_loop_fp8_sparse_decode: grid z " << z;
 
     auto params = d::Params{
@@ -1111,8 +1123,9 @@ struct GlmLoopFp8SparseDecode {
         .out = static_cast<bf16_t*>(out.data_ptr()),
         .out_row_stride = out.stride(0),
         .out_head_stride = out.stride(1),
-        .head_groups = static_cast<int>(heads / kHeadsPerGroup),
+        .head_groups = static_cast<int>(head_groups),
         .scale_log2 = static_cast<float>(sm_scale * 1.4426950408889634),
+        .valid_heads = static_cast<int>(heads),
     };
     if (kv_b.has_value()) {
       auto Kb = SymbolicSize{"topk_b"};
