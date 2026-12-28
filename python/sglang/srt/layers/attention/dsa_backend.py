@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     List,
     Literal,
@@ -31,6 +32,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
+    get_forward,
     get_parallel,
     get_platform,
     get_schedule,
@@ -463,6 +465,12 @@ def _apply_q_row_plan(
                 ]
             )
     return q, indices
+
+
+def _megakernel_sparse_mla_decode() -> Optional[Callable[..., Optional[torch.Tensor]]]:
+    """The sparse MLA kernel a covered megakernel step runs, or None."""
+    slots = get_forward().megakernel_slots
+    return None if slots is None else slots.sparse_mla_decode
 
 
 def _restore_live_rows(output: torch.Tensor, plan: Optional[_RowPlan]) -> torch.Tensor:
@@ -5937,9 +5945,13 @@ class DeepseekSparseAttnBackend(
             assert k_rope is not None, "For FP8 path k_rope should not be None."
             if q_rope is None:
                 # CP overlap prepares fused RoPE/FP8 Q/K before the indexer.
-                # Q is already merged and KV already replicated.
+                # Q is already merged and KV already replicated; a megakernel's
+                # fused query has written the KV rows itself (no save).
                 assert cos_sin_cache is None
-                assert q.dtype == k.dtype == k_rope.dtype == torch.float8_e4m3fn
+                assert q.dtype == torch.float8_e4m3fn
+                assert not save_kv_cache or (
+                    k.dtype == k_rope.dtype == torch.float8_e4m3fn
+                )
                 assert q.shape[-1] == self.kv_lora_rank + self.qk_rope_head_dim
             elif cos_sin_cache is None:
                 q, k, k_rope = mla_quantize_for_fp8_no_rope(
@@ -6203,6 +6215,34 @@ class DeepseekSparseAttnBackend(
                 and not torch.cuda.is_current_stream_capturing(),
             )
 
+        if row_plan.meta_pad_rows:
+            # CP graph metadata includes the physical shard's padding; its
+            # eager attention bridge can narrow Q to the live local rows.
+            seq_lens = seq_lens[: row_plan.live_rows]
+
+        sparse_mla = _megakernel_sparse_mla_decode()
+        if (
+            sparse_mla is not None
+            and layer.loop_prefix_layer_id is None  # single-bank layers only
+            and attn_sink is None  # needs the kernel's LSE
+            and self.attn_dcp_size == 1
+            and sparse_mla_top_k_lens is None
+            and envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get() is None
+            and num_heads == layer.tp_q_head_num
+        ):
+            out = sparse_mla(
+                layer=layer,
+                q=q_all,
+                kv_cache=k_cache,
+                page_table=page_table_1,
+                seq_lens=seq_lens,
+                sparse_mla_top_k=sparse_mla_top_k,
+                bmm1_scale=bmm1_scale,
+                max_seq_len=metadata.max_seq_len_k,
+            )
+            if out is not None:
+                return _restore_live_rows(out, row_plan)
+
         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
 
         kernel_heads = trtllm_padded_heads(num_heads)
@@ -6213,10 +6253,6 @@ class DeepseekSparseAttnBackend(
         q = q_all.view(batch_size, 1, kernel_heads, head_dim)
         row_cache = self.sparse_rows(k_cache, memoize=k_cache_is_pool_view)
         kv = row_cache.paged
-        if row_plan.meta_pad_rows:
-            # CP graph metadata includes the physical shard's padding; its
-            # eager attention bridge can narrow Q to the live local rows.
-            seq_lens = seq_lens[: row_plan.live_rows]
 
         if fused_h64 and q.dtype == torch.float8_e4m3fn:
             out = dsa_loop.forward_fused_h64_decode(

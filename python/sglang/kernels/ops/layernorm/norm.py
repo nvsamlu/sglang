@@ -144,8 +144,12 @@ def _jit_rmsnorm_module(
     g128: bool = False,
     mxfp8_g32: bool = False,
     skip_bf16_out: bool = False,
+    pdl_trigger_at_start: bool = False,
 ) -> Module:
-    if skip_bf16_out:
+    if pdl_trigger_at_start:
+        # Only when set: the default instantiation keeps its module name.
+        ext = (addend, g128, mxfp8_g32, skip_bf16_out, True)
+    elif skip_bf16_out:
         ext = (addend, False, True, True)
     elif mxfp8_g32:
         ext = (addend, False, True)
@@ -165,7 +169,7 @@ def _jit_rmsnorm_module(
         *ext,
     )
     wrappers = [("rmsnorm", f"RMSNormKernel<{args}>::run")]
-    if ext:
+    if any(ext[:4]):  # the addend / block-scaled epilogues (not the PDL trigger alone)
         wrappers.append(("rmsnorm_ext", f"RMSNormKernel<{args}>::run_ext"))
     return load_jit(
         "rmsnorm",
@@ -198,9 +202,11 @@ def precompile_rmsnorm(
     g128: bool = False,
     mxfp8_g32: bool = False,
     skip_bf16_out: bool = False,
+    pdl_trigger_at_start: bool = False,
 ) -> RMSNormDispatch:
     """Build both schedules of a signature at once, so a token count seen for the first time
-    (e.g. inside a CUDA graph capture) never compiles."""
+    (e.g. inside a CUDA graph capture) never compiles. ``pdl_trigger_at_start`` lets the
+    kernel launched next with PDL start when the norm starts rather than when it ends."""
     decode, prefill, threshold = _schedule_rmsnorm(dim, dtype.itemsize, mode.fused_add)
     modules = parallel_compile(
         functools.partial(
@@ -214,6 +220,7 @@ def precompile_rmsnorm(
             g128,
             mxfp8_g32,
             skip_bf16_out,
+            pdl_trigger_at_start,
         )
         for s in dict.fromkeys((decode, prefill))
     )
@@ -275,15 +282,19 @@ def fused_add_rmsnorm(
     *,
     cast_x_before_out_mul: bool = False,
     addend: Optional[torch.Tensor] = None,
+    pdl_trigger_at_start: bool = False,
 ) -> None:
     """In place: input = T(input + addend) when given; residual = T(input + residual);
-    input = rmsnorm(residual) * weight."""
+    input = rmsnorm(residual) * weight.
+    ``pdl_trigger_at_start``: the kernel launched next with PDL may start when this one
+    starts; it must not read input or residual before its griddepcontrol.wait."""
     dispatch = precompile_rmsnorm(
         input.size(-1),
         input.dtype,
         RMSNormMode.FUSED_ADD,
         cast_x_before_out_mul,
         addend=addend is not None,
+        pdl_trigger_at_start=pdl_trigger_at_start,
     )
     module = dispatch(input.size(0))
     if addend is None:
