@@ -33,7 +33,12 @@ from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization import Fp8Config
@@ -51,7 +56,13 @@ from sglang.srt.models.deepseek_common.attention_forward_methods import (
 )
 from sglang.srt.models.deepseek_common.utils import enable_nextn_moe_bf16_cast_to_fp8
 from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV3ForCausalLM
-from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_forward,
+    get_model,
+    get_parallel,
+    get_spec,
+)
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils import BumpAllocator, is_cuda, is_npu
 
@@ -60,6 +71,27 @@ logger = logging.getLogger(__name__)
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+
+
+def _eh_proj_tp_mode() -> str:
+    """How eh_proj is split across TP: "" (replicated), "row" or "col"."""
+    mode = (envs.SGLANG_NEXTN_EH_PROJ_TP.get() or "").strip().lower()
+    if mode in ("", "0", "off", "none", "replicated"):
+        return ""
+    if mode not in ("row", "col"):
+        raise ValueError(
+            f"SGLANG_NEXTN_EH_PROJ_TP must be row, col or empty, got {mode!r}"
+        )
+    parallel = get_parallel()
+    if (
+        parallel.tp_size <= 1
+        or parallel.attn_tp_size != parallel.tp_size
+        or parallel.attn_cp_size != 1
+    ):
+        # Under attention DP or CP the draft's tokens are not replicated
+        # across the TP group, so a TP-sharded projection would mix ranks.
+        return ""
+    return mode
 
 
 class DeepseekModelNextN(nn.Module):
@@ -106,6 +138,27 @@ class DeepseekModelNextN(nn.Module):
                 config.hidden_size,
                 bias=False,
                 quant_config=quant_config,
+                prefix=add_prefix("eh_proj", prefix),
+            )
+        elif (eh_mode := _eh_proj_tp_mode()) == "row":
+            # Each rank reads its K slice; partial sums are all-reduced in
+            # forward (reduce_results=False keeps the reduction explicit).
+            self.eh_proj = RowParallelLinear(
+                2 * config.hidden_size,
+                config.hidden_size,
+                bias=False,
+                input_is_parallel=False,
+                reduce_results=False,
+                quant_config=None,
+                prefix=add_prefix("eh_proj", prefix),
+            )
+        elif eh_mode == "col":
+            self.eh_proj = ColumnParallelLinear(
+                2 * config.hidden_size,
+                config.hidden_size,
+                bias=False,
+                gather_output=True,
+                quant_config=None,
                 prefix=add_prefix("eh_proj", prefix),
             )
         else:
@@ -290,6 +343,15 @@ class DeepseekModelNextN(nn.Module):
             )
         if isinstance(self.eh_proj, ReplicatedLinear):
             hidden_states, _ = self.eh_proj(eh_input)
+        elif isinstance(self.eh_proj, RowParallelLinear):
+            # The draft's rows are replicated across TP: never take the
+            # sequence-parallel reduce-scatter path here.
+            with get_forward().scoped(sp_active=False):
+                partial, _ = self.eh_proj(eh_input, skip_all_reduce=True)
+            hidden_states = tensor_model_parallel_all_reduce(partial)
+        elif isinstance(self.eh_proj, ColumnParallelLinear):
+            with get_forward().scoped(sp_active=False):
+                hidden_states, _ = self.eh_proj(eh_input)
         elif (
             isinstance(self.eh_proj, nn.Linear)
             and self.eh_proj.bias is None

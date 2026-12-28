@@ -1648,6 +1648,12 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
+    # NextN (MTP) draft: shard eh_proj (2H -> H, BF16, replicated by default)
+    # across TP so each draft step reads 1/tp of it. "row": K-sharded plus an
+    # all-reduce (standard TP rounding of BF16 partials); "col": N-sharded
+    # plus an all-gather (same per-output dot products). Empty: replicated.
+    # Applies only with tp > 1, no attention DP and no attention CP.
+    SGLANG_NEXTN_EH_PROJ_TP = EnvStr("")
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,
