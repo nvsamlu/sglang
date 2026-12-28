@@ -75,6 +75,13 @@ def bind_eagle_draft_sharded_topk1(
     supports_sharded_draft_topk1: bool,
 ) -> None:
     model = getattr(draft_runner, "model", None)
+    # SGLANG_OPT_DISABLE_SHARDED_DRAFT_TOPK1=1 keeps the stock draft top-1 (full-vocab
+    # logits all-gather + argmax) under SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION: the
+    # vocab-shard argmax exchange works only for a greedy draft.
+    if __import__("os").environ.get(
+        "SGLANG_OPT_DISABLE_SHARDED_DRAFT_TOPK1", "0"
+    ).lower() in ("1", "true", "yes"):
+        return
     if (
         not supports_sharded_draft_topk1
         or model is None

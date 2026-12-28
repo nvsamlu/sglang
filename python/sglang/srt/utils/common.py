@@ -489,12 +489,35 @@ def fast_topk(values, topk, dim):
 
 
 # Can be more general if it is used in multiple places (keep it simple and thus not general now)
+# SGLANG_OPT_LAZY_ZERO_ALLOCATOR=1: zero a BumpAllocator's buffer on its first
+# allocate() instead of at construction. Model forwards build one per forward and
+# most decode paths never allocate from it; under CUDA graph capture the eager
+# torch.zeros becomes a memset node that costs ~8 us of idle GPU time per replayed
+# forward (GB300: ~2.5 us before and ~5 us after the node). Bit-identical: a buffer
+# that is allocated from is zeroed exactly as before; one that is not is never read.
+_LAZY_ZERO_ALLOCATOR = os.environ.get("SGLANG_OPT_LAZY_ZERO_ALLOCATOR", "0").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+
 class BumpAllocator:
     def __init__(self, buffer_size: int, dtype, device):
-        self._buffer = torch.zeros((buffer_size,), dtype=dtype, device=device)
+        self._size = buffer_size
+        if _LAZY_ZERO_ALLOCATOR:
+            self._buffer = None
+            self._dtype = dtype
+            self._device = device
+        else:
+            self._buffer = torch.zeros((buffer_size,), dtype=dtype, device=device)
         self._pointer = 0
 
     def allocate(self, size: int):
+        if self._buffer is None:
+            self._buffer = torch.zeros(
+                (self._size,), dtype=self._dtype, device=self._device
+            )
         assert self._pointer + size <= len(self._buffer)
         output = self._buffer[self._pointer : self._pointer + size]
         self._pointer += size

@@ -38,6 +38,7 @@ def _bounded_col_splits(rows: int, num_col_blocks: int) -> int:
         "real_page_table_stride_0",
         "max_len",
         "bs",
+        "seq_len_offset",
         "num_splits",
     ]
 )
@@ -64,6 +65,7 @@ def _fused_dsa_decode_metadata_kernel(
     bs,
     max_len,
     num_splits,
+    seq_len_offset,
     dsa_index_topk: tl.constexpr,
     physical_page_size: tl.constexpr,
     HAS_REAL_PAGE_TABLE: tl.constexpr,
@@ -78,7 +80,7 @@ def _fused_dsa_decode_metadata_kernel(
         offs_b = tl.arange(0, BLOCK_BS)
         mask_b = offs_b < bs
         seq = tl.load(seq_lens + offs_b * seq_lens_stride, mask=mask_b, other=0)
-        seq_i32 = seq.to(tl.int32)
+        seq_i32 = tl.where(mask_b, seq.to(tl.int32) + seq_len_offset, 0)
         dsa_seq = tl.minimum(seq_i32, dsa_index_topk)
 
         cu = tl.cumsum(seq_i32, 0)
@@ -107,7 +109,7 @@ def _fused_dsa_decode_metadata_kernel(
         seq_lens + row * seq_lens_stride,
         mask=row < bs,
         other=0,
-    ).to(tl.int32)
+    ).to(tl.int32) + seq_len_offset
     num_live_blocks = tl.minimum(
         tl.cdiv(tl.maximum(kv_len, 0), BLOCK_N),
         tl.cdiv(max_len, BLOCK_N),
@@ -163,8 +165,12 @@ def fused_dsa_decode_metadata(
     dsa_index_topk: int,
     physical_page_size: int,
     v2p: Optional[torch.Tensor] = None,
+    seq_len_offset: int = 0,
 ) -> None:
     """Fill decode-graph DSA metadata (seqlens + page tables) from req_to_token.
+
+    ``seq_len_offset`` is added to every ``seq_lens`` entry in-kernel (a chain
+    draft step's ``seq_lens + draft_decode_len``), saving the separate add.
 
     ``page_table_1`` (the wide page_size=1 table) is optional: pass ``None`` to
     skip materializing it and write only the compact ``real_page_table``
@@ -242,6 +248,7 @@ def fused_dsa_decode_metadata(
         bs,
         max_len,
         num_splits,
+        seq_len_offset,
         dsa_index_topk,
         physical_page_size,
         has_real_page_table,

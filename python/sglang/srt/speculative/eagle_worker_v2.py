@@ -158,6 +158,11 @@ _is_xpu = is_xpu()
 
 logger = logging.getLogger(__name__)
 
+# draft-glue D: fold the per-step mrope_positions.add_(1) into the topk=1 finalize.
+_FOLD_DRAFT_MROPE_ADD = __import__("os").environ.get(
+    "SGLANG_OPT_FOLD_DRAFT_MROPE_ADD", "0"
+).lower() in ("1", "true", "yes")
+
 
 def _select_spec_graph_runner_cls(
     *,
@@ -1074,12 +1079,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         )
                         mrope_updated = mrope_commit is not None
                     elif _is_cuda or _is_hip:
+                        fold_mrope = (
+                            mrope_commit if _FOLD_DRAFT_MROPE_ADD else None
+                        )
                         topk_p, topk_index = draft_topk1_postprocess(
                             logits_output.next_token_logits,
                             forward_batch.positions,
                             draft_tokens_topk1,
                             i + 1,
+                            mrope_positions=fold_mrope,
                         )
+                        mrope_updated = fold_mrope is not None
                     else:
                         topk_index = torch.argmax(
                             logits_output.next_token_logits, dim=-1, keepdim=True

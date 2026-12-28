@@ -72,6 +72,45 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 
+# draft-glue C: enorm + hnorm + cat as one DualRMSNormKernel launch writing both
+# halves of eh_input. Per row it runs the JIT rmsnorm_kernel's tile schedule and
+# arithmetic (same RMSNormTile, accumulation chains, reduction and rounding), so it
+# is bit-identical to the two RMSNorm calls it replaces whenever those would take
+# the JIT path (checked by _dual_eh_norm_ok).
+_DUAL_EH_NORM = os.environ.get("SGLANG_OPT_DRAFT_DUAL_EH_NORM", "0").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+
+def _jit_plain_rmsnorm(norm: nn.Module, x: torch.Tensor) -> bool:
+    return (
+        isinstance(norm, RMSNorm)
+        and norm.use_jit_rmsnorm
+        and not norm.cast_x_before_out_mul
+        and norm.variance_size_override is None
+        and norm._quant_linear is None
+        and not norm._attach_mxfp8_g32
+        and norm.weight.dtype == x.dtype
+    )
+
+
+def _dual_eh_norm_ok(
+    enorm: nn.Module, hnorm: nn.Module, x: torch.Tensor, h: torch.Tensor
+) -> bool:
+    if not (_DUAL_EH_NORM and _is_cuda and x.ndim == 2 and h.ndim == 2):
+        return False
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if is_batch_invariant_mode_enabled():
+        return False
+    if not (_jit_plain_rmsnorm(enorm, x) and _jit_plain_rmsnorm(hnorm, h)):
+        return False
+    from sglang.kernels.ops.layernorm.norm import can_use_dual_rmsnorm
+
+    return can_use_dual_rmsnorm(x, h, enorm.weight.data, hnorm.weight.data)
+
 
 def _eh_proj_tp_mode() -> str:
     """How eh_proj is split across TP: "" (replicated), "row" or "col"."""
@@ -332,6 +371,27 @@ class DeepseekModelNextN(nn.Module):
                 self.enorm.weight,
                 self.hnorm.weight,
                 self.enorm.variance_epsilon,
+            )
+        elif _DUAL_EH_NORM and _dual_eh_norm_ok(
+            self.enorm, self.hnorm, input_embeds, previous_hidden_states
+        ):
+            from sglang.kernels.ops.layernorm.norm import fused_dual_rmsnorm
+
+            hidden = input_embeds.shape[-1]
+            eh_input = torch.empty(
+                (input_embeds.shape[0], hidden + previous_hidden_states.shape[-1]),
+                dtype=input_embeds.dtype,
+                device=input_embeds.device,
+            )
+            fused_dual_rmsnorm(
+                input_embeds,
+                self.enorm.weight.data,
+                eh_input[:, :hidden],
+                self.enorm.variance_epsilon,
+                previous_hidden_states,
+                self.hnorm.weight.data,
+                eh_input[:, hidden:],
+                self.hnorm.variance_epsilon,
             )
         else:
             eh_input = torch.cat(

@@ -50,11 +50,20 @@ def _draft_topk1_finalize_kernel(
     draft_tokens,
     draft_tokens_stride,
     draft_token_column,
+    mrope_ptr,
+    mrope_stride0,
     num_splits: tl.constexpr,
     WRITE_DRAFT_TOKEN: tl.constexpr,
+    UPDATE_MROPE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
+    if UPDATE_MROPE:
+        # Advance the 3 MRoPE position rows with the 1-D positions (folds the
+        # caller's separate mrope_positions.add_(1) launch).
+        for d in tl.static_range(3):
+            off = d * mrope_stride0 + row
+            tl.store(mrope_ptr + off, tl.load(mrope_ptr + off) + 1)
     offsets = tl.arange(0, BLOCK)
     mask = offsets < num_splits
     vals = tl.load(
@@ -130,8 +139,12 @@ def draft_topk1_postprocess(
     positions: torch.Tensor,
     draft_tokens: torch.Tensor | None = None,
     draft_token_column: int = 0,
+    mrope_positions: torch.Tensor | None = None,
 ):
     """Argmax draft logits for topk=1 and advance positions.
+
+    If ``mrope_positions`` ([3, bs], unit inner stride) is given, its rows are
+    advanced by one in the finalize kernel as well.
 
     PyTorch eager argmax reduces each row with too little parallelism for the
     GLM/DSV4 vocab widths in CUDA graph replay. This split reduction exposes
@@ -156,6 +169,12 @@ def draft_topk1_postprocess(
         assert draft_tokens.shape[0] == next_token_logits.shape[0]
         assert draft_tokens.stride(1) == 1
         assert 0 <= draft_token_column < draft_tokens.shape[1]
+    update_mrope = mrope_positions is not None
+    if update_mrope:
+        assert mrope_positions.ndim == 2
+        assert mrope_positions.shape == (3, next_token_logits.shape[0])
+        assert mrope_positions.stride(1) == 1
+        assert mrope_positions.device == next_token_logits.device
 
     bs, vocab_size = next_token_logits.shape
     topk_p = torch.empty((bs, 1), dtype=torch.float32, device=next_token_logits.device)
@@ -196,8 +215,11 @@ def draft_topk1_postprocess(
         draft_tokens if write_draft_token else topk_index,
         draft_tokens.stride(0) if write_draft_token else 0,
         draft_token_column,
+        mrope_positions if update_mrope else positions,
+        mrope_positions.stride(0) if update_mrope else 0,
         num_splits,
         WRITE_DRAFT_TOKEN=write_draft_token,
+        UPDATE_MROPE=update_mrope,
         BLOCK=triton.next_power_of_2(num_splits),
         num_warps=1,
     )

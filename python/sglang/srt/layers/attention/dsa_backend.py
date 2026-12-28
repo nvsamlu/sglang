@@ -42,13 +42,24 @@ from sglang.srt.runtime_context import (
 )
 
 logger = logging.getLogger(__name__)
+
+# draft-glue E2: seeded chain-draft decode steps reuse the draft-extend's indexer
+# top-k, so their captured graphs never run the indexer. With this switch their
+# per-replay metadata skips the (unread) paged-MQA schedule / top-k v2 plan refresh
+# and folds the draft-chain seq_lens offset into the fused metadata kernel.
+_LEAN_DRAFT_DECODE_METADATA = __import__("os").environ.get(
+    "SGLANG_OPT_LEAN_DRAFT_DECODE_METADATA", "0"
+).lower() in ("1", "true", "yes")
 from sglang.kernels.ops._cuda_arch_guard import SM100_SM103_CAPABILITIES
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
     gather_cast_kv_fp8_pad_paged,
     gather_dequant_requant_fp8_paged_dsa,
 )
-from sglang.kernels.ops.attention.dsa.metadata import gather_physical_token_table
+from sglang.kernels.ops.attention.dsa.metadata import (
+    fused_dsa_decode_metadata,
+    gather_physical_token_table,
+)
 from sglang.kernels.ops.attention.dsa.shard_q_layout import swap_leading_dims
 from sglang.kernels.ops.attention.dsa.transform_index import (
     prepare_trtllm_nope_sparse_metadata,
@@ -1436,6 +1447,16 @@ class DeepseekSparseAttnBackend(
             topk=self.topk,
         )
         self.use_fused_topk = should_use_dsa_fused_topk(seed_dsa_topk_from_draft_extend)
+        # Seeded chain-draft decode steps: the captured graph reads the seed top-k,
+        # never the indexer schedule (see _LEAN_DRAFT_DECODE_METADATA). The seedless
+        # step-0 graph variant runs the indexer, so it keeps the full refresh.
+        self._lean_draft_decode_metadata = bool(
+            _LEAN_DRAFT_DECODE_METADATA
+            and is_multistep_draft
+            and seed_dsa_topk_from_draft_extend
+            and self.draft_decode_len > 0
+            and not should_use_eagle_draft_noseed_cuda_graph()
+        )
         if envs.SGLANG_DSA_FUSE_TOPK.get() and not self.use_fused_topk:
             print_warning_once(
                 "Disabling fused DSA top-k for IndexShare under PD disaggregation."
@@ -3323,12 +3344,23 @@ class DeepseekSparseAttnBackend(
         if forward_mode.is_decode_or_idle():
             # Normal Decode
             max_len = self._graph_page_table_width(metadata)
-            seq_lens = self._with_draft_chain(seq_lens)
+            fold_chain = (
+                self._lean_draft_decode_metadata
+                and is_cuda()
+                and self._fused_decode_metadata is fused_dsa_decode_metadata
+                and self.dsa_index_kpool <= 1
+            )
+            if fold_chain:
+                fused_extra = {"seq_len_offset": self.draft_decode_len}
+            else:
+                fused_extra = {}
+                seq_lens = self._with_draft_chain(seq_lens)
 
             if (
                 (is_cuda() or _is_hip) and self.dsa_index_kpool <= 1
             ) or self.experimental_kpool_metadata_fusion:
                 self._fused_decode_metadata(
+                    **fused_extra,
                     seq_lens=seq_lens,
                     req_pool_indices=req_pool_indices,
                     req_to_token=self.req_to_token,
@@ -3535,7 +3567,12 @@ class DeepseekSparseAttnBackend(
                 metadata.dsa_cache_seqlens_int32.copy_(dsa_cache_seqlens)
 
         # Update DeepGEMM paged MQA schedule metadata outside the captured graph.
-        if is_cuda() and (
+        lean_draft_decode = (
+            self._lean_draft_decode_metadata and forward_mode.is_decode_or_idle()
+        )
+        if lean_draft_decode:
+            pass
+        elif is_cuda() and (
             forward_mode.is_decode_or_idle()
             or forward_mode.is_target_verify()
             or forward_mode.is_draft_extend_v2()
