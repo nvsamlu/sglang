@@ -74,10 +74,12 @@ def _worker(*, switch, cuda=True, topk=1, dp_attention=False):
     worker.__dict__.update(
         topk=topk,
         _target_worker=_target_worker(),
+        # the image's init_attention_backends offers the draft runner the sharded
+        # top-1 LM head; a hot-token draft (and one without a model) keeps the stock one
         _draft_worker=SimpleNamespace(
             init_attention_backends=lambda: None,
-            draft_runner=SimpleNamespace(),
-            hot_token_id=None,
+            draft_runner=SimpleNamespace(model=None),
+            hot_token_id=0,
         ),
         # the rest of what verify hands run_eagle_verify
         req_to_token_pool=None,
