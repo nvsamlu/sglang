@@ -250,6 +250,35 @@ def check_mega_moe_num_experts(num_experts: int, ep_size: int) -> None:
     )
 
 
+@functools.lru_cache(maxsize=1)
+def log_deep_gemm_build() -> str:
+    """Log once which DeepGEMM build serves MegaMoE: the sgl-deep-gemm distribution version (a campaign build
+    reads 0.3.0+g<commit>), the package path and the MegaMoE kernel header's git blob hash, so a server log shows
+    whether e.g. the s1 header is the one being JIT-compiled."""
+    import hashlib
+    import importlib.metadata
+
+    import deep_gemm
+
+    try:
+        version = importlib.metadata.version("sgl-deep-gemm")
+    except importlib.metadata.PackageNotFoundError:
+        version = getattr(deep_gemm, "__version__", "unknown")
+    pkg = os.path.dirname(os.path.abspath(deep_gemm.__file__))
+    header = os.path.join(
+        pkg, "include", "deep_gemm", "impls", "sm100_fp8_fp4_mega_moe_inference.cuh"
+    )
+    try:
+        with open(header, "rb") as f:
+            data = f.read()
+        blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()[:12]
+    except OSError:
+        blob = "absent"
+    msg = f"MegaMoE: deep_gemm {version} at {pkg}; sm100 MegaMoE header blob {blob}"
+    logger.info(msg)
+    return msg
+
+
 def _get_mega_moe_symm_buffer(
     group,
     num_experts: int,
@@ -284,6 +313,7 @@ def _get_mega_moe_symm_buffer(
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
+            log_deep_gemm_build()
             shape = (
                 group,
                 num_experts,
