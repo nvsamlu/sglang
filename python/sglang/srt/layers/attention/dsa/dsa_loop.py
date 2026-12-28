@@ -335,15 +335,20 @@ def trtllm_split_decode_applies(
     )
 
 
-# (max rows, CTAs per row, keys per tile, tiles in flight). Up to 32 rows keep the
-# multi-CTA wave configs; 33..72 rows use 2 splits (1 wave on 148/152 SMs); above 72
-# rows both single- and dual-bank stay on this kernel with coalesced single-split drain
-# and fused MRoPE+FP8 prep with PDL overlap.
+# (max rows, CTAs per row, keys per tile, tiles in flight). Up to 46 rows each row
+# takes the most CTAs whose clusters still fit one wave (max active clusters at 1 CTA/SM
+# on 152 SMs: 15 of 7-9, 23 of 6, 36 of 4, 46 of 3), in 128-key tiles (campaign, depk-1
+# A0: 36 rows 19.6 -> 13.4 us, 42 rows 19.7 -> 16.6 us, 18-30 rows -0.8..-1.2 us per
+# layer; only the merge order changes). 47..72 rows use 2 splits; above 72 rows both
+# single- and dual-bank stay on this kernel with coalesced single-split drain and fused
+# MRoPE+FP8 prep with PDL overlap. The image's table was
+# 12:9:128:2,16:6:128:2,24:5:64:4,32:4:64:4 below 72 rows (SGLANG_GLM_LOOP_H64_SPLITS
+# restores it).
 FUSED_H64_SPLITS = (
-    (12, 9, 128, 2),
-    (16, 6, 128, 2),
-    (24, 5, 64, 4),
-    (32, 4, 64, 4),
+    (15, 9, 128, 2),
+    (18, 6, 128, 2),
+    (36, 4, 128, 2),
+    (46, 3, 128, 2),
     (72, 2, 128, 2),
     (152, 1, 128, 2),
     (224, 2, 128, 2),
