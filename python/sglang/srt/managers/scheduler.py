@@ -118,6 +118,10 @@ from sglang.srt.disaggregation.kv_events import (
     gather_kv_events_dp_rank_hosts,
     uses_dynamo_format,
 )
+from sglang.srt.disaggregation.late_dp_placement import (
+    eligible_for_late_placement,
+    maybe_create_decode_late_placement,
+)
 from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
     current_disaggregation_mode,
@@ -667,6 +671,7 @@ class Scheduler(
         # Parse args
         self.server_args = server_args
         self.nccl_port = port_args.nccl_port
+        self.decode_placement_ipc_name = port_args.decode_placement_ipc_name
         self.schedule_policy = get_schedule().schedule_policy
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
         self.abort_on_priority_when_disabled = (
@@ -2061,6 +2066,9 @@ class Scheduler(
                 draft_kv_ring=draft_kv_ring,
                 corrector_context=corrector_context,
                 corrector_on_wire=corrector_on_wire,
+                late_placement=maybe_create_decode_late_placement(
+                    self.decode_placement_ipc_name
+                ),
             )
 
             self.disagg_decode_admit_cap = maybe_create_decode_admit_cap(
@@ -4077,6 +4085,8 @@ class Scheduler(
                 disagg_mode=self.disaggregation_mode,
                 routed_dp_rank=recv_req.routed_dp_rank,
                 disagg_prefill_dp_rank=recv_req.disagg_prefill_dp_rank,
+                decode_late_placed=recv_req.decode_late_placed,
+                decode_late_placement_eligible=eligible_for_late_placement(recv_req),
                 kv_hints=recv_req.kv_hints,
                 vocab_size=self.model_config.token_id_vocab_size,
                 priority=recv_req.priority,

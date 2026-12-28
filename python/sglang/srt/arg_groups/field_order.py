@@ -632,5 +632,6 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_use_chain_top_p_sampling",
     "disaggregation_decode_admission_cap",
     "disaggregation_decode_admission_max_wait_ms",
+    "disaggregation_decode_late_dp_placement",
 )
 # fmt: on
