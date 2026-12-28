@@ -7,7 +7,7 @@ import threading
 import time
 import zlib
 from array import array
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from http import HTTPStatus
@@ -218,6 +218,9 @@ _PP_STORE_OPEN_ERROR_TICKS = 100
 # Exclusive L3 move on reload removes a reload's L3 copy this long past the
 # backend's read lease; arbitrary, covers other ranks' reads landing later.
 _L3_MOVE_LEASE_MARGIN_S = 1.0
+# Exclusive L3 victim mode: writes of a pinned node retried after a short ack
+# before its pin is released (its pages may then go unstored). Arbitrary.
+_VICTIM_WRITE_RETRIES = 3
 
 
 class _PPSyncAddressRelay:
@@ -390,6 +393,15 @@ class UnifiedRadixCache(BasePrefixCache):
     _exclusive_l3: Optional[exclusive_l3.ExclusiveL3Tracker] = None
     # Whether this rank logs the exclusive L3 summary (TP rank 0 of its stage).
     _exclusive_l3_reports: bool = False
+    # Exclusive L3 victim mode (SGLANG_HICACHE_EXCLUSIVE_L3_LOSSLESS): the host
+    # lock held on each host-only node not yet in L3, oldest pin first, and the
+    # short acks per pinned node; None when off.
+    _victim_pins: Optional[OrderedDict] = None
+    _victim_write_failures: Optional[dict] = None
+    # L3 loss check (SGLANG_HICACHE_L3_LOSS_WINDOW_TOKENS): recently written
+    # keys and, per write in flight, its page keys; None when off.
+    _l3_loss_window: Optional[exclusive_l3.L3LossWindow] = None
+    _l3_write_keys: Optional[dict] = None
     _evict_trace: Optional["_EvictTrace"] = None
     # Exclusive L3 move on reload (--enable-hicache-exclusive-l3-move-on-reload)
     # and its reloads waiting for their L3 copy's removal, oldest first.
@@ -766,6 +778,12 @@ class UnifiedRadixCache(BasePrefixCache):
         self._restart_storage_totals()
         if self._exclusive_l3 is not None:
             self._exclusive_l3.reset()
+        if self._victim_pins is not None:
+            # The tree reset dropped their locks with their nodes.
+            self._victim_pins.clear()
+            self._victim_write_failures.clear()
+        if self._l3_write_keys is not None:
+            self._l3_write_keys.clear()
         if self._l3_pending_moves is not None:
             # Their nodes and host slots are gone; a slot's next owner is not
             # the reload's.
@@ -939,6 +957,12 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         if get_memory().enable_hicache_exclusive_l3:
             self._init_exclusive_l3()
+        loss_window = envs.SGLANG_HICACHE_L3_LOSS_WINDOW_TOKENS.get()
+        if loss_window > 0:
+            self._l3_loss_window = exclusive_l3.L3LossWindow(
+                window_tokens=loss_window, page_size=self.page_size
+            )
+            self._l3_write_keys = {}
         trace_s = envs.SGLANG_HICACHE_EVICT_TRACE_S.get()
         if trace_s and (
             self.tp_world_size == 1 or torch.distributed.get_rank(group=self.tp_group) == 0
@@ -1008,13 +1032,26 @@ class UnifiedRadixCache(BasePrefixCache):
                 "--enable-hicache-exclusive-l3: set but inactive (%s)", reason
             )
             return
+        watermark = envs.SGLANG_HICACHE_EXCLUSIVE_L3_WATERMARK.get()
+        max_inflight = envs.SGLANG_HICACHE_EXCLUSIVE_L3_MAX_INFLIGHT_TOKENS.get()
         self._exclusive_l3 = exclusive_l3.ExclusiveL3Tracker(
             host_tokens=self.cache_controller.mem_pool_host.logical_size,
             page_size=self.page_size,
-            watermark=exclusive_l3.WATERMARK,
-            max_inflight_tokens=exclusive_l3.MAX_INFLIGHT_TOKENS,
+            watermark=exclusive_l3.WATERMARK if watermark is None else watermark,
+            max_inflight_tokens=(
+                exclusive_l3.MAX_INFLIGHT_TOKENS if max_inflight is None else max_inflight
+            ),
         )
         tracker = self._exclusive_l3
+        if envs.SGLANG_HICACHE_EXCLUSIVE_L3_LOSSLESS.get():
+            self._victim_pins = OrderedDict()
+            self._victim_write_failures = {}
+            log_info_on_rank0(
+                logger,
+                "--enable-hicache-exclusive-l3: victim mode (each host-only node "
+                "stays host-locked until its L3 write lands; host eviction frees "
+                "only stored pages unless it cannot free enough otherwise)",
+            )
         self._exclusive_l3_reports = (
             self.tp_world_size == 1
             or torch.distributed.get_rank(group=self.tp_group) == 0
@@ -1087,6 +1124,11 @@ class UnifiedRadixCache(BasePrefixCache):
         # The storage hand-offs stop waiting for the stream-fenced copies once
         # exclusive L3 is off.
         self.wait_fenced_writes()
+        if self._victim_pins is not None:
+            for node_id in list(self._victim_pins):
+                self._unpin_victim(node_id)
+            self._victim_pins = None
+            self._victim_write_failures = None
         self._exclusive_l3 = None
         self._l3_moves_on_reload = False
         self._l3_pending_moves = None
@@ -1703,6 +1745,115 @@ class UnifiedRadixCache(BasePrefixCache):
         # The tree core hands out a node's host slots only in a backup spec.
         spec = self.tree_core.build_storage_backup_spec(node_id, False)
         self._exclusive_l3.on_demote(node_id, spec.host_value)
+        if self._victim_pins is not None and not self._exclusive_l3.is_stored(
+            spec.host_value
+        ):
+            self._pin_victim(node_id)
+
+    # ---- Exclusive L3 victim mode: host locks on unstored host-only nodes ----
+    # A FULL host lock covers only its node; host eviction is leaf-first, so the
+    # ancestors of a pinned node stay too, and a host-only parent is pinned when
+    # its child's write lands (it is the next leaf). Every pin and release runs
+    # on the scheduler thread at points every rank reaches with identical trees.
+
+    def _pin_victim(self, node_id: NodeId) -> None:
+        pins = self._victim_pins
+        if node_id in pins:
+            return
+        pins[node_id] = self.inc_host_lock_ref(node_id).to_dec_params()
+        self._exclusive_l3.counters.pins_taken += 1
+
+    def _unpin_victim(self, node_id: NodeId) -> bool:
+        params = self._victim_pins.pop(node_id, None)
+        self._victim_write_failures.pop(node_id, None)
+        if params is None:
+            return False
+        try:
+            self.dec_host_lock_ref(node_id, params)
+        except KeyError:
+            # Only a tree reset removes a pinned node, and it clears the pins.
+            logger.warning("exclusive L3 victim pin on a node gone: %d", node_id)
+        return True
+
+    def _pin_host_only_unstored(self, node_id: NodeId) -> None:
+        if not self._is_host_only(node_id):
+            return
+        spec = self.tree_core.build_storage_backup_spec(node_id, False)
+        if spec is not None and not self._exclusive_l3.is_stored(spec.host_value):
+            self._pin_victim(node_id)
+
+    def _host_only_parent(self, node_id: NodeId) -> Optional[NodeId]:
+        (path,) = self.tree_core.collect_path_info([node_id])
+        if len(path) > 1 and path[-2].full_value_len is None:
+            return path[-2].node_id
+        return None
+
+    def _settle_victim_pin(
+        self, node_id: NodeId, *, requested_tokens: int, agreed_tokens: int
+    ) -> None:
+        """A write of a pinned node landed: release it once it is stored whole,
+        pinning its host-only parent first (the next leaf once this node may
+        go); after a short ack, write it again first, up to a cap."""
+        tracker = self._exclusive_l3
+        if node_id not in self._victim_pins:
+            return
+        if agreed_tokens < requested_tokens:
+            failures = self._victim_write_failures.get(node_id, 0) + 1
+            if failures <= _VICTIM_WRITE_RETRIES and self._is_host_only(node_id):
+                self._victim_write_failures[node_id] = failures
+                tracker.counters.write_retries += 1
+                tracker.queue_next(node_id)
+                return
+            tracker.counters.write_giveups += 1
+        parent = self._host_only_parent(node_id)
+        if parent is not None:
+            self._pin_host_only_unstored(parent)
+        self._unpin_victim(node_id)
+
+    def _sweep_victim_pins(self) -> None:
+        """Release the pins of nodes back on device (their host copy is a
+        duplicate now) and queue any pinned node neither queued nor in flight."""
+        tracker = self._exclusive_l3
+        for node_id in list(self._victim_pins):
+            if not self._is_host_only(node_id):
+                self._unpin_victim(node_id)
+            elif not tracker.has_write_in_flight(node_id):
+                tracker.ensure_queued(node_id)
+
+    def _release_victim_pins(
+        self, shortfall: int, component_type: ComponentType
+    ) -> int:
+        """A host eviction freed ``shortfall`` too few tokens with every
+        evictable page gone: release the oldest pins with no write in flight,
+        one at a time, evicting again after each, until the shortfall is
+        covered. Their pages go unstored (counted as dropped); a released node
+        the evictions left in place is pinned again at the front."""
+        tracker = self._exclusive_l3
+        freed = 0
+        released = []
+        for node_id in list(self._victim_pins):
+            if freed >= shortfall:
+                break
+            if tracker.has_write_in_flight(node_id):
+                continue
+            released.append((node_id, self._host_only_parent(node_id)))
+            self._unpin_victim(node_id)
+            tracker.counters.forced_unpins += 1
+            result = self.tree_core.drive_host_eviction(
+                component_type, shortfall - freed
+            )
+            self._apply_eviction_result(result)
+            freed += result.tracker.get(component_type, 0)
+        # Pin again what the evictions left: a released node still on host, or
+        # the host-only parent of one they took (now a leaf).
+        for node_id, parent in reversed(released):
+            keep = node_id if self._is_host_only(node_id) else parent
+            if keep is None or not self._is_host_only(keep):
+                continue
+            self._pin_host_only_unstored(keep)
+            if keep in self._victim_pins:
+                self._victim_pins.move_to_end(keep, last=False)
+        return freed
 
     def _note_l3_reload(
         self, operation, insert_result, host_indices, completed_tokens: int
@@ -2716,7 +2867,10 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
-        return result.tracker.get(component_type, 0)
+        freed = result.tracker.get(component_type, 0)
+        if freed < num_tokens and self._victim_pins:
+            freed += self._release_victim_pins(num_tokens - freed, component_type)
+        return freed
 
     # ---- Decode retraction ----
 
@@ -3615,6 +3769,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self._backup_requested_tokens[operation_id] = (
             len(spec.hash_value) * self.page_size
         )
+        if self._l3_write_keys is not None:
+            self._l3_write_keys[operation_id] = spec.hash_value
         return operation_id
 
     def is_backuped(self, node_id: NodeId) -> bool:
@@ -4740,6 +4896,29 @@ class UnifiedRadixCache(BasePrefixCache):
                 evidence=evidence,
             )
 
+    def _note_l3_lookup(self, operation) -> None:
+        """L3 loss check: one rank-agreed lookup verdict (a cut query's is not)."""
+        chain = operation.all_hash_values
+        if chain is None or getattr(operation, "deadline_expired", False):
+            return
+        offset = getattr(operation, "prefetch_kv_page_offset", 0)
+        restorable = offset + operation.storage_hit_count // self.page_size
+        verdicts = getattr(operation, "query_pool_hit_pages", None) or {}
+        kv_pages = verdicts.get(PoolName.KV, restorable)
+        self._l3_loss_window.on_lookup(
+            chain, kv_hit_pages=kv_pages, restorable_pages=min(restorable, kv_pages)
+        )
+
+    def _report_l3_loss_window(self) -> None:
+        if not (
+            self.tp_world_size == 1
+            or torch.distributed.get_rank(group=self.tp_group) == 0
+        ):
+            return
+        line = self._l3_loss_window.take_summary(now=time.monotonic())
+        if line is not None:
+            logger.info("%s (stage %d)", line, self.pp_rank)
+
     def _record_storage_swa_gap(self, operation) -> None:
         """Remember where storage's Full KV ends when the rank-agreed hit stops
         short of it for want of an SWA window: the request recomputes that KV,
@@ -5120,6 +5299,8 @@ class UnifiedRadixCache(BasePrefixCache):
                         self.discard_storage_prefetch_accounting(request)
                     continue
                 self._record_storage_swa_gap(operation)
+                if self._l3_loss_window is not None:
+                    self._note_l3_lookup(operation)
                 if hit_tokens > 0:
                     self._record_storage_prefetch_hit(request, hit_tokens)
                 if operation.is_terminated():
@@ -5324,6 +5505,12 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             self._backup_requested_tokens.pop(operation.id, None)
             entry = self.ongoing_backup.pop(operation.id, None)
+            if self._l3_write_keys is not None:
+                keys = self._l3_write_keys.pop(operation.id, None)
+                if keys is not None:
+                    self._l3_loss_window.on_written(
+                        list(keys[: agreed_tokens // page_size])
+                    )
             if self._exclusive_l3 is not None and requested_tokens is not None:
                 self._settle_exclusive_l3_write(
                     operation,
@@ -5400,6 +5587,12 @@ class UnifiedRadixCache(BasePrefixCache):
         (path,) = self.tree_core.collect_path_info([node_id])
         if len(path) > 1 and path[-2].full_value_len is None:
             tracker.queue_next(path[-2].node_id)
+        if self._victim_pins is not None:
+            self._settle_victim_pin(
+                node_id,
+                requested_tokens=requested_tokens,
+                agreed_tokens=agreed_tokens,
+            )
 
     def _write_oldest_host_pages_to_l3(self) -> None:
         """Exclusive L3: write the oldest host-only nodes ahead of their host
@@ -5408,17 +5601,25 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._l3_pending_moves:
             self._remove_due_l3_copies()
         tracker.compact_queue(keep=self._is_host_only)
+        if self._victim_pins:
+            self._sweep_victim_pins()
         host_pool = self.cache_controller.mem_pool_host
         used_tokens = host_pool.logical_size - host_pool.available_size()
         while tracker.wants_write(used_tokens=used_tokens):
             node_id = tracker.pop_oldest()
-            if tracker.has_write_in_flight(node_id) or not self._is_host_only(node_id):
+            if tracker.has_write_in_flight(node_id):
+                continue
+            if not self._is_host_only(node_id):
                 # Back on device: its next demote queues it again.
+                if self._victim_pins is not None:
+                    self._unpin_victim(node_id)
                 continue
             spec = self.tree_core.build_storage_backup_spec(
                 node_id, self.hicache_storage_pass_prefix_keys
             )
             if spec is None or tracker.is_stored(spec.host_value):
+                if self._victim_pins is not None:
+                    self._unpin_victim(node_id)
                 continue
             tracker.on_write_issued(
                 self._write_storage_spec(node_id, spec), node_id, spec.host_value
@@ -5437,10 +5638,14 @@ class UnifiedRadixCache(BasePrefixCache):
         tracker = self._exclusive_l3
         if self._l3_moves_on_reload:
             tracker.counters.remove_misses = self.cache_controller.storage_remove_misses
+        if self._victim_pins is not None:
+            tracker.counters.pinned_nodes = len(self._victim_pins)
         if self._exclusive_l3_reports and tracker.take_summary(now=time.monotonic()):
             logger.info(
                 tracker.counters.summary(
-                    stage=self.pp_rank, moves=self._l3_moves_on_reload
+                    stage=self.pp_rank,
+                    moves=self._l3_moves_on_reload,
+                    victim=self._victim_pins is not None,
                 )
             )
 
@@ -5563,9 +5768,12 @@ class UnifiedRadixCache(BasePrefixCache):
             # L3 is empty now: every storage-presence belief is stale, and a
             # retained positive would skip that page's backup forever.
             self.storage_existence_cache.clear()
+            if self._l3_loss_window is not None:
+                self._l3_loss_window.reset()
             if self._exclusive_l3 is not None:
                 # The mode stays on; pages already host-only are now untracked:
-                # neither written ahead of eviction nor counted lost.
+                # neither written ahead of eviction nor counted lost (victim
+                # pins stay: the sweep queues their nodes again).
                 self._exclusive_l3.reset()
             if self._l3_pending_moves is not None:
                 # No reload has an L3 copy left to remove.
@@ -6368,6 +6576,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self._vote_prefetch_deadlines()
             if self._exclusive_l3 is not None:
                 self._write_oldest_host_pages_to_l3()
+            if self._l3_loss_window is not None:
+                self._report_l3_loss_window()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
         if self._settle is not None:

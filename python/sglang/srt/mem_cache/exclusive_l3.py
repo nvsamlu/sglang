@@ -93,8 +93,19 @@ class ExclusiveL3Counters(msgspec.Struct):
     moved_tokens: int = 0
     move_cancelled_tokens: int = 0
     remove_misses: int = 0
+    # Victim mode (lossless): host locks taken on host-only nodes not yet in
+    # L3 and the number held at the last summary, releases forced by a host
+    # eviction that could not free enough otherwise (their pages may then go
+    # unstored), and writes retried or given up after a short ack.
+    pins_taken: int = 0
+    pinned_nodes: int = 0
+    forced_unpins: int = 0
+    write_retries: int = 0
+    write_giveups: int = 0
 
-    def summary(self, *, stage: int, moves: bool = False) -> str:
+    def summary(
+        self, *, stage: int, moves: bool = False, victim: bool = False
+    ) -> str:
         line = (
             f"HiCache exclusive L3 stage {stage}: written {self.written_tokens}, "
             f"write failures {self.failed_tokens} (kv {self.kv_failures}, "
@@ -106,6 +117,12 @@ class ExclusiveL3Counters(msgspec.Struct):
             line += (
                 f", reload moves {self.moved_tokens} (cancelled "
                 f"{self.move_cancelled_tokens}, remove misses {self.remove_misses})"
+            )
+        if victim:
+            line += (
+                f", victim pins taken {self.pins_taken} (held {self.pinned_nodes}, "
+                f"forced releases {self.forced_unpins}), write retries "
+                f"{self.write_retries} (given up {self.write_giveups})"
             )
         return line
 
@@ -284,6 +301,12 @@ class ExclusiveL3Tracker:
         for node_id in [n for n in self._queue if not keep(n)]:
             del self._queue[node_id]
 
+    def ensure_queued(self, node_id: NodeId) -> None:
+        """Queue a node last unless it is queued already (a victim pin whose
+        queue entry a reset or a stale pop dropped)."""
+        if node_id not in self._queue:
+            self._queue[node_id] = None
+
     def queue_next(self, node_id: NodeId) -> None:
         """Queue a node ahead of the rest (a split prefix of a written node)."""
         if node_id not in self._queue:
@@ -324,3 +347,83 @@ class ExclusiveL3Tracker:
             torch.where(on_device, torch.full_like(state, _STORED_ON_DEVICE), state),
         )
         return node_id
+
+
+class L3LossWindow:
+    """L3 loss check: the page keys of this server's last ``window_tokens``
+    rank-agreed written tokens, oldest first. A rank-agreed L3 lookup whose KV
+    hit stops on one of them counts a loss: a page written recently enough to
+    be expected in L3 (the window is sized below the store's capacity) that
+    the store no longer has or never stored. Also counts lookups whose KV hit
+    runs past the last restorable SWA window (KV stored, window not).
+    Measurement only: nothing reads these counts back."""
+
+    def __init__(self, *, window_tokens: int, page_size: int):
+        self.page_size = page_size
+        self.max_pages = max(1, window_tokens // page_size)
+        self._keys: OrderedDict[str, None] = OrderedDict()
+        self.written_tokens = 0
+        self.lookups = 0
+        self.lookup_kv_hit_tokens = 0
+        self.lookup_restorable_tokens = 0
+        self.lost_lookups = 0
+        self.lost_tokens = 0
+        self.swa_gap_lookups = 0
+        self.swa_gap_tokens = 0
+        self._reported: tuple = ()
+        self._reported_at = float("-inf")
+
+    def reset(self) -> None:
+        self._keys.clear()
+
+    def on_written(self, keys: list) -> None:
+        for key in keys:
+            self._keys[key] = None
+            self._keys.move_to_end(key)
+        self.written_tokens += len(keys) * self.page_size
+        while len(self._keys) > self.max_pages:
+            self._keys.popitem(last=False)
+
+    def on_lookup(
+        self, chain: list, *, kv_hit_pages: int, restorable_pages: int
+    ) -> None:
+        """``chain`` is the queried page-key chain, ``kv_hit_pages`` the
+        rank-agreed KV prefix present in L3 and ``restorable_pages`` the
+        prefix usable with its SWA window, both counted from the chain start."""
+        page_size = self.page_size
+        self.lookups += 1
+        self.lookup_kv_hit_tokens += kv_hit_pages * page_size
+        self.lookup_restorable_tokens += restorable_pages * page_size
+        if restorable_pages < kv_hit_pages:
+            self.swa_gap_lookups += 1
+            self.swa_gap_tokens += (kv_hit_pages - restorable_pages) * page_size
+        if kv_hit_pages >= len(chain) or chain[kv_hit_pages] not in self._keys:
+            return
+        run = 0
+        for key in chain[kv_hit_pages:]:
+            if key not in self._keys:
+                break
+            run += 1
+        self.lost_lookups += 1
+        self.lost_tokens += run * page_size
+
+    def take_summary(self, *, now: float) -> Optional[str]:
+        snapshot = (
+            self.written_tokens,
+            self.lookups,
+            self.lost_lookups,
+            self.swa_gap_lookups,
+        )
+        if snapshot == self._reported or now - self._reported_at < _SUMMARY_PERIOD_S:
+            return None
+        self._reported = snapshot
+        self._reported_at = now
+        return (
+            f"HiCache L3 loss check: written {self.written_tokens} tokens "
+            f"(window {len(self._keys) * self.page_size} of "
+            f"{self.max_pages * self.page_size}), lookups {self.lookups} "
+            f"(kv hit {self.lookup_kv_hit_tokens}, restorable "
+            f"{self.lookup_restorable_tokens} tokens), lost {self.lost_lookups} "
+            f"lookups ({self.lost_tokens} tokens), swa-window gaps "
+            f"{self.swa_gap_lookups} lookups ({self.swa_gap_tokens} tokens)"
+        )

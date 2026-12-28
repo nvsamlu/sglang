@@ -1115,6 +1115,22 @@ class Envs:
     # with window (SWA) tree components; upstream #56676 fences only PD prefill
     # without overlap and full-attention KV. Off: upstream scope.
     SGLANG_HICACHE_EXCLUSIVE_L3_WIDE_FENCE = EnvBool(False)
+    # Exclusive L3 victim mode: host-lock each host-only node not yet in L3 from
+    # its demote until its write lands, so host eviction frees only pages L3
+    # holds (or device duplicates); the oldest locks are released only when a
+    # host eviction cannot free what it was asked otherwise. Off: upstream
+    # #56665, whose host eviction drops pages the write-ahead has not stored.
+    SGLANG_HICACHE_EXCLUSIVE_L3_LOSSLESS = EnvBool(False)
+    # Exclusive L3 write-ahead: host-pool use fraction at which the oldest
+    # host-only pages start going to L3 (also sets the written-ahead reserve,
+    # 1 - this), and the cap on tokens in flight. Unset: exclusive_l3.WATERMARK
+    # and MAX_INFLIGHT_TOKENS (0.9, 65536).
+    SGLANG_HICACHE_EXCLUSIVE_L3_WATERMARK = EnvFloat(None)
+    SGLANG_HICACHE_EXCLUSIVE_L3_MAX_INFLIGHT_TOKENS = EnvInt(None)
+    # Measurement: count L3 lookups whose KV hit stops on a page key among this
+    # server's last N written tokens (expected in L3), logged on TP rank 0 each
+    # minute with any write policy; 0 disables.
+    SGLANG_HICACHE_L3_LOSS_WINDOW_TOKENS = EnvInt(0)
     # Log a breakdown of write-back eviction host time (fence / host wait / evict)
     # on TP rank 0 every N seconds; 0 disables.
     SGLANG_HICACHE_EVICT_TRACE_S = EnvFloat(0.0)

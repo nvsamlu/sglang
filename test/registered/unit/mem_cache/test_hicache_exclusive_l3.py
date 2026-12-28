@@ -327,6 +327,8 @@ def _build_cache(
     prefetch_threshold: int = _PAGE,
     pp_rank: int = 0,
     pp_size: int = 1,
+    lossless: bool = False,
+    loss_window_tokens: int = 0,
 ):
     """A FULL-only cache on ``tree_core_backend`` with the file L3 backend in
     ``storage_dir`` (unless ``storage_backend`` is None), a staged L2 engine,
@@ -379,6 +381,10 @@ def _build_cache(
         )
     cleanup.enter_context(
         envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(storage_dir)
+    )
+    cleanup.enter_context(envs.SGLANG_HICACHE_EXCLUSIVE_L3_LOSSLESS.override(lossless))
+    cleanup.enter_context(
+        envs.SGLANG_HICACHE_L3_LOSS_WINDOW_TOKENS.override(loss_window_tokens)
     )
     # The file backend holds no read leases, so with no margin a reload's L3
     # copy goes at once; a test that parks the removal reports a lease instead.
@@ -918,6 +924,8 @@ class _ExclusiveL3Suite:
         query_ahead: bool = False,
         move_on_reload: bool = False,
         read_lease_s: float = 0.0,
+        lossless: bool = False,
+        loss_window_tokens: int = 0,
     ):
         cleanup = contextlib.ExitStack()
         self.addCleanup(cleanup.close)
@@ -936,6 +944,8 @@ class _ExclusiveL3Suite:
             query_ahead=query_ahead,
             move_on_reload=move_on_reload,
             read_lease_s=read_lease_s,
+            lossless=lossless,
+            loss_window_tokens=loss_window_tokens,
         )
         self.cache, self.cc = cache, cache.cache_controller
         self.engine = self.cc.l2_transfer_engine
@@ -1990,6 +2000,149 @@ class _ExclusiveL3Suite:
         self.writes.assert_not_called()
 
 
+    # ---- Victim mode (SGLANG_HICACHE_EXCLUSIVE_L3_LOSSLESS) ----
+
+    def _pins(self):
+        return self.cache._victim_pins
+
+    def test_victim_mode_pins_each_unstored_host_node_until_its_write_lands(self):
+        self._build(lossless=True, watermark=1.0)
+        nodes = self._insert_seqs(_DEVICE_SEQS + 2)
+        self.assertEqual(list(self._pins()), nodes[:2])
+        self.assertEqual(self.tracker.counters.pins_taken, 2)
+        self.writes.assert_not_called()
+        # Writes start; each landed write releases its node's pin.
+        self.tracker.start_used_tokens = 0
+        self._settle_writes()
+        self.assertEqual(self._written_nodes(nodes), nodes[:2])
+        self.assertEqual(list(self._pins()), [])
+        self.cache.evict_host(2 * _SEQ)
+        self.assertEqual(self._lost_tokens(), 0)
+        self.assertEqual(self.tracker.counters.forced_unpins, 0)
+
+    def test_victim_mode_evicts_a_written_node_before_an_older_unwritten_one(self):
+        """Upstream evicts in host LRU order and drops the older node whose
+        write failed; victim mode keeps it pinned, retries it, and evicts the
+        written one."""
+        self._build(lossless=True, max_inflight_tokens=2 * _SEQ)
+        retries = mock.patch.object(urc_module, "_VICTIM_WRITE_RETRIES", 10**6)
+        retries.start()
+        self.addCleanup(retries.stop)
+        nodes = self._insert_seqs(_DEVICE_SEQS + 2)
+        chain0 = self.cache.tree_core.get_hash_values(nodes[0])
+        real_backend = self.cc.storage_backend
+        self.cc.storage_backend = _KeyedBackend(real_backend, chain0)
+        _tick_until(
+            self.cache,
+            lambda: nodes[1] not in self._pins()
+            and self.tracker.counters.write_retries >= 1,
+        )
+        self.assertIn(nodes[0], self._pins())
+        self.cache.evict_host(_SEQ)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
+        self.assertEqual(_match(self.cache, _seq(1)).host_hit_length, 0)
+        self.assertEqual(self._lost_tokens(), 0)
+        # The store recovers: the next retry lands and releases the pin.
+        self.cc.storage_backend = real_backend
+        _tick_until(self.cache, lambda: nodes[0] not in self._pins())
+        self._settle_writes()
+        self.assertEqual(self._stored_pages(chain0), 2)
+        self.cache.evict_host(_SEQ)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
+        self.assertEqual(self._lost_tokens(), 0)
+        self.assertEqual(self.tracker.counters.dropped_unstored_tokens, 0)
+
+    def test_victim_mode_gives_up_a_node_whose_writes_keep_failing(self):
+        self._build(lossless=True, max_inflight_tokens=_SEQ)
+        nodes = self._insert_seqs(_DEVICE_SEQS + 1)
+        chain0 = self.cache.tree_core.get_hash_values(nodes[0])
+        self.cc.storage_backend = _KeyedBackend(self.cc.storage_backend, chain0)
+        _tick_until(self.cache, lambda: nodes[0] not in self._pins())
+        self._settle_writes()
+        counters = self.tracker.counters
+        self.assertEqual(counters.write_retries, urc_module._VICTIM_WRITE_RETRIES)
+        self.assertEqual(counters.write_giveups, 1)
+        self.assertEqual(self.writes.call_count, 1 + urc_module._VICTIM_WRITE_RETRIES)
+        self.cache.evict_host(_SEQ)
+        self.assertEqual(self._lost_tokens(), _SEQ)
+
+    def test_victim_mode_releases_the_oldest_pin_when_eviction_cannot_free_enough(
+        self,
+    ):
+        self._build(lossless=True, watermark=1.0)
+        nodes = self._insert_seqs(_DEVICE_SEQS + 2)
+        self.assertEqual(self.cache.evict_host(_SEQ), _SEQ)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
+        self.assertEqual(_match(self.cache, _seq(1)).host_hit_length, _SEQ)
+        self.assertEqual(list(self._pins()), nodes[1:2])
+        self.assertEqual(self.tracker.counters.forced_unpins, 1)
+        self.assertEqual(self._lost_tokens(), _SEQ)
+
+    def test_victim_mode_releases_a_node_back_on_device(self):
+        self._build(lossless=True, watermark=1.0)
+        nodes = self._insert_seqs(_DEVICE_SEQS + 1)
+        self.assertEqual(list(self._pins()), nodes[:1])
+        # Fresh KV for its tokens makes it a device duplicate (and demotes
+        # another node, pinned in turn); the tick's sweep releases it.
+        _insert(self.cache, self.allocator, _seq(0))
+        self.assertFalse(self.cache.tree_core.is_full_device_evicted(nodes[0]))
+        self.cache.check_hicache_events()
+        self.assertNotIn(nodes[0], self._pins())
+        self.assertEqual(len(self._pins()), 1)
+        self.cache.evict_host(_SEQ)
+        self.assertEqual(_match(self.cache, _seq(0)).device_prefix_len, _SEQ)
+        self.assertEqual(self._lost_tokens(), 0)
+        self.assertEqual(self.tracker.counters.forced_unpins, 0)
+
+    def test_victim_mode_pins_a_split_prefix_before_releasing_its_suffix(self):
+        self._build(lossless=True)
+        tokens = _seq(0, pages=4)
+        node = _insert(self.cache, self.allocator, tokens)
+        for i in range(1, 1 + (_DEVICE_SEQS * _SEQ - len(tokens)) // _SEQ):
+            _insert(self.cache, self.allocator, _seq(i))
+        self.cache.evict(EvictParams(num_tokens=len(tokens)))
+        self.assertEqual(list(self._pins()), [node])
+        chain = self.cache.tree_core.get_hash_values(node)
+        _match(self.cache, tokens[: 2 * _PAGE] + [7] * _PAGE)
+        _tick_until(self.cache, lambda: self.writes.call_count == 2)
+        self._settle_writes()
+        self.assertEqual(self.tracker.counters.pins_taken, 2)
+        self.assertEqual(list(self._pins()), [])
+        self.assertEqual(self._stored_pages(chain), 4)
+        self.cache.evict_host(len(tokens))
+        self.assertEqual(self._lost_tokens(), 0)
+
+    def test_turning_victim_mode_off_releases_its_pins(self):
+        self._build(lossless=True, watermark=1.0)
+        nodes = self._insert_seqs(_DEVICE_SEQS + 2)
+        self.assertEqual(len(self._pins()), 2)
+        self.cache._disengage_exclusive_l3("test")
+        self.assertIsNone(self.cache._victim_pins)
+        # Unpinned, both are evictable.
+        self.assertEqual(self.cache.evict_host(2 * _SEQ), 2 * _SEQ)
+        self.assertEqual(_match(self.cache, _seq(1)).host_hit_length, 0)
+        self.assertEqual(len(nodes), _DEVICE_SEQS + 2)
+
+    def test_l3_loss_window_counts_a_lookup_missing_a_recently_written_page(self):
+        # Flag off: every host insert is written at once (any policy is checked).
+        self._build(exclusive=False, loss_window_tokens=16 * _SEQ)
+        nodes = self._insert_seqs(_DEVICE_SEQS + 2)
+        self._settle_writes()
+        window = self.cache._l3_loss_window
+        self.assertEqual(window.written_tokens, 2 * _SEQ)
+        chain0 = self.cache.tree_core.get_hash_values(nodes[0])
+        self.cache.evict_host(2 * _SEQ)
+        # seq1 is served from L3; seq0's store copy is hidden (lost).
+        self._prefetch(self.cache.root_node_handle(), _seq(1))
+        self.assertEqual((window.lookups, window.lost_lookups), (1, 0))
+        self.cc.storage_backend = _HidingBackend(
+            self.cc.storage_backend, caps={chain0[0]: 1}
+        )
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self.assertEqual(window.lookups, 2)
+        self.assertEqual((window.lost_lookups, window.lost_tokens), (1, _PAGE))
+
+
 class TestExclusiveL3PythonCore(_ExclusiveL3Suite, CustomTestCase):
     tree_core_backend = "python"
 
@@ -2071,6 +2224,29 @@ class TestExclusiveL3TrackerPageStates(CustomTestCase):
         tracker.record_lost(4)
         self.assertFalse(tracker.take_summary(now=30.0))
         self.assertTrue(tracker.take_summary(now=60.0))
+
+
+class TestL3LossWindow(CustomTestCase):
+    def test_counts_misses_on_recent_keys_and_swa_window_gaps(self):
+        window = exclusive_l3.L3LossWindow(window_tokens=16, page_size=4)
+        window.on_written(["a", "b", "c"])
+        # A hit stopping on a written key: a loss of the written run after it.
+        window.on_lookup(["a", "b", "c", "x"], kv_hit_pages=1, restorable_pages=1)
+        self.assertEqual((window.lost_lookups, window.lost_tokens), (1, 8))
+        # A hit stopping on a key never written (or aged out) is no loss.
+        window.on_lookup(["a", "b", "c", "x"], kv_hit_pages=3, restorable_pages=2)
+        self.assertEqual(window.lost_lookups, 1)
+        self.assertEqual((window.swa_gap_lookups, window.swa_gap_tokens), (1, 4))
+        # The window keeps the last 4 pages written.
+        window.on_written(["d", "e"])
+        window.on_lookup(["a"], kv_hit_pages=0, restorable_pages=0)
+        self.assertEqual(window.lost_lookups, 1)
+        window.on_lookup(["e"], kv_hit_pages=0, restorable_pages=0)
+        self.assertEqual(window.lost_lookups, 2)
+        line = window.take_summary(now=0.0)
+        self.assertIn("lost 2 lookups (12 tokens)", line)
+        self.assertIn("swa-window gaps 1 lookups (4 tokens)", line)
+        self.assertIsNone(window.take_summary(now=10.0))
 
 
 class TestL3SettleWindow(CustomTestCase):
