@@ -737,7 +737,237 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_mxfp8_kernel(
   }
 }
 
+// dep-1 (campaign): the same W_UV bmm with fused MXFP8 g32 output quant for 9..32 activation rows (DEP decode at
+// attention-TP1 runs 12-36 rows per rank). kMPad (16/24/32) is the row count rounded up to whole m16n8k16 N-tiles;
+// the real row count m is a runtime argument, so one JIT variant serves every m in (kMPad - 8, kMPad].
+// Per output element the math is the <= 8-row kernel's: the same mma.sync over the same K split, the same warp-order
+// fp32 reduction, bf16 rounding, then the same per-row 32-column ue8m0 quant (mma columns are independent).
+template <uint32_t kMPad, uint32_t kNumWarps, uint32_t kChunksPerWarp, uint32_t kOutCols>
+SGL_DEVICE void mma_reduce_tile_to_smem_mt(
+    const uint4 (&w_lo)[kChunksPerWarp],
+    const uint4 (&w_hi)[kChunksPerWarp],
+    const uint4 (&xv)[kMPad / kMmaN][kChunksPerWarp],
+    float (&s_red)[kNumWarps][kTileN][kMPad],
+    float (&s_out)[kMPad][kOutCols],
+    const uint32_t warp,
+    const uint32_t group,
+    const uint32_t quad,
+    const uint32_t col_offset,
+    const bool sync_before_store,
+    const uint32_t m) {
+  constexpr uint32_t kMTiles = kMPad / kMmaN;
+  float acc[kMTiles][4];
+#pragma unroll
+  for (uint32_t mt = 0; mt < kMTiles; ++mt) {
+    acc[mt][0] = 0.0f;
+    acc[mt][1] = 0.0f;
+    acc[mt][2] = 0.0f;
+    acc[mt][3] = 0.0f;
+  }
+#pragma unroll
+  for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
+#pragma unroll
+    for (uint32_t mt = 0; mt < kMTiles; ++mt) {
+      mma_bf16(acc[mt], w_lo[c].x, w_hi[c].x, w_lo[c].y, w_hi[c].y, xv[mt][c].x, xv[mt][c].y);
+      mma_bf16(acc[mt], w_lo[c].z, w_hi[c].z, w_lo[c].w, w_hi[c].w, xv[mt][c].z, xv[mt][c].w);
+    }
+  }
+
+  if (sync_before_store) {
+    __syncthreads();
+  }
+#pragma unroll
+  for (uint32_t mt = 0; mt < kMTiles; ++mt) {
+    s_red[warp][group][mt * kMmaN + 2 * quad] = acc[mt][0];
+    s_red[warp][group][mt * kMmaN + 2 * quad + 1] = acc[mt][1];
+    s_red[warp][group + 8][mt * kMmaN + 2 * quad] = acc[mt][2];
+    s_red[warp][group + 8][mt * kMmaN + 2 * quad + 1] = acc[mt][3];
+  }
+  __syncthreads();
+
+  constexpr uint32_t kThreads = kNumWarps * 32;
+  constexpr uint32_t kEntries = kTileN * kMPad;
+  constexpr uint32_t kEntriesPerThread = (kEntries + kThreads - 1) / kThreads;
+  const uint32_t t = threadIdx.x;
+
+#pragma unroll
+  for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
+    const uint32_t e = t + i * kThreads;
+    const uint32_t m_idx = e % kMPad;
+    if (e < kEntries && m_idx < m) {
+      float sum = 0.0f;
+#pragma unroll
+      for (uint32_t w_i = 0; w_i < kNumWarps; ++w_i) {
+        sum += s_red[w_i][e / kMPad][m_idx];
+      }
+      s_out[m_idx][col_offset + (e / kMPad)] = __bfloat162float(__float2bfloat16_rn(sum));
+    }
+  }
+}
+
+// kMinBlocks: CTAs per SM the compiler must fit (register cap); 512 CTAs over 152 SMs make occupancy a wave-count cliff.
+template <uint32_t kMPad, uint32_t K, uint32_t kNumWarps, uint32_t kChunksPerWarp, bool kUsePDL, uint32_t kMinBlocks = 1>
+__global__ void __launch_bounds__(kNumWarps * 32, kMinBlocks) bf16_bmm_small_m_mxfp8_mt_kernel(
+    fp8_e4m3_t* __restrict__ q_out,
+    uint8_t* __restrict__ scales_out,
+    const bf16_t* __restrict__ x,
+    const int64_t x_s0,
+    const int64_t x_s1,
+    const bf16_t* __restrict__ w_t,
+    const int64_t w_head_stride,
+    const uint32_t num_n_groups,
+    const uint32_t n_groups,
+    const uint32_t n_col_blocks,
+    const uint32_t m) {
+  constexpr uint32_t kKPerWarp = kChunksPerWarp * kChunkK;
+  constexpr uint32_t kThreads = kNumWarps * 32;
+  constexpr uint32_t kMTiles = kMPad / kMmaN;
+  static_assert(K == kNumWarps * kKPerWarp, "K must equal kNumWarps * kChunksPerWarp * 32");
+  static_assert(kMPad % kMmaN == 0 && kMTiles >= 2 && kMTiles <= 4, "9..32 activation rows");
+
+  __shared__ float s_red[kNumWarps][kTileN][kMPad];
+  __shared__ float s_out[kMPad][32];
+
+  const uint32_t warp = threadIdx.x / 32;
+  const uint32_t lane = threadIdx.x % 32;
+  const uint32_t group = lane / 4;
+  const uint32_t quad = lane % 4;
+  const uint32_t g = blockIdx.x;
+  const uint32_t head = g / num_n_groups;
+  const uint32_t n_group = g % num_n_groups;
+  const uint32_t k0 = warp * kKPerWarp;
+  const bf16_t* w_head = w_t + static_cast<size_t>(head) * w_head_stride;
+  const uint64_t total_cols = static_cast<uint64_t>(n_groups) * 32ull;
+
+  constexpr uint32_t kTilesPerCta = 2;
+  const uint32_t tile_base = n_group * kTilesPerCta;
+  uint4 w_lo[2][kChunksPerWarp];
+  uint4 w_hi[2][kChunksPerWarp];
+  load_weight_tile<K, kChunksPerWarp>(w_head, tile_base * kTileN, k0, group, quad, w_lo[0], w_hi[0]);
+
+  device::PDLWaitPrimary<kUsePDL>();
+
+  uint4 xv[kMTiles][kChunksPerWarp];
+#pragma unroll
+  for (uint32_t mt = 0; mt < kMTiles; ++mt) {
+    const uint32_t row = mt * kMmaN + group;
+#pragma unroll
+    for (uint32_t c = 0; c < kChunksPerWarp; ++c) {
+      if (row < m) {
+        xv[mt][c] = *reinterpret_cast<const uint4*>(
+            x + static_cast<int64_t>(row) * x_s0 + static_cast<int64_t>(head) * x_s1 + k0 + c * kChunkK + quad * 8);
+      } else {
+        xv[mt][c] = make_uint4(0, 0, 0, 0);
+      }
+    }
+  }
+
+#pragma unroll
+  for (uint32_t ti = 0; ti < kTilesPerCta; ++ti) {
+    const uint32_t cur = ti & 1;
+    const uint32_t nxt = cur ^ 1;
+    if (ti + 1 < kTilesPerCta) {
+      load_weight_tile<K, kChunksPerWarp>(
+          w_head, (tile_base + ti + 1) * kTileN, k0, group, quad, w_lo[nxt], w_hi[nxt]);
+    }
+    mma_reduce_tile_to_smem_mt<kMPad, kNumWarps, kChunksPerWarp>(
+        w_lo[cur], w_hi[cur], xv, s_red, s_out, warp, group, quad, ti * kTileN, ti > 0, m);
+  }
+  __syncthreads();
+
+  for (uint32_t r = warp; r < m; r += kNumWarps) {
+    const float val = s_out[r][lane];
+    const float amax = device::warp::reduce_max(fabsf(val));
+    float inv_scale = 0.0f;
+    const uint8_t sf = ue8m0_scale_from_amax(amax, inv_scale);
+    q_out[static_cast<uint64_t>(r) * total_cols + static_cast<uint64_t>(g) * 32ull + lane] =
+        device::cast<fp8_e4m3_t>(val * inv_scale);
+    if (lane == 0) {
+      scales_out[swizzle_128x4_offset(r, g, n_col_blocks)] = sf;
+    }
+  }
+  {
+    const uint32_t t = threadIdx.x;
+    for (uint32_t r = m + t; r < 128u; r += kThreads) {
+      scales_out[swizzle_128x4_offset(r, g, n_col_blocks)] = 0u;
+    }
+    if (g + 1 == n_groups) {
+      for (uint32_t r = t; r < 128u; r += kThreads) {
+        for (uint32_t pg = n_groups; pg < n_col_blocks * 4u; ++pg) {
+          scales_out[swizzle_128x4_offset(r, pg, n_col_blocks)] = 0u;
+        }
+      }
+    }
+  }
+  device::PDLTriggerSecondary<kUsePDL>();
+}
+
 }  // namespace bf16_bmm_small_m
+
+template <uint32_t kMPad, uint32_t K, uint32_t kNumWarps, uint32_t kChunksPerWarp, bool kUsePDL, uint32_t kMinBlocks = 1>
+struct Bf16BmmSmallMMxfp8Mt {
+  static void
+  run(const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView w_t,
+      const tvm::ffi::TensorView q_out,
+      const tvm::ffi::TensorView scales_out) {
+    using namespace host;
+    auto M = SymbolicSize{"M"};
+    auto H = SymbolicSize{"H"};
+    auto N = SymbolicSize{"N"};
+    auto TotalCols = SymbolicSize{"TotalCols"};
+    auto ScaleBytes = SymbolicSize{"ScaleBytes"};
+    auto x_s0 = SymbolicSize{"x_s0"};
+    auto x_s1 = SymbolicSize{"x_s1"};
+    auto w_s0 = SymbolicSize{"w_s0"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({M, H, K})
+        .with_strides({x_s0, x_s1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(x);
+    TensorMatcher({H, N, K})
+        .with_strides({w_s0, K, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(w_t);
+    TensorMatcher({M, TotalCols}).with_dtype<fp8_e4m3_t>().with_device(device).verify(q_out);
+    TensorMatcher({ScaleBytes}).with_dtype<uint8_t>().with_device(device).verify(scales_out);
+    const int64_t m = M.unwrap();
+    const int64_t h = H.unwrap();
+    const int64_t n = N.unwrap();
+    CHECK_HOST(m > static_cast<int64_t>(kMPad) - 8 && m <= static_cast<int64_t>(kMPad))
+        << "rows " << m << " outside this variant's (" << kMPad - 8 << ", " << kMPad << "]";
+    CHECK_HOST(n % 32 == 0) << "N must be a multiple of 32, got " << n;
+    CHECK_HOST(TotalCols.unwrap() == h * n) << "q_out cols mismatch";
+    CHECK_HOST((x_s0.unwrap() * 2) % 16 == 0 && (x_s1.unwrap() * 2) % 16 == 0)
+        << "x row/head strides must be 16-byte aligned";
+    const uint32_t num_n_groups = static_cast<uint32_t>(n / 32);
+    const uint32_t n_groups = static_cast<uint32_t>(h) * num_n_groups;
+    const uint32_t n_col_blocks = (n_groups + 3u) / 4u;
+    CHECK_HOST(static_cast<uint64_t>(ScaleBytes.unwrap()) == 128ull * n_col_blocks * 4ull)
+        << "scales_out size mismatch";
+    constexpr auto kernel = bf16_bmm_small_m::bf16_bmm_small_m_mxfp8_mt_kernel<kMPad, K, kNumWarps, kChunksPerWarp, kUsePDL, kMinBlocks>;
+    auto launcher = host::LaunchKernel(dim3{n_groups}, kNumWarps * 32, x.device());
+    launcher.enable_pdl(kUsePDL);
+    launcher(
+        kernel,
+        static_cast<fp8_e4m3_t*>(q_out.data_ptr()),
+        static_cast<uint8_t*>(scales_out.data_ptr()),
+        static_cast<const bf16_t*>(x.data_ptr()),
+        x.stride(0),
+        x.stride(1),
+        static_cast<const bf16_t*>(w_t.data_ptr()),
+        w_t.stride(0),
+        num_n_groups,
+        n_groups,
+        n_col_blocks,
+        static_cast<uint32_t>(m));
+  }
+};
 
 template <uint32_t kM, uint32_t K, uint32_t kNumWarps, uint32_t kChunksPerWarp, bool kUsePDL, bool kCluster2 = false>
 struct Bf16BmmSmallMMxfp8 {

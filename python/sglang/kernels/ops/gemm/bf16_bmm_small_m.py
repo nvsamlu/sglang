@@ -23,6 +23,13 @@ if TYPE_CHECKING:
 
 MAX_ROWS = 16
 MAX_MXFP8_ROWS = 8
+# dep-1 (campaign): W_UV + fused MXFP8 quant for 9..32 rows (DEP decode at attention-TP1 runs 12-36 rows per rank).
+# Off unless SGLANG_BMM_MXFP8_MT_MAX_ROWS is set (16, 24 or 32); the <= 8-row path is unchanged.
+import os as _os
+
+_MXFP8_MT_MAX_ROWS = min(32, int(_os.environ.get("SGLANG_BMM_MXFP8_MT_MAX_ROWS", "0") or 0))
+# CTAs/SM register cap for the 25-32-row variant (1 = compiler's choice); measured in dep/bench/ubench_wuv.py.
+_MXFP8_MT_MINB32 = int(_os.environ.get("SGLANG_BMM_MXFP8_MT_MINB32", "1") or 1)
 _TILE_N = 16
 _CHUNK_K = 32
 
@@ -212,6 +219,34 @@ def _jit_bmm_mxfp8_module(
     )
 
 
+@cache_once
+def _jit_bmm_mxfp8_mt_module(
+    m_pad: int,
+    k: int,
+    num_warps: int,
+    chunks_per_warp: int,
+    min_blocks: int = 1,
+) -> Module:
+    if not is_cuda_sm_at_least(9):
+        raise RuntimeError("bf16_bmm_small_m_mxfp8 requires SM90+")
+    params = (m_pad, k, num_warps, chunks_per_warp, is_arch_support_pdl(), min_blocks)
+    args = make_cpp_args(*params)
+    return load_jit(
+        "bf16_bmm_small_m_mxfp8_mt",
+        *args,
+        cuda_files=["gemm/bf16_bmm_small_m.cuh"],
+        cuda_wrappers=[("run", f"Bf16BmmSmallMMxfp8Mt<{args}>::run")],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+def _mxfp8_rows_ok(m: int, cfg) -> bool:
+    if 1 <= m <= MAX_MXFP8_ROWS and cfg[0] >= m:
+        return True
+    # 9..32 rows: the multi-tile variant, non-cluster configs only
+    return MAX_MXFP8_ROWS < m <= _MXFP8_MT_MAX_ROWS and not cfg[2]
+
+
 def can_use_bf16_bmm_small_m_mxfp8(x: torch.Tensor, w: torch.Tensor) -> bool:
     if (
         not x.is_cuda
@@ -225,11 +260,11 @@ def can_use_bf16_bmm_small_m_mxfp8(x: torch.Tensor, w: torch.Tensor) -> bool:
     ):
         return False
     m, h, k = x.shape
-    if not 1 <= m <= MAX_MXFP8_ROWS or w.shape[0] != h or w.shape[1] != k:
+    if not 1 <= m <= max(MAX_MXFP8_ROWS, _MXFP8_MT_MAX_ROWS) or w.shape[0] != h or w.shape[1] != k:
         return False
     n = w.shape[2]
     cfg = _MXFP8_SHAPE_CONFIGS.get((h, n, k))
-    if cfg is None or cfg[0] < m or n % 32 != 0:
+    if cfg is None or not _mxfp8_rows_ok(m, cfg) or n % 32 != 0:
         return False
     if x.stride(2) != 1 or (x.stride(0) * 2) % 16 != 0 or (x.stride(1) * 2) % 16 != 0:
         return False
@@ -254,5 +289,10 @@ def bf16_bmm_small_m_mxfp8(
     q_out = torch.empty((m, total_cols), dtype=torch.float8_e4m3fn, device=x.device)
     scales_out = torch.empty(128 * n_col_blocks * 4, dtype=torch.uint8, device=x.device)
     w_t = w.transpose(1, 2)
-    _jit_bmm_mxfp8_module(m, k, *cfg).run(x, w_t, q_out, scales_out)
+    if m > MAX_MXFP8_ROWS:
+        m_pad = (m + 7) // 8 * 8
+        minb = _MXFP8_MT_MINB32 if m_pad > 24 else 1
+        _jit_bmm_mxfp8_mt_module(m_pad, k, cfg[0], cfg[1], minb).run(x, w_t, q_out, scales_out)
+    else:
+        _jit_bmm_mxfp8_module(m, k, *cfg).run(x, w_t, q_out, scales_out)
     return q_out, scales_out
