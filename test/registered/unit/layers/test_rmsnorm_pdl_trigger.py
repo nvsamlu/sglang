@@ -48,7 +48,9 @@ class TestRmsnormPdlTriggerAtStart(CustomTestCase):
         self.assertEqual(self._template_args(pdl_trigger_at_start=False), default)
         early = self._template_args(pdl_trigger_at_start=True)
         self.assertEqual(early[: len(default)], default)
-        self.assertEqual(len(early), len(default) + 1)
+        # The image's kernel has four defaulted template flags (kAddend, kG128,
+        # kMxfp8G32, kSkipBf16Out) ahead of the trigger; setting it spells them out.
+        self.assertEqual(len(early), len(default) + 5)
 
     def test_a_covered_step_chooses_the_trigger_per_norm(self):
         norm, other = RMSNorm(8), RMSNorm(8)

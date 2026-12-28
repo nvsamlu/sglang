@@ -29,6 +29,7 @@ class TestRouterTinyGemmRows(CustomTestCase):
         gate = SimpleNamespace(
             weight=torch.zeros(8, 4, dtype=torch.bfloat16),
             tiny_router_gemm_max_tokens=16,
+            cublas_fp32_logits=False,  # read by the image's MoEGate.forward
         )
         tiny = MagicMock(return_value="tiny")
         with (

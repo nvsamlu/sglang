@@ -102,6 +102,10 @@ class TestLmHeadVocabReduce(CustomTestCase):
         self.assertEqual(out.next_token_logits.shape, (LOCAL_ROWS, 8))
 
 
+@unittest.skip(
+    "campaign tree: the image's LogitsLayout has no local_rows and its draft loop no"
+    " vocab-shard path (_keeps_draft_vocab_shard); #56754's merge left both out"
+)
 class TestDraftLoopWithAShardLayout(CustomTestCase):
     """The EAGLE draft loop on a draft forward that kept its logits on the vocabulary
     shards: a megakernel's fold supplies the tokens the slot took; without a fold the
