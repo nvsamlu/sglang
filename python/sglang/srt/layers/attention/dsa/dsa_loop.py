@@ -822,13 +822,16 @@ def forward_split_decode(
     prefix_slots: torch.Tensor,
     sm_scale: float,
     q_rope=None,
+    allow_mega_back: bool = False,
 ) -> torch.Tensor:
     """``[rows, heads, 512]``: the slot's Top-K bank, plus its current-bank window
     on a later cycle, in one split-K launch and one fp32 reduce.
 
     ``q`` holds ``layer.tp_q_head_num`` real heads, alone or leading a query
     padded for FlashMLA: the whole 576-dim query, or its latent 512 dims with
-    the RoPE part in ``q_rope``.
+    the RoPE part in ``q_rope``. ``allow_mega_back``: the caller returns this
+    output for exactly these rows, so ``SGLANG_GLM54_MEGA_BACK`` may run the
+    raw FP8 rows path on sgl-nvidia-mega's back unit instead.
     """
     from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
         packed_fp8_decode_plan_supported,
@@ -949,6 +952,21 @@ def forward_split_decode(
         if kv_b is not None and kv_b.dim() == 4:
             row_b = backend.sparse_rows(kv_b)
             kv_b, idx_b = row_b.rows_2d, row_b.row_ids(idx_b)
+        if allow_mega_back and envs.SGLANG_GLM54_MEGA_BACK.get():
+            from sglang.srt.kernel_plugins.nvidia import glm_loop_back_binding
+
+            out = glm_loop_back_binding.decode(
+                layer=layer,
+                q=q,
+                q_rope=q_rope,
+                kv_a=kv_a,
+                idx_a=idx_a,
+                kv_b=kv_b,
+                idx_b=idx_b,
+                sm_scale=sm_scale,
+            )
+            if out is not None:
+                return out
     direct_output = (
         single_split_output
         and (fused_fp4 or (compact_kv and num_rows == 48))

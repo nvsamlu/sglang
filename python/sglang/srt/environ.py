@@ -1665,6 +1665,11 @@ class Envs:
     # Single-node row count from which the push-plane all-reduce runs 2-shot instead of
     # 1-shot (ar_fusion's measured table: 44 at TP4, 25 at TP8). Unset: the table.
     SGLANG_PUSH_AR_TWO_SHOT_MIN_TOKENS = EnvInt(None)
+    # GLM-5.4 captured decode at 8 heads per rank (TP8), <= 7 rows, raw 576 B FP8 KV rows:
+    # sgl-nvidia-mega's back unit runs the split decode's attention (1), or the attention
+    # with the W_UV fold and the MXFP8 o_proj-input epilogue in place of
+    # bf16_bmm_small_m_mxfp8 (2). 0: stock. kernel_plugins/nvidia/glm_loop_back_binding.py.
+    SGLANG_GLM54_MEGA_BACK = EnvInt(0)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,

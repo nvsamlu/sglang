@@ -288,6 +288,45 @@ def _megakernel_output_projection(
     return slots.attention_output_projection(module, x)
 
 
+def _mega_back_fold_request(module, forward_batch, attention_output_gate) -> bool:
+    """SGLANG_GLM54_MEGA_BACK=2: offer W_UV to sgl-nvidia-mega's back unit for this
+    attention call when forward_absorb_core would itself turn the bf16 attention output
+    into an MXFP8 o_proj input (bf16_bmm_small_m_mxfp8, captured steps). True when an
+    offer was made: the caller then takes the result back with take_fold()."""
+    if envs.SGLANG_GLM54_MEGA_BACK.get() != 2:
+        return False
+    from sglang.srt.layers.quantization.mxfp8_input import (
+        accepts_mxfp8_swizzled_input,
+    )
+    from sglang.srt.model_executor.runner import get_is_capture_mode
+
+    mode = forward_batch.forward_mode
+    w_vc = getattr(module, "w_vc", None)
+    if not (
+        (mode.is_decode() or mode.is_target_verify())
+        and get_is_capture_mode()
+        and not is_batch_invariant_mode_enabled()
+        and attention_output_gate is None
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and kv_b_lora_correction(module) is None
+        and not getattr(module, "_kimi_split_gguf_kv_b", False)
+        and not module.use_deep_gemm_bmm
+        and not _is_musa
+        and module.dcp_size == 1
+        and not module.is_dcp_mla_decode_phase(forward_batch)
+        and w_vc is not None
+        and w_vc.dtype == torch.bfloat16
+        and tuple(w_vc.shape) == (8, module.kv_lora_rank, 256)
+        and accepts_mxfp8_swizzled_input(module.o_proj)
+    ):
+        return False
+    from sglang.srt.kernel_plugins.nvidia import glm_loop_back_binding
+
+    # w_vc is the transposed view of a [heads, 256, 512] weight: the back unit's vb_proj.
+    glm_loop_back_binding.request_fold(w_vc.transpose(1, 2))
+    return True
+
+
 def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_indices):
     if attention_output_gate is not None:
         attn_bmm_output = _apply_attention_output_gate(
@@ -1661,6 +1700,9 @@ class DeepseekMLAForwardMixin:
                     ),
                 )
             else:
+                fold_offered = _mega_back_fold_request(
+                    self, forward_batch, attention_output_gate
+                )
                 attn_output = self.attn_mqa(
                     q_nope_out,
                     k_nope,
@@ -1676,6 +1718,17 @@ class DeepseekMLAForwardMixin:
                         else {}
                     ),
                 )
+                if fold_offered:
+                    from sglang.srt.kernel_plugins.nvidia import (
+                        glm_loop_back_binding,
+                    )
+
+                    folded = glm_loop_back_binding.take_fold()
+                    if folded is not None:
+                        # The back unit already ran attention + W_UV + MXFP8 quant.
+                        return _finish_absorb_output(
+                            self, folded, attention_output_gate, topk_indices
+                        )
         else:
             q = torch.cat([q_nope_out, q_pe], dim=-1)
             k = torch.cat([k_nope, k_pe], dim=-1)

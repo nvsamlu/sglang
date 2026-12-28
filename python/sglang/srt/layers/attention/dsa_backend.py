@@ -6123,6 +6123,7 @@ class DeepseekSparseAttnBackend(
                 q_rope=q_pe[:num_rows],
                 prefix_slots=page_table_1,
                 sm_scale=layer.scaling,
+                allow_mega_back=not row_plan.q_pad_rows,
             )
             return _restore_live_rows(
                 out.view(num_rows, 1, layer.tp_q_head_num, -1),
