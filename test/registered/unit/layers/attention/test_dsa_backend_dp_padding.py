@@ -78,6 +78,8 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
         dsa_shards_index_k=False,
         loop_fused_h64_decode=False,
         sparse_rows=lambda kv, **kwargs: SparseRowCache(kv, page_size=1),
+        dsa_index_kpool=1,
+        kv_fp8_cast_on_write=False,
     )
     backend.__dict__.update(overrides)
     backend._pad_topk_indices = MethodType(
