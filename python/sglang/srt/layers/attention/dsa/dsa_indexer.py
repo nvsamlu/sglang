@@ -871,7 +871,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and not self.fp4_index_k
             and num_heads in (32, 64)
             and not use_bf16_indexer_logits()
-            and max_seq_len >= (393216 if mx_logits else 196608)
+            and max_seq_len
+            >= (
+                envs.SGLANG_DSA_EXACT_FUSED_TOPK_MIN_SEQ_LEN.get()
+                or (393216 if mx_logits else 196608)
+            )
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
             and not _is_real_capture_mode()
@@ -2697,16 +2701,51 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             mx_logits=mx_logits,
             metadata=metadata,
         ):
+            # sglang#62104's attention-TP row split also applies to the fused exact
+            # path: score 1/TP of the rows per rank, then all-gather the top-k.
+            fused_split = self._indexer_tp_split(
+                forward_batch=forward_batch,
+                q_offset=q_offset,
+                shard_q_bounds=getattr(
+                    getattr(metadata, "attn_metadata", None), "shard_q_bounds", None
+                ),
+            )
+            if fused_split is None:
+                self._prefill_exact_fused_topk(
+                    q_fp8[:q_offset],
+                    weights[:q_offset],
+                    k_fp8,
+                    k_scale,
+                    ks,
+                    ke,
+                    metadata,
+                    topk_result[:q_offset],
+                )
+                return topk_result
+            lo, hi = fused_split.row_lo, fused_split.row_hi
+            dst = (
+                torch.empty((hi - lo, self.index_topk), device=device, dtype=torch.int32)
+                if fused_split.gather
+                else topk_result[lo:hi]
+            )
             self._prefill_exact_fused_topk(
-                q_fp8[:q_offset],
-                weights[:q_offset],
+                q_fp8[lo:hi],
+                weights[lo:hi],
                 k_fp8,
                 k_scale,
-                ks,
-                ke,
+                ks[lo:hi],
+                ke[lo:hi],
                 metadata,
-                topk_result[:q_offset],
+                dst,
+                row_lo=lo,
             )
+            if fused_split.gather:
+                # Rank order == row order, so the gather rebuilds rows [0, q_offset).
+                fused_split.group.all_gatherv(
+                    dst,
+                    sizes=fused_split.rows_per_rank,
+                    output=topk_result[:q_offset],
+                )
             return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
@@ -3158,11 +3197,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ke: torch.Tensor,
         metadata: DSAIndexerMetadata,
         out: torch.Tensor,
+        row_lo: int = 0,
     ) -> None:
         num_rows = out.shape[0]
         if num_rows == 0:
             return
         offsets = metadata.attn_metadata.topk_indices_offset
+        if offsets is not None and row_lo:
+            offsets = offsets[row_lo:]
         if num_rows <= self._EXACT_FUSED_MAX_Q_CHUNK:
             fp8_indexer_exact_topk(
                 q_fp8,
@@ -3193,7 +3235,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             topk_page_table_transform_(
                 out,
                 metadata.get_page_table_64(),
-                metadata.get_token_to_batch_idx()[:num_rows],
+                metadata.get_token_to_batch_idx()[row_lo : row_lo + num_rows],
                 metadata.attn_metadata.page_size,
             )
 

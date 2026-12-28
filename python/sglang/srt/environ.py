@@ -2827,6 +2827,10 @@ class Envs:
     # Per-row results are unchanged; the top-k is all-gathered.
     SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS = EnvInt(0)
     SGLANG_DSA_INDEXER_TP_SPLIT_MIN_SCORES = EnvInt(0)
+    # Prefill indexer: the fused exact FP8 top-k (no materialized logits) for batches whose
+    # longest sequence is at least this long, the dense logits + top-k below (0: 393216 with
+    # DeepGEMM MX logits, 196608 with fp32 logits).
+    SGLANG_DSA_EXACT_FUSED_TOPK_MIN_SEQ_LEN = EnvInt(0)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
