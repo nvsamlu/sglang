@@ -5,7 +5,7 @@ import logging
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import _register_for, resolving_view
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,9 @@ def _use_sm103_h64_prims_ts_prefill(
 
     Prims-TS shares the 576B raw-FP8 KV layout with trtllm decode while fusing
     dual-bank softmax in one CuTe-DSL launch; on SM103 it beats trtllm at H>=64
-    (attention-DP 4P/DEP) and trails at H<=16 (TP4/TP8).
+    (attention-DP 4P/DEP, prefill CP4 on TP4) and trails at H<=16 (TP4/TP8).
+    Local heads are num_heads over the attention-TP width, tp / attn_dp / attn_cp:
+    prefill CP gives each rank every head of its rows.
     """
     platform = get_platform()
     if not (platform.is_sm100 and platform.device_sm == 103):
@@ -36,7 +38,6 @@ def _use_sm103_h64_prims_ts_prefill(
         kv_cache_dtype != "fp8_e4m3"
         or cfg.enable_unified_memory
         or cfg.enable_hisparse
-        or cfg.enable_prefill_cp
         or cfg.disaggregation_mode == "decode"
     ):
         return False
@@ -51,9 +52,19 @@ def _use_sm103_h64_prims_ts_prefill(
         return False
     tp_size = getattr(cfg, "tp_size", 1) or 1
     attn_dp_size = getattr(cfg, "attn_dp_size", 1) or 1
-    if tp_size <= 0 or attn_dp_size <= 0 or tp_size % attn_dp_size != 0:
+    attn_cp_size = (
+        (getattr(cfg, "attn_cp_size", 1) or 1) if cfg.enable_prefill_cp else 1
+    )
+    if (
+        tp_size <= 0
+        or attn_dp_size <= 0
+        or attn_cp_size <= 0
+        or tp_size % (attn_dp_size * attn_cp_size) != 0
+    ):
         return False
-    prefill_head_tp = tp_size // attn_dp_size
+    prefill_head_tp = derive_attn_tp_size(
+        tp_size=tp_size, attn_cp_size=attn_cp_size, attn_dp_size=attn_dp_size
+    )
     if num_heads // prefill_head_tp < _PRIMS_TS_MIN_LOCAL_HEADS:
         return False
     return _prims_ts_available()
