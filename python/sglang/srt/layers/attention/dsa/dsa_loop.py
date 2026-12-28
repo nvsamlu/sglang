@@ -368,6 +368,24 @@ FUSED_H64_SINGLE_BANK_MAX_ROWS = 256
 FUSED_H64_HEADS = 64
 
 
+def _depk_h64_splits_override(table):
+    """depk-1 (campaign): SGLANG_GLM_LOOP_H64_SPLITS="rows:splits:tile:stages,..." (ascending rows) replaces the
+    SM103 table, e.g. so 33-48 rows (DEP16 B6) run 3-4 CTAs per row instead of 2 (72-96 of 152 SMs). Unset: stock."""
+    import os
+
+    spec = os.environ.get("SGLANG_GLM_LOOP_H64_SPLITS", "").strip()
+    if not spec:
+        return table
+    rows = tuple(tuple(int(v) for v in e.split(":")) for e in spec.split(",") if e.strip())
+    if not rows or any(len(r) != 4 for r in rows) or list(rows) != sorted(rows):
+        raise ValueError(f"SGLANG_GLM_LOOP_H64_SPLITS={spec!r}: want ascending rows:splits:tile:stages entries")
+    # keep the stock rows above the override's last bound (the single-bank range up to 256 rows)
+    return rows + tuple(r for r in table if r[0] > rows[-1][0])
+
+
+FUSED_H64_SPLITS = _depk_h64_splits_override(FUSED_H64_SPLITS)
+
+
 def fused_h64_decode_applies(
     backend,
     *,
