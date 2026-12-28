@@ -842,6 +842,7 @@ class HiCacheController:
             storage_backend_extra_config,
             kv_sharded_store=kv_sharded_store,
         )
+        self._elect_file_cp_writers(self.storage_config, storage_backend)
         self.storage_backend_type = storage_backend
         from sglang.srt.mem_cache.utils import get_hash_str
 
@@ -997,6 +998,30 @@ class HiCacheController:
         if backend is not None and backend.requires_rank_local_backup is True:
             return False
         return not self.storage_config.is_storage_writer
+
+    @staticmethod
+    def _elect_file_cp_writers(
+        config: HiCacheStorageConfig, storage_backend: Optional[str]
+    ) -> None:
+        """Give every CP rank a writer for its own HiCacheFile keys.
+
+        HiCacheFile appends ``_cp{attn_cp_rank}_{attn_cp_size}`` to every key
+        under attention CP, but rank-replicated MLA elects TP rank 0 as the only
+        writer, so CP ranks 1.. never find their keys and the MIN-reduced
+        prefetch hit is always 0. Elect each CP rank's attention TP rank 0, so
+        every suffixed key family has exactly one writer.
+        """
+        if (
+            storage_backend != "file"
+            or config.storage_writer_override is not None
+            or not config.is_rank_replicated
+            or config.attn_cp_size <= 1
+            or config.dcp_size > 1
+            or config.unified_suffixes is not None
+            or config.unified_pool_plans is not None
+        ):
+            return
+        config.storage_writer_override = get_parallel().attn_tp_rank == 0
 
     def _generate_storage_config(
         self,
