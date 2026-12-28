@@ -910,6 +910,13 @@ class Envs:
     SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING = EnvBool(False)
     # Opt-in: drain HiCache L3 events while a prefill forward result is pending.
     SGLANG_DISAGG_PREFILL_POLL_HICACHE_WHILE_WAITING = EnvBool(False)
+    # Opt-in: a PD prefill answers its client (the router's prefill leg) once the
+    # request's final KV send is issued, instead of when the transfer completes.
+    # The KV stays held until the transfer concludes, as before; a failed transfer
+    # then surfaces on the decode leg. Routers that close the client stream only
+    # after the prefill leg ends (Dynamo's PrefillRouter) otherwise hold the
+    # stream end until the prefill's next transfer poll, one forward later.
+    SGLANG_DISAGG_PREFILL_RESPOND_ON_SEND = EnvBool(False)
     # Override NVML Confidential Computing autodetection. None = autodetect.
     SGLANG_FORCE_CONFIDENTIAL_COMPUTE = EnvBool(None)
 

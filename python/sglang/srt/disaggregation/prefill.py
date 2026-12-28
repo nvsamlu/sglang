@@ -1776,6 +1776,8 @@ class SchedulerDisaggregationPrefillMixin:
         # row decode reads. The consumer of the step's auxiliary output may add
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
+        # Requests answered once their final KV send is issued (respond-on-send).
+        respond_on_send: List[Req] = []
         assert batch.spec_info is result.next_draft_input
         draft_topk_p = None
         draft_topk_index = None
@@ -1988,6 +1990,8 @@ class SchedulerDisaggregationPrefillMixin:
                     else:
                         held_final_sends.append(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
+                if self._may_respond_on_send(req):
+                    respond_on_send.append(req)
 
             else:
                 # being chunked reqs' prefill is not finished
@@ -2049,6 +2053,9 @@ class SchedulerDisaggregationPrefillMixin:
                 else:
                     self.send_kv(req)
 
+        if respond_on_send:
+            self.respond_on_send(respond_on_send)
+
         if aborted_reqs:
             self.output_streamer.stream_output(
                 aborted_reqs,
@@ -2063,6 +2070,56 @@ class SchedulerDisaggregationPrefillMixin:
             dp_cooperation_info=batch.dp_cooperation_info,
         )
         self.maybe_send_health_check_signal()
+
+    def _may_respond_on_send(self: Scheduler, req: Req) -> bool:
+        """Whether this request, just queued for its transfer, may be answered now
+        (SGLANG_DISAGG_PREFILL_RESPOND_ON_SEND): it has a decode peer that already
+        holds its destination, and its final output needs nothing the transfer's
+        conclusion adds (routed experts are collected at Success)."""
+        return (
+            envs.SGLANG_DISAGG_PREFILL_RESPOND_ON_SEND.get()
+            and not req.pending_bootstrap
+            and not req.finished()
+            and not req.return_routed_experts
+            and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+            and not answered_by_prefill(
+                req,
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=self.transfer_backend,
+            )
+        )
+
+    def respond_on_send(self: Scheduler, reqs: List[Req]) -> None:
+        """Answer requests whose final KV send is issued, before the transfer ends.
+
+        The output is the one Success streams today (FINISH_LENGTH(0), the first
+        token, cached-token counts). The request stays in the transfer queue,
+        unfinished, holding its KV: Success releases it, Failed aborts it, and
+        neither streams again (stream_output skips a finished, streamed request);
+        the decode leg reports a failed transfer itself. finished_len is restored
+        so the release sees the same request state as without this path.
+        """
+        reqs = [
+            req
+            for req in reqs
+            if not req.pending_bootstrap
+            and not req.finished()
+            and not req.finished_output
+            and req.owner_list is self.disagg_prefill_transfer_queue
+        ]
+        if not reqs:
+            return
+        lens_before = [req.finished_len for req in reqs]
+        for req in reqs:
+            req.finish_outside_step(FINISH_LENGTH(length=0))
+        try:
+            self.output_streamer.stream_output(
+                reqs, any(req.return_logprob for req in reqs)
+            )
+        finally:
+            for req, finished_len in zip(reqs, lens_before):
+                req.finished_reason = None
+                req.finished_len = finished_len
 
     def _abort_prefill_transfer(self: Scheduler, recv_req: AbortReq) -> None:
         for req in self.disagg_prefill_transfer_queue:
