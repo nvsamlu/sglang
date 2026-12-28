@@ -839,6 +839,12 @@ def _split_decode_call(
     )
 
 
+def _in_capture_mode_for_back() -> bool:
+    from sglang.srt.model_executor.runner import get_is_capture_mode
+
+    return bool(get_is_capture_mode())
+
+
 def forward_split_decode(
     backend,
     *,
@@ -897,6 +903,17 @@ def forward_split_decode(
         and q.stride(1) % 8 == 0
         and q.data_ptr() % 16 == 0
     )
+    if (
+        allow_mega_back
+        and packed
+        and envs.SGLANG_GLM54_MEGA_BACK.get()
+        and _in_capture_mode_for_back()
+    ):
+        from sglang.srt.kernel_plugins.nvidia import glm_loop_back_binding
+
+        glm_loop_back_binding.decline(
+            f"packed KV {kv_a.dtype} (the unit reads raw 576 B FP8 rows)"
+        )
     if use_flashmla_fp4 or (
         not packed
         and flashmla_decode_applies(backend, layer, rows=num_rows, kv_dtype=kv_a.dtype)

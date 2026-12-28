@@ -47,6 +47,7 @@ _scales: Dict[Tuple[Any, int, int], torch.Tensor] = {}
 _fold_request: Optional[torch.Tensor] = None
 _fold_result: Any = None
 _engaged = set()
+_declined = set()
 # Launches since the last reset (the glm54_mega switch resets it around a recapture).
 engaged_calls = 0
 
@@ -82,6 +83,14 @@ def _in_capture_mode() -> bool:
     return bool(get_is_capture_mode())
 
 
+def decline(why: str) -> None:
+    """Log once per reason why a captured step runs stock with the unit selected."""
+    if why not in _declined:
+        _declined.add(why)
+        logger.info("GLM-5.4 mega back unit declined a slot (stock runs): %s", why)
+    return None
+
+
 def _note(what: str) -> None:
     global engaged_calls
     engaged_calls += 1
@@ -114,6 +123,25 @@ def take_fold():
     _fold_request = None
     _fold_result = None
     return result
+
+
+def _as_rows(kv: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    """A static MLA pool's ``[slots, 1, 576]`` buffer as the ``[slots, 576]`` rows it
+    is (slot id = row id); anything else unchanged, for ``_rows_ok`` to judge."""
+    if (
+        kv is not None
+        and kv.dim() == 3
+        and kv.shape[1] == 1
+        and kv.shape[2] == KV_DIM
+        and kv.stride(2) == 1
+        and kv.stride(0) == KV_DIM
+    ):
+        return kv.view(kv.shape[0], KV_DIM)
+    return kv
+
+
+def _layout(t: torch.Tensor) -> str:
+    return f"{tuple(t.shape)} stride {tuple(t.stride())} {t.dtype}"
 
 
 def _rows_ok(kv: torch.Tensor) -> bool:
@@ -168,20 +196,31 @@ def decode(
     m = mode()
     if m not in (1, 2):
         return None
+    if not _in_capture_mode():
+        return None  # eager steps stay stock
     rows = q.shape[0]
-    if not (
-        1 <= rows <= MAX_ROWS
-        and getattr(layer, "tp_q_head_num", None) == HEADS
-        and q_rope is not None
-        and _query_ok(q, rows, 512)
-        and _query_ok(q_rope, rows, 64)
-        and _rows_ok(kv_a)
-        and _slots_ok(idx_a, rows, TOPK)
-        and (kv_b is None) == (idx_b is None)
-        and (kv_b is None or (_rows_ok(kv_b) and _slots_ok(idx_b, rows, WINDOW)))
-        and _in_capture_mode()
-    ):
-        return None
+    kv_a, kv_b = _as_rows(kv_a), _as_rows(kv_b)
+    heads = getattr(layer, "tp_q_head_num", None)
+    if not 1 <= rows <= MAX_ROWS:
+        return decline(f"{rows} rows (serves 1-{MAX_ROWS})")
+    if heads != HEADS:
+        return decline(f"{heads} query heads per rank (serves {HEADS})")
+    if q_rope is None:
+        return decline("no separate RoPE query")
+    if not _query_ok(q, rows, 512):
+        return decline(f"latent query {_layout(q)}")
+    if not _query_ok(q_rope, rows, 64):
+        return decline(f"RoPE query {_layout(q_rope)}")
+    if not _rows_ok(kv_a):
+        return decline(f"Top-K bank KV {_layout(kv_a)}")
+    if not _slots_ok(idx_a, rows, TOPK):
+        return decline(f"Top-K slots {_layout(idx_a)}")
+    if (kv_b is None) != (idx_b is None):
+        return decline("window bank KV and slots not given together")
+    if kv_b is not None and not _rows_ok(kv_b):
+        return decline(f"window bank KV {_layout(kv_b)}")
+    if kv_b is not None and not _slots_ok(idx_b, rows, WINDOW):
+        return decline(f"window slots {_layout(idx_b)}")
     kernel = _back_attn()
     if kernel is None:
         return None

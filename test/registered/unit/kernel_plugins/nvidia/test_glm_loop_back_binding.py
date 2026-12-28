@@ -25,7 +25,7 @@ class _FakeKernel:
         return ((rows + 127) // 128) * 512 * ((cols // 32 + 3) // 4)
 
     def decode(self, q, kv, indices, seq_lens, sm_scale, **kw):
-        self.calls.append(kw)
+        self.calls.append(dict(kw, kv_shape=tuple(kv.shape)))
         if kw.get("mx_out") is not None and not kw.get("bf16_out", True):
             return None
         return torch.full((q.shape[0], q.shape[1], 512), 2.0, dtype=torch.bfloat16)
@@ -112,6 +112,42 @@ class TestGlmLoopBackBinding(CustomTestCase):
             out = bb.decode(**_inputs())
             self.assertIsNone(bb.take_fold())
         self.assertEqual(tuple(out.shape), (4, 8, 512))
+
+    def test_static_pool_rows(self):
+        # A static MLA pool hands out [slots, 1, 576]: the same rows, slot id = row id.
+        inputs = _inputs(dual=True)
+        inputs["kv_a"] = torch.zeros(1000, 1, 576, dtype=torch.float8_e4m3fn)
+        inputs["kv_b"] = torch.zeros(300, 1, 576, dtype=torch.float8_e4m3fn)
+        with envs.SGLANG_GLM54_MEGA_BACK.override(1):
+            out = bb.decode(**inputs)
+        self.assertEqual(tuple(out.shape), (4, 8, 512))
+        self.assertEqual(self.kernel.calls[0]["kv_shape"], (1000, 576))
+        self.assertEqual(tuple(self.kernel.calls[0]["kv_b"].shape), (300, 576))
+
+    def test_declines_are_logged_once(self):
+        bb._declined.clear()
+        strided = torch.zeros(1000, 2, 576, dtype=torch.float8_e4m3fn)[:, :1]
+        with envs.SGLANG_GLM54_MEGA_BACK.override(1), self.assertLogs(
+            bb.logger, level="INFO"
+        ) as logs:
+            self.assertIsNone(bb.decode(**_inputs(rows=8)))
+            self.assertIsNone(bb.decode(**_inputs(rows=8)))
+            self.assertIsNone(bb.decode(**dict(_inputs(), kv_a=strided)))
+            self.assertIsNone(bb.decode(**_inputs(heads=16)))
+        text = "\n".join(logs.output)
+        self.assertEqual(text.count("8 rows (serves 1-7)"), 1)
+        self.assertIn("Top-K bank KV (1000, 1, 576)", text)
+        self.assertIn("16 query heads per rank", text)
+        self.assertEqual(self.kernel.calls, [])
+
+    def test_eager_steps_stay_stock_silently(self):
+        bb._declined.clear()
+        with envs.SGLANG_GLM54_MEGA_BACK.override(1), patch.object(
+            bb, "_in_capture_mode", return_value=False
+        ):
+            self.assertIsNone(bb.decode(**_inputs(rows=8)))
+        self.assertEqual(bb._declined, set())
+        self.assertEqual(self.kernel.calls, [])
 
     def test_bad_offer_is_dropped(self):
         with envs.SGLANG_GLM54_MEGA_BACK.override(2):
