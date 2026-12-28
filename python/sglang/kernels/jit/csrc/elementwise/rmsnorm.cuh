@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace sglang {
@@ -587,7 +588,17 @@ struct DualRMSNormMxfp8G32Params {
   int64_t k_output_stride;
   float k_eps;
   uint32_t num_tokens;
+  // depk-1: SGLANG_PDL_EARLY_TRIGGER=1 triggers the dependent right after the wait at every row count (stock: <= 16)
+  uint32_t early_trigger_all;
 };
+
+inline bool dual_rmsnorm_pdl_early_trigger() {
+  static const bool v = [] {
+    const char* e = std::getenv("SGLANG_PDL_EARLY_TRIGGER");
+    return e != nullptr && e[0] == '1';
+  }();
+  return v;
+}
 
 template <typename TileQ, typename TileK, bool kUsePDL, bool kQuantQ = true, bool kSkipQOut = false>
 __global__ __launch_bounds__(
@@ -633,7 +644,7 @@ __global__ __launch_bounds__(
       }
     }
     PDLWaitPrimary<kUsePDL>();
-    if (num_tokens <= 16) PDLTriggerSecondary<kUsePDL>();
+    if (num_tokens <= 16 || params.early_trigger_all) PDLTriggerSecondary<kUsePDL>();
 
     if (tid < kThreads) {
       const auto input_ptr = assume_global(pointer::offset<T>(params.q_input, row * params.q_input_stride));
@@ -771,7 +782,7 @@ __global__ __launch_bounds__(
       }
     }
     PDLWaitPrimary<kUsePDL>();
-    if (num_tokens <= 16) PDLTriggerSecondary<kUsePDL>();
+    if (num_tokens <= 16 || params.early_trigger_all) PDLTriggerSecondary<kUsePDL>();
 
     if (tid < kThreads) {
       const auto input_ptr = assume_global(pointer::offset<T>(params.k_input, row * params.k_input_stride));
@@ -844,7 +855,7 @@ __global__ __launch_bounds__(
         (static_cast<uint64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * kNumThreads + tid,
         static_cast<uint64_t>(gridDim.y) * gridDim.x * kNumThreads);
   }
-  if (num_tokens > 16) PDLTriggerSecondary<kUsePDL>();
+  if (num_tokens > 16 && !params.early_trigger_all) PDLTriggerSecondary<kUsePDL>();
 }
 
 template <
@@ -925,6 +936,7 @@ struct DualRMSNormMxfp8G32Kernel {
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
     DualRMSNormMxfp8G32Params params{};
+    params.early_trigger_all = dual_rmsnorm_pdl_early_trigger() ? 1u : 0u;
     params.q_input = q_input.data_ptr();
     params.q_weight = q_weight.data_ptr();
     params.q_output = q_out_ptr;
@@ -1004,6 +1016,7 @@ struct DualRMSNormKernel {
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
     DualRMSNormMxfp8G32Params params{};
+    params.early_trigger_all = dual_rmsnorm_pdl_early_trigger() ? 1u : 0u;
     params.q_input = q_input.data_ptr();
     params.q_weight = q_weight.data_ptr();
     params.q_output = q_output.data_ptr();

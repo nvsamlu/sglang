@@ -14,6 +14,7 @@
 """Fused operators for normalization layers."""
 
 import logging
+import os
 from functools import lru_cache
 from typing import Callable, Optional, Tuple, Union
 
@@ -412,9 +413,18 @@ def _forward_with_allreduce_fusion_quant_per_group(
     return (bf16_out, fp8_out, scale_out), residual_out
 
 
+# depk-1: SGLANG_PDL_EARLY_TRIGGER=1 lets the kernel after every JIT fused add + RMSNorm
+# PDL-launch when the norm starts (its prologue overlaps the norm; it still waits on its own
+# griddepcontrol.wait before reading). With the same env, dual_rmsnorm_mxfp8 and
+# mxfp8_quantize_swizzled trigger right after their wait at every row count.
+_PDL_EARLY_TRIGGER = os.environ.get("SGLANG_PDL_EARLY_TRIGGER", "0") == "1"
+
+
 def _megakernel_pdl_trigger_at_start(norm: "RMSNorm") -> bool:
     """Whether a covered megakernel step lets the kernel after this fused add +
     RMSNorm launch when the norm starts."""
+    if _PDL_EARLY_TRIGGER:
+        return True
     slots = get_forward().megakernel_slots
     if slots is None or slots.rmsnorm_pdl_trigger_at_start is None:
         return False

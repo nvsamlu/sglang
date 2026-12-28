@@ -13,6 +13,7 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace sglang {
 
@@ -25,6 +26,8 @@ struct Params {
   uint32_t num_tokens;
   uint32_t k;
   uint32_t col_blocks;
+  // depk-1: trigger the dependent right after the wait (SGLANG_PDL_EARLY_TRIGGER=1), not at the end
+  uint32_t trigger_early;
 };
 
 SGL_DEVICE uint32_t compute_ue8m0_sf(float amax) {
@@ -55,6 +58,7 @@ __global__ void __launch_bounds__(kBlockThreads) mxfp8_quantize_swizzled_v8_kern
   const uint32_t total_hvecs = p.k >> 3;
   const bool active = hvec < total_hvecs;
   PDLWaitPrimary<kUsePDL>();
+  if (p.trigger_early) PDLTriggerSecondary<kUsePDL>();
   using InVec = AlignedVector<bf16x2_t, 4>;
   using OutVec = AlignedVector<fp8x2_e4m3_t, 4>;
   InVec x;
@@ -95,7 +99,7 @@ __global__ void __launch_bounds__(kBlockThreads) mxfp8_quantize_swizzled_v8_kern
   const uint64_t cta_id = static_cast<uint64_t>(blockIdx.x) * gridDim.y + blockIdx.y;
   zero_padded_scales(
       p, cta_id * kBlockThreads + threadIdx.x, static_cast<uint64_t>(gridDim.x) * gridDim.y * kBlockThreads);
-  PDLTriggerSecondary<kUsePDL>();
+  if (!p.trigger_early) PDLTriggerSecondary<kUsePDL>();
 }
 
 template <bool kUsePDL, uint32_t kBlockThreads>
@@ -105,6 +109,7 @@ __global__ void __launch_bounds__(kBlockThreads) mxfp8_quantize_swizzled_v32_ker
   const uint32_t total_groups = p.k >> 5;
   const bool active = g < total_groups;
   PDLWaitPrimary<kUsePDL>();
+  if (p.trigger_early) PDLTriggerSecondary<kUsePDL>();
   uint32_t sf = 0u;
   if (active) {
     using InVec = AlignedVector<bf16x2_t, 4>;
@@ -154,10 +159,18 @@ __global__ void __launch_bounds__(kBlockThreads) mxfp8_quantize_swizzled_v32_ker
   const uint64_t cta_id = static_cast<uint64_t>(blockIdx.x) * gridDim.y + blockIdx.y;
   zero_padded_scales(
       p, cta_id * kBlockThreads + threadIdx.x, static_cast<uint64_t>(gridDim.x) * gridDim.y * kBlockThreads);
-  PDLTriggerSecondary<kUsePDL>();
+  if (!p.trigger_early) PDLTriggerSecondary<kUsePDL>();
 }
 
 }  // namespace device::mxfp8_quantize_swizzled
+
+inline bool mxfp8_quant_pdl_early_trigger() {
+  static const bool v = [] {
+    const char* e = std::getenv("SGLANG_PDL_EARLY_TRIGGER");
+    return e != nullptr && e[0] == '1';
+  }();
+  return v;
+}
 
 template <bool kUsePDL>
 void mxfp8_quantize_swizzled(
@@ -200,6 +213,7 @@ void mxfp8_quantize_swizzled(
       .num_tokens = m,
       .k = k,
       .col_blocks = col_blocks,
+      .trigger_early = mxfp8_quant_pdl_early_trigger() ? 1u : 0u,
   };
   const DLDevice d = device.unwrap();
   const uint32_t grid_y = static_cast<uint32_t>(div_ceil(k64, elems_per_cta));
