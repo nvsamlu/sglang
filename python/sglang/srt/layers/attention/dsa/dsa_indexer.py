@@ -1518,7 +1518,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         positions: torch.Tensor,
         enable_dual_stream: bool,
         forward_batch: ForwardBatch,
+        materialize_cp_key: bool = True,
     ):
+        # materialize_cp_key=False keeps the CP-local key (no all-gather): the
+        # breakable-graph prologue gathers it later in the eager break.
         # fused_rms_fp8_group_quant with output_unquantized_inp1=True produces a
         # (fp8, scale, bf16) 3-tuple; extract the bf16 for the unquantized wk layer.
         if isinstance(x, tuple):
@@ -1593,7 +1596,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 key = self._maybe_rotate(key)
             _record_stream(current_stream, key)
             current_stream.wait_stream(self.alt_stream)
-        elif self.alt_stream is not None and is_cp_active(forward_batch):
+        elif (
+            materialize_cp_key
+            and self.alt_stream is not None
+            and is_cp_active(forward_batch)
+        ):
             key = self._maybe_rotate(key)
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
@@ -1614,7 +1621,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             key = self._maybe_rotate(key)
 
         # allgather+rerrange
-        if is_cp_active(forward_batch):
+        if materialize_cp_key and is_cp_active(forward_batch):
             key = get_cp_strategy().materialize_full_indexer_k_cache(key, forward_batch)
         return query, key, weights_raw
 
@@ -3594,6 +3601,105 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     @property
     def topk_output_width(self):
         return self.index_topk
+
+    def cp_graph_prologue_applies(self, forward_batch: ForwardBatch) -> bool:
+        """Whether interleave-CP breakable-graph prefill may run this indexer's
+        context-free prologue inside the captured segment (cp_graph_prologue) and
+        only the index-K gather/store and ragged top-k in the eager break
+        (forward_cuda_cp_prologued). Mirrors the generic branch of the split op
+        pcg_dsa_indexer_prefill_split that the eager break runs otherwise."""
+        return (
+            _is_cuda
+            and envs.SGLANG_DSA_CP_INDEXER_PROLOGUE_IN_GRAPH.get()
+            and is_graph_dsa_split_op_surface(forward_batch)
+            and forward_batch.attn_cp_metadata is not None
+            and not self.fp4_index_k
+            and not self.use_gfx950_fused_indexer
+            and self.rocm_nope_prologue is None
+            and not self._aiter_fused_fp8_active(forward_batch)
+            and (
+                self.use_dsa_indexer_fusion
+                or not getattr(self.weights_proj, "set_lora", False)
+            )
+            # Kimi's no-RoPE indexer takes its own fused quant + head-gate kernel.
+            and not (
+                self.bf16_head_gate
+                and self.skip_rope
+                and self.head_dim == self.block_size == 128
+                and type(self)._quantize_query is Indexer._quantize_query
+            )
+        )
+
+    def cp_graph_prologue(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Captured part of the interleave-CP prefill indexer on the segment's
+        padded local rows: (q_fp8, head-gate weights, CP-local rotated key). The
+        kernels are the split op's; only the row count is the graph bucket's."""
+        from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+
+        query, key, weights_raw = self._get_q_k_bf16(
+            q_lora,
+            x,
+            positions,
+            enable_dual_stream=False,
+            forward_batch=forward_batch,
+            materialize_cp_key=False,
+        )
+        q_fp8, q_scale = self._quantize_query(query, act_quant)
+        weights = (  # same head-gate choice as the split op
+            self._scale_head_gates(weights_raw, q_scale)
+            if self.use_dsa_indexer_fusion
+            else self._get_logits_head_gate(x, q_scale)
+        )
+        return q_fp8, weights, key.contiguous()
+
+    def forward_cuda_cp_prologued(
+        self,
+        x: torch.Tensor,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        key: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+    ) -> Optional[torch.Tensor]:
+        """Eager rest of the interleave-CP prefill indexer after cp_graph_prologue
+        (rows already narrowed to this rank's live count): gather the index K,
+        store the live rows, ragged top-k. Same ops and order as the split op."""
+        from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+        from sglang.srt.layers.cp.bcg.interleave_bcg import (
+            cp_interleave_indexer_rows,
+        )
+        from sglang.srt.layers.cp.interleave import is_interleave_extend
+        from sglang.srt.layers.cp.utils import cp_live_store_rows
+
+        metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+        if metadata is None:
+            return None
+        topk_result = torch.full(
+            (x.shape[0], self.index_topk), -1, device=x.device, dtype=torch.int32
+        )
+        key = get_cp_strategy().materialize_full_indexer_k_cache(key, forward_batch)
+        n_store = cp_live_store_rows(forward_batch, key.shape[0], "indexer K")
+        self._store_index_k_cache(
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            key=key[:n_store],
+            act_quant=act_quant,
+            out_cache_loc=forward_batch.out_cache_loc[:n_store],
+        )
+        self._get_topk_ragged(
+            forward_batch, layer_id, q_fp8, weights, metadata, topk_result, x=x
+        )
+        if is_interleave_extend(forward_batch):
+            _, logical_tokens = cp_interleave_indexer_rows(forward_batch)
+            topk_result[logical_tokens:].fill_(-1)
+        result = _broadcast_indexer_topk_from_rank0(topk_result)
+        return maybe_capture_indexer_topk(layer_id, result)
 
     def forward_cuda(
         self,

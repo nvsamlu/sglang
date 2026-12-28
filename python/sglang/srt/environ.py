@@ -2896,6 +2896,10 @@ class Envs:
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
+    # Interleave-CP breakable-graph prefill: the indexer's context-free prologue (q/k
+    # projection, k norm, RoPE, Hadamard, q quant, head gate) runs inside the captured
+    # segment; only the index-K gather/store and the ragged top-k stay in the eager break.
+    SGLANG_DSA_CP_INDEXER_PROLOGUE_IN_GRAPH = EnvBool(True)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)

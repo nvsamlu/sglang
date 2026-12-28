@@ -748,7 +748,10 @@ def indexer_with_cp_kv(
     indexer, x, q_lora, positions, forward_batch, layer_id, kv_local
 ):
     if is_in_breakable_cuda_graph():
-        from sglang.srt.layers.cp.bcg.interleave_bcg import bcg_indexer_with_kv
+        from sglang.srt.layers.cp.bcg.interleave_bcg import (
+            bcg_indexer_with_kv,
+            bcg_indexer_with_kv_prologued,
+        )
 
         output = torch.empty(
             (x.shape[0], indexer.topk_output_width), dtype=torch.int32, device=x.device
@@ -756,9 +759,19 @@ def indexer_with_cp_kv(
         kv_output = kv_local.new_empty(
             (forward_batch.extend_num_tokens, kv_local.shape[-1])
         )
-        bcg_indexer_with_kv(
-            indexer, x, q_lora, positions, output, layer_id, kv_local, kv_output
-        )
+        applies = getattr(indexer, "cp_graph_prologue_applies", None)
+        if applies is not None and applies(forward_batch):
+            # Captured: the context-free indexer prologue on the padded rows.
+            q_fp8, weights, key = indexer.cp_graph_prologue(
+                x, q_lora, positions, forward_batch
+            )
+            bcg_indexer_with_kv_prologued(
+                indexer, x, q_fp8, weights, key, output, layer_id, kv_local, kv_output
+            )
+        else:
+            bcg_indexer_with_kv(
+                indexer, x, q_lora, positions, output, layer_id, kv_local, kv_output
+            )
         return output, kv_output
     return run_indexer_with_kv_gather(
         indexer, x, q_lora, positions, forward_batch, layer_id, kv_local
@@ -766,7 +779,7 @@ def indexer_with_cp_kv(
 
 
 def run_indexer_with_kv_gather(
-    indexer, x, q_lora, positions, forward_batch, layer_id, kv_local
+    indexer, x, q_lora, positions, forward_batch, layer_id, kv_local, prologue=None
 ):
     """Start KV replication before indexer projection, compression and scoring.
 
@@ -774,6 +787,9 @@ def run_indexer_with_kv_gather(
     attention KV collective before the index-key collective, including short
     prefills that skip scoring. Join before returning to attention or the BCG
     bridge so both eager and graph consumers observe completed KV writes.
+    ``prologue`` = (q_fp8, weights, local key) from Indexer.cp_graph_prologue,
+    computed in the captured segment: only the index-K gather, store and
+    top-k run here.
     """
     from sglang.srt.runtime_context import get_stream
 
@@ -801,15 +817,20 @@ def run_indexer_with_kv_gather(
 
     try:
         kv_full = gather_kv()
-        topk = indexer.forward_cuda(
-            x=x,
-            q_lora=q_lora,
-            positions=positions,
-            forward_batch=forward_batch,
-            layer_id=layer_id,
-            # This region already owns the eager break and stable BCG buffers.
-            use_cuda_graph=False,
-        )
+        if prologue is not None:
+            topk = indexer.forward_cuda_cp_prologued(
+                x, *prologue, forward_batch=forward_batch, layer_id=layer_id
+            )
+        else:
+            topk = indexer.forward_cuda(
+                x=x,
+                q_lora=q_lora,
+                positions=positions,
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                # This region already owns the eager break and stable BCG buffers.
+                use_cuda_graph=False,
+            )
     finally:
         current_stream.wait_stream(stream)
     # The result was allocated on the side stream and outlives this function.

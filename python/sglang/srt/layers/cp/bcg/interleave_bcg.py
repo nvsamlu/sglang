@@ -27,15 +27,34 @@ from sglang.srt.runtime_context import get_parallel
 def _indexer_with_kv(
     indexer, x, q_lora, positions, output, layer_id, kv_local, kv_output
 ):
+    _cp_indexer_break(
+        indexer, x, (q_lora, positions), output, layer_id, kv_local, kv_output
+    )
+
+
+def _indexer_with_kv_prologued(
+    indexer, x, q_fp8, weights, key, output, layer_id, kv_local, kv_output
+):
+    # q_fp8 / weights / key come from the captured Indexer.cp_graph_prologue.
+    _cp_indexer_break(
+        indexer,
+        x,
+        (q_fp8, weights, key),
+        output,
+        layer_id,
+        kv_local,
+        kv_output,
+        prologued=True,
+    )
+
+
+def _cp_indexer_break(
+    indexer, x, rows, output, layer_id, kv_local, kv_output, prologued=False
+):
     # Resolve counts, prefix-cache state and destinations on every replay.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
     n, logical = cp_interleave_indexer_rows(forward_batch)
-    if (
-        not 0
-        <= logical
-        <= n
-        <= min(x.shape[0], q_lora.shape[0], positions.shape[0], kv_local.shape[0])
-    ):
+    if not 0 <= logical <= n <= min(t.shape[0] for t in (x, *rows, kv_local)):
         raise ValueError("Invalid CP indexer input token counts")
     kv_rows = sum(forward_batch.extend_seq_lens_cpu)
     if not 0 <= kv_rows <= kv_output.shape[0]:
@@ -50,16 +69,23 @@ def _indexer_with_kv(
         )
     # Narrow bucket-padded out_cache_loc/positions to live tokens so index-K
     # writes match gathered K length and never touch zero-padded slot 0.
+    live = tuple(t[:n] for t in rows)
     with real_rows_scope(forward_batch, kv_rows):
-        topk, kv = run_indexer_with_kv_gather(
-            indexer,
-            x[:n],
-            q_lora[:n],
-            positions[:n],
-            forward_batch,
-            layer_id,
-            kv_local[:n],
-        )
+        if prologued:
+            topk, kv = run_indexer_with_kv_gather(
+                indexer,
+                x[:n],
+                None,
+                None,
+                forward_batch,
+                layer_id,
+                kv_local[:n],
+                prologue=live,
+            )
+        else:
+            topk, kv = run_indexer_with_kv_gather(
+                indexer, x[:n], *live, forward_batch, layer_id, kv_local[:n]
+            )
     if kv.shape[0] != kv_rows:
         raise ValueError("CP KV gather returned an unexpected token count")
     if (
@@ -76,6 +102,7 @@ def _indexer_with_kv(
 
 
 bcg_indexer_with_kv = eager_on_graph(True)(_indexer_with_kv)
+bcg_indexer_with_kv_prologued = eager_on_graph(True)(_indexer_with_kv_prologued)
 
 
 class InterleaveCPBCGInput(PrefillCPBCGInput):
