@@ -34,12 +34,96 @@
 #pragma once
 
 #include <sgl_kernel/distributed/communicator.cuh>
+#include <sgl_kernel/distributed/push/port.cuh>
+#include <sgl_kernel/distributed/push/prologue/finalize.cuh>
 
 #include "../mxfp4_interleaved/decode.cuh"
 #include "../route_radix.cuh"
 #include <array>
+#include <cstddef>
+#include <type_traits>
+
+// mk2 phase stamps (globaltimer ns), only in modules built with -DMK2_MOE_STAMPS: 16 words per MoE CTA, the route
+// grid in row 1023. See work/mk2/k2b/bench_stamps.py for the slots.
+#ifdef MK2_MOE_STAMPS
+__device__ unsigned long long g_mk2_stamps[1024 * 16];
+#define MK2_NOW()                                                  \
+  ([] {                                                            \
+    unsigned long long t_;                                         \
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_)::"memory"); \
+    return t_;                                                     \
+  }())
+#define MK2_STAMP(k) (g_mk2_stamps[blockIdx.x * 16 + (k)] = MK2_NOW())
+#define MK2_STAMP_ONCE(flag, k) \
+  do {                          \
+    if (!(flag)) {              \
+      (flag) = true;            \
+      MK2_STAMP(k);             \
+    }                           \
+  } while (0)
+#define MK2_COUNT(k) (g_mk2_stamps[blockIdx.x * 16 + (k)] += 1ull)
+#define MK2_ROUTE(k) (g_mk2_stamps[1023 * 16 + (k)] = MK2_NOW())
+#define MK2_ROUTE_MAX(k) atomicMax(&g_mk2_stamps[1023 * 16 + (k)], MK2_NOW())
+namespace sglang {
+struct MK2Stamps {
+  // the stamps of the last MoE launched by this module (int64 [1024 * 16]); call after a device synchronize
+  static void get(tvm::ffi::TensorView out) {
+    CHECK_HOST(out.size(0) * 8 >= int64_t(sizeof(g_mk2_stamps))) << "stamps buffer too small";
+    CHECK_HOST(cudaMemcpyFromSymbol(out.data_ptr(), g_mk2_stamps, sizeof(g_mk2_stamps)) == cudaSuccess) << "stamps copy";
+  }
+};
+}  // namespace sglang
+#else
+#define MK2_STAMP(k) ((void)0)
+#define MK2_STAMP_ONCE(flag, k) ((void)(flag))
+#define MK2_COUNT(k) ((void)0)
+#define MK2_ROUTE(k) ((void)0)
+#define MK2_ROUTE_MAX(k) ((void)0)
+#endif
 
 namespace sglang {
+
+namespace device::distributed::push {
+
+/// `FinalizeSum<kHiddenSize, kTopK, float, ADD>::load()` with the row's idx / weights already in registers: the same
+/// loads, the same fp32 FMA order over k, the same bf16 rounding and shared add.
+template <uint32_t kHiddenSize, uint32_t kTopK>
+SGL_DEVICE VecStorage<bf16_t> finalize_add_preloaded(
+    const int32_t (&idx)[kTopK], const float (&weight_in)[kTopK], const bf16_t* gemm2_out, uint32_t col, uint32_t vid) {
+  using Vec = VecStorage<bf16_t>;
+  constexpr uint32_t kVecSize = sizeof(Vec) / sizeof(bf16_t);
+  Vec shared;
+  shared.load(assume_global(gemm2_out), vid);
+  float weight[kTopK];
+  Vec in[kTopK];
+#pragma unroll
+  for (uint32_t k = 0; k < kTopK; ++k) {
+    const auto src = assume_global(gemm2_out) + idx[k] * static_cast<int64_t>(kHiddenSize) + col * kVecSize;
+    ptx::ld_global_16B_or_zero(in[k], src, idx[k] >= 0);
+    weight[k] = idx[k] >= 0 ? weight_in[k] : -0.0f;
+  }
+  fp32x2_t acc[kVecPairs<bf16_t>];
+#pragma unroll
+  for (uint32_t j = 0; j < kVecPairs<bf16_t>; ++j) {
+    acc[j] = fp32x2_t{0.0f, 0.0f};
+  }
+#pragma unroll
+  for (uint32_t k = 0; k < kTopK; ++k) {
+    const auto w = weight[k];
+#pragma unroll
+    for (uint32_t j = 0; j < kVecPairs<bf16_t>; ++j) {
+      acc[j] = math::fma_f32x2(cast<fp32x2_t>(in[k][j]), {w, w}, acc[j]);
+    }
+  }
+  Vec out;
+#pragma unroll
+  for (uint32_t j = 0; j < kVecPairs<bf16_t>; ++j) {
+    out[j] = __hadd2(cast<bf16x2_t>(acc[j]), shared[j]);
+  }
+  return out;
+}
+
+}  // namespace device::distributed::push
 
 namespace device::fp8_block_moe {
 
@@ -109,7 +193,10 @@ struct Shape {
   static constexpr uint32_t kClaim1Word = kMaxV;
   static constexpr uint32_t kClaim2Word = kMaxV + kMaxDomains;
   static constexpr uint32_t kActAmaxWord = kMaxV + 2 * kMaxDomains;
-  static constexpr uint32_t kMxCounterWords = kActAmaxWord;
+  // kMx leaves the |activation| max words unused; the MoE-output push counts each FC2 hidden tile's finished virtual
+  // experts in the first kHidden / 256 of them (zeroed with the other kMx counters)
+  static constexpr uint32_t kTileDoneWord = kActAmaxWord;
+  static constexpr uint32_t kMxCounterWords = kActAmaxWord + kHidden_ / 256;
   static constexpr uint32_t kCounterWords = kActAmaxWord + kMaxTotalRows;
 
   static constexpr uint32_t kFc1Items = kInter / 128;   // per v: an up tile + its gate tile
@@ -123,6 +210,7 @@ struct Shape {
   static_assert(kNumExperts % 4 == 0 && kNumExperts <= kRouteThreads && kMaxRows <= 4 * kRouteThreads);
   static_assert(kNumExperts < 1024 && kMaxTotalRows <= 4096 && kMaxM / kBlockN <= 16, "VInfo fields");
   static_assert(kMaxV < (1u << 16));
+  static_assert(kMxCounterWords <= kCounterWords, "the tile-done words sit in the |activation| max words");
 
   static constexpr uint64_t align_up(uint64_t x) {
     return (x + 255) / 256 * 256;
@@ -663,6 +751,7 @@ __global__ void __launch_bounds__(kBlockThreads, 1) route_packed_shared_amax_ker
       v.load(x + size_t(t) * (S::kHidden / 2), i);
       quant_mx8(v, i, x8 + size_t(t) * S::kHidden, x_sf + size_t(t) * (S::kHidden / 32));
     }
+    if (tid == 0) MK2_ROUTE_MAX(2);
     return;
   }
 
@@ -673,6 +762,7 @@ __global__ void __launch_bounds__(kBlockThreads, 1) route_packed_shared_amax_ker
 
   if (tid < kNumExperts) s_bits[tid] = 0u;
   PDLWaitPrimary<true>();
+  if (tid == 0) MK2_ROUTE(0);
   {
     constexpr uint32_t kZeroWords = S::kMxCounterWords;
     if constexpr (kZeroWords % 4 == 0) {
@@ -802,6 +892,181 @@ __global__ void __launch_bounds__(kBlockThreads, 1) route_packed_shared_amax_ker
       p.expanded_idx[static_cast<int64_t>(tok) * kTopK + lane_id] = static_cast<int32_t>(s_row[id] + __popc(below));
     }
   }
+#ifdef MK2_MOE_STAMPS
+  __syncthreads();
+  if (tid == 0) {
+    MK2_ROUTE(1);
+    MK2_ROUTE_MAX(2);
+  }
+#endif
+}
+
+// K2 (route in the MoE prologue): route_packed_shared_amax_kernel's CTA 0 after its counter reset, as a block function
+// of kBlockThreads threads: the top-k of the packed keys, the shared expert's virtual experts, then the routed ones;
+// vinfo [kMaxV + 2] and the first token-bit word of each virtual expert into `vinfo` / `bits0` (shared memory: T <= 32
+// tokens, one word), scratch in `s_bits` [E] / `s_row` [E] / `s_scan` [warps]; `write_global`: also topk_weights and
+// expanded_idx (one CTA). The same arithmetic and order as the route kernel, so the same tables bit for bit.
+struct PackedRouteArgs {
+  const uint64_t* pre_ka;
+  int64_t ka_stride;
+  float* topk_weights;
+  int32_t* expanded_idx;
+  uint32_t num_tokens;
+  float routed_scaling_factor;
+  bool renormalize;
+  bool apply_scale;
+};
+
+template <class S, uint32_t kBlockThreads>
+SGL_DEVICE void route_packed_tables(
+    const PackedRouteArgs& a,
+    uint32_t* vinfo,
+    uint32_t* bits0,
+    uint32_t* s_bits,
+    uint16_t* s_row,
+    uint32_t* s_scan,
+    bool write_global) {
+  constexpr uint32_t kNumExperts = S::kNumExperts;
+  constexpr uint32_t kTopK = S::kTopK;
+  constexpr uint32_t kBlockN = S::kBlockN;
+  constexpr uint32_t kNumWarps = kBlockThreads / 32;
+  constexpr uint32_t kPerLane = kNumExperts / 32;
+  static_assert(kBlockThreads >= kNumExperts && kBlockThreads % 32 == 0);
+  static_assert(kNumExperts % 32 == 0 && kTopK <= 32);
+  const uint32_t tid = threadIdx.x;
+  if (tid < kNumExperts) s_bits[tid] = 0u;
+  __syncthreads();
+
+  const uint32_t lane_id = tid % 32;
+  const uint32_t warp_id = tid / 32;
+  constexpr uint32_t kMaxTokPerWarp = (32 + kNumWarps - 1) / kNumWarps;
+  int32_t reg_ids[kMaxTokPerWarp];
+  uint32_t n_mine = 0;
+  for (uint32_t tok = warp_id; tok < a.num_tokens; tok += kNumWarps, ++n_mine) {
+    const uint64_t* karow = a.pre_ka + static_cast<int64_t>(tok) * a.ka_stride;
+    uint32_t key[kPerLane];
+    float act[kPerLane];
+#pragma unroll
+    for (uint32_t j = 0; j < kPerLane; ++j) {
+      const uint64_t pk = karow[j * 32 + lane_id];
+      act[j] = __uint_as_float(static_cast<uint32_t>(pk));
+      key[j] = static_cast<uint32_t>(pk >> 32);
+    }
+    float my_w = 0.0f;
+    float sum = 0.0f;
+    int32_t my_i = 0;
+#pragma unroll
+    for (uint32_t k = 0; k < kTopK; ++k) {
+      uint32_t m = key[0];
+#pragma unroll
+      for (uint32_t j = 1; j < kPerLane; ++j) {
+        m = max(m, key[j]);
+      }
+      uint32_t gm;
+      asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(gm) : "r"(m));
+      uint32_t cand = 0xffffffffu;
+#pragma unroll
+      for (int j = static_cast<int>(kPerLane) - 1; j >= 0; --j) {
+        if (key[j] == gm) cand = static_cast<uint32_t>(j) * 32u + lane_id;
+      }
+      uint32_t be;
+      asm volatile("redux.sync.min.u32 %0, %1, 0xffffffff;" : "=r"(be) : "r"(cand));
+      const uint32_t owner = be % 32u;
+      const uint32_t slot = be / 32u;
+      float wa = 0.0f;
+      if (lane_id == owner) {
+#pragma unroll
+        for (uint32_t j = 0; j < kPerLane; ++j) {
+          if (j == slot) {
+            wa = act[j];
+            key[j] = 0u;
+          }
+        }
+      }
+      wa = __shfl_sync(0xffffffffu, wa, owner);
+      sum = __fadd_rn(sum, wa);
+      if (lane_id == k) {
+        my_w = wa;
+        my_i = static_cast<int32_t>(be);
+      }
+    }
+    if (lane_id < kTopK) {
+      if (a.renormalize) my_w = __fmul_rn(my_w, __frcp_rn(sum > 0.0f ? sum : 1.0f));
+      if (a.apply_scale) my_w = __fmul_rn(my_w, a.routed_scaling_factor);
+      if (write_global) a.topk_weights[static_cast<int64_t>(tok) * kTopK + lane_id] = my_w;
+      reg_ids[n_mine] = my_i;
+      atomicOr(&s_bits[my_i], 1u << tok);
+    }
+  }
+  __syncthreads();
+
+  const uint32_t nv_sh = div_ceil(a.num_tokens, kBlockN);
+  const uint32_t r_sh = a.num_tokens;
+  const uint32_t e = tid;
+  const uint32_t b = e < kNumExperts ? s_bits[e] : 0u;
+  const uint32_t cnt = __popc(b);
+  const uint32_t nv = div_ceil(cnt, kBlockN);
+  const uint32_t packed = nv | (cnt << 16);
+  const uint32_t incl = warp::inclusive_sum(packed, lane_id);
+  if (lane_id == 31) s_scan[warp_id] = incl;
+  __syncthreads();
+  const uint32_t excl = warp::reduce_sum(lane_id < warp_id ? s_scan[lane_id] : 0u) + incl - packed;
+  const uint32_t v0 = nv_sh + (excl & 0xFFFFu);
+  const uint32_t r0 = r_sh + (excl >> 16);
+  if (e < kNumExperts) s_row[e] = static_cast<uint16_t>(r0);
+
+  if (e < nv_sh) {
+    const uint32_t rem = a.num_tokens;
+    vinfo[e] = VInfo::pack(kNumExperts, e * kBlockN, min(kBlockN, a.num_tokens - e * kBlockN), e);
+    bits0[e] = rem >= 32 ? ~0u : (1u << rem) - 1u;
+  }
+  __syncthreads();
+
+  if (e < kNumExperts && nv > 0) {
+    for (uint32_t c = 0; c < nv; ++c) {
+      vinfo[v0 + c] = VInfo::pack(e, r0 + c * kBlockN, min(kBlockN, cnt - c * kBlockN), c);
+      bits0[v0 + c] = b;
+    }
+  }
+  if (e == kNumExperts - 1) vinfo[S::kMaxV] = v0 + nv;
+  if constexpr (requires { S::kSplitVInfo; }) {
+    if (e == kNumExperts / 2) vinfo[S::kMaxV + 1] = v0;
+  }
+
+  if (write_global && lane_id < kTopK) {
+    uint32_t idx_i = 0;
+    for (uint32_t tok = warp_id; tok < a.num_tokens; tok += kNumWarps, ++idx_i) {
+      const int32_t id = reg_ids[idx_i];
+      const uint32_t below = s_bits[id] & ((1u << tok) - 1u);
+      a.expanded_idx[static_cast<int64_t>(tok) * kTopK + lane_id] = static_cast<int32_t>(s_row[id] + __popc(below));
+    }
+  }
+}
+
+// K2's route grid: before its PDL wait (the router, whose own trigger follows its wait, so x and every earlier kernel
+// are complete) CTA 0 zeroes the MoE counters and CTA 1 + t quantizes token t's row; then it waits for the router, so
+// the MoE (this grid's PDL secondary) sees the packed keys once this grid is complete. The routing itself runs in the
+// MoE's prologue (route_packed_tables).
+template <class S, uint32_t kBlockThreads>
+__global__ void __launch_bounds__(kBlockThreads, 1)
+    route_prep_mx_kernel(uint32_t* __restrict__ counters, const uint32_t* __restrict__ x, uint8_t* __restrict__ x8,
+                         uint8_t* __restrict__ x_sf) {
+  const uint32_t tid = threadIdx.x;
+  if (blockIdx.x == 0) {
+    constexpr uint32_t kZeroWords = S::kMxCounterWords;
+    for (uint32_t i = tid; i < kZeroWords; i += kBlockThreads) {
+      counters[i] = 0u;
+    }
+  } else {
+    const uint32_t t = blockIdx.x - 1;
+    for (uint32_t i = tid; i < S::kHidden / 8; i += kBlockThreads) {
+      AlignedVector<uint32_t, 4> v;
+      v.load(x + size_t(t) * (S::kHidden / 2), i);
+      quant_mx8(v, i, x8 + size_t(t) * S::kHidden, x_sf + size_t(t) * (S::kHidden / 32));
+    }
+  }
+  PDLTriggerSecondary<true>();
+  PDLWaitPrimary<true>();
 }
 
 template <class S, typename TScore, uint32_t kWords, bool kMx>
@@ -874,6 +1139,23 @@ struct Params {
   const uint8_t* __restrict__ sh_w2_sf = nullptr;
 };
 
+// MoE-output push (fused shared, kMx, TP): the FC2 item that completes a 256-row hidden tile (every virtual expert's
+// rows of it are in gemm2_out) finalizes the tile's columns for every token exactly as the finalize all-reduce's
+// prologue does (`FinalizeSum<kHidden, kTopK, WeightT, ADD>`, the shared rows gemm2_out[:T] as its shared output) and
+// pushes them into this epoch's slot of every rank as the o_proj push GEMM does; the next boundary is then the
+// pre-pushed all-reduce (`all_reduce_residual_norm_prepushed*`), 1-shot only.
+struct NoMoePush {};
+
+template <uint32_t kWorldSize, typename WeightT>
+struct MoePush {
+  using Weight = WeightT;
+  device::distributed::PushWorkSpace<kWorldSize> ws;
+  uint32_t rank;
+  uint32_t num_tokens;
+  const int32_t* idx;      // expanded_idx [T * top-k], routed rows already offset by T
+  const WeightT* weights;  // [T, top-k]
+};
+
 template <uint32_t kBlockN, uint32_t kStages, uint32_t kMaxStages, bool kMx, bool kEP = false>
 struct Smem {
   // per stage: two weight boxes of 128 rows x 128 K, their two token boxes of kBlockN rows x 128 K (FC1: up / gate,
@@ -890,6 +1172,7 @@ struct Smem {
     uint16_t tok[kBlockN];  // FC1: token of each column
     uint32_t v, tile, e, row_base;
     uint32_t n_fc1, n_fc2;  // tokens of an FC1 / FC2 item, 0 in the other field; both 0: no more work
+    uint32_t last;          // MoE push, FC2: the tile's last item in claim order (its CTA finalizes and pushes it)
   };
 
   uint8_t slots[kStages][kSlotBytes];
@@ -999,7 +1282,11 @@ template <
     bool kMx = false,
     bool kCkpt = false,
     bool kHasFusedShared = false,
-    bool kFlashInferEpilogue = false>
+    bool kFlashInferEpilogue = false,
+    uint32_t kPushW = 0,
+    typename PushT = NoMoePush,
+    bool kPushMc = false,
+    bool kRouteInPrologue = false>
 SGL_DEVICE void moe_kernel_impl(
     const CUtensorMap& tmap_w13,
     const CUtensorMap& tmap_w2,
@@ -1007,7 +1294,9 @@ SGL_DEVICE void moe_kernel_impl(
     const CUtensorMap& tmap_act,
     const CUtensorMap* tmap_sh_w13,
     const CUtensorMap* tmap_sh_w2,
-    const Params& p) {
+    const Params& p,
+    const PushT* push = nullptr,
+    const PackedRouteArgs* route = nullptr) {
   constexpr uint32_t kHidden = Sh::kHidden, kInter = Sh::kInter;
   constexpr uint32_t kBlockN = Sh::kBlockN, kMaxV = Sh::kMaxV;
   // kMx FC1 items are 64 channels (K 256 per stage): twice the items of the fold's 128, for a shorter tail
@@ -1030,6 +1319,13 @@ SGL_DEVICE void moe_kernel_impl(
   S& smem = *reinterpret_cast<S*>(smem_raw + ((1024u - (ptx::to_shared(smem_raw) & 1023u)) & 1023u));
   const uint32_t warp_id = __shfl_sync(warp::kFullMask, threadIdx.x / 32, 0);
   const uint32_t lane_id = get_lane_id();
+#ifdef MK2_MOE_STAMPS
+  if (threadIdx.x == 0) {
+    MK2_STAMP(0);
+    g_mk2_stamps[blockIdx.x * 16 + 10] = 0ull;
+    g_mk2_stamps[blockIdx.x * 16 + 11] = 0ull;
+  }
+#endif
 
   // TMEM: 2 accumulator slots of 2 x kBlockN columns (one half per weight box); kMx: then 16 scale columns per stage
   constexpr uint32_t kSfCol = 4 * kBlockN;
@@ -1066,13 +1362,34 @@ SGL_DEVICE void moe_kernel_impl(
     }
   }
   PDLWaitPrimary<true>();
+  if (threadIdx.x == 0) MK2_STAMP(1);
   const uint32_t ep_phase = kEP ? p.epoch->load() : 0u;
   // TODO(yz-wqf): EP: let the combine grid launch now; it polls its slots and waits for this grid at its end
   PDLTriggerSecondary<kEP>();
+  // K2: every CTA routes the packed keys itself into shared tables after S (vinfo, first token-bit word); CTA 0 also
+  // writes topk_weights / expanded_idx for the finalize. Scratch in the (still idle) stage slots.
+  [[maybe_unused]] uint32_t* const r_vinfo = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(&smem) + sizeof(S));
+  [[maybe_unused]] uint32_t* const r_bits0 = r_vinfo + kMaxV + 2;
+  if constexpr (kRouteInPrologue) {
+    static_assert(kMx && kHasFusedShared && kDomains == 1 && !kEP);
+    auto* const scratch = reinterpret_cast<uint32_t*>(&smem.slots[0][0]);
+    route_packed_tables<Sh, kThreads>(
+        *route,
+        r_vinfo,
+        r_bits0,
+        scratch,
+        reinterpret_cast<uint16_t*>(scratch + Sh::kNumExperts),
+        scratch + 2 * Sh::kNumExperts,
+        blockIdx.x == 0);
+    // the scratch (stage slot 0) is next written by TMA: order these generic-proxy writes before it
+    ptx::fence_proxy_async_shared();
+  }
   __syncthreads();
+  if (threadIdx.x == 0) MK2_STAMP(2);
   tcgen05::fence_after_thread_sync();
   const uint32_t tmem_base = smem.tmem_base;
-  const uint32_t num_v = p.vinfo[kMaxV];
+  const uint32_t* const vinfo_tab = kRouteInPrologue ? r_vinfo : p.vinfo;
+  const uint32_t num_v = vinfo_tab[kMaxV];
 
   if (warp_id == WARP_TMA) {
     // producer: per stage the two weight boxes and K 128 of each token's source row. FC2's source rows (other CTAs'
@@ -1085,6 +1402,7 @@ SGL_DEVICE void moe_kernel_impl(
       // per stage: the two weight boxes and the token box (FC1: the item's e4m3 token rows, gathered; FC2: the virtual
       // expert's intermediate rows). The whole warp waits; lane 0 issues the weight boxes, FC1's gathers go one per
       // lane (lane 2 g + k: rows 4 g .. 4 g + 3 of K 128 step k)
+      [[maybe_unused]] bool mk2_p1 = false, mk2_p2 = false;
       while (true) {
         ptx::mbar_wait_parity(&smem.info_full[iring.stage], iring.phase);
         const auto& inf = smem.info[iring.stage];
@@ -1114,6 +1432,7 @@ SGL_DEVICE void moe_kernel_impl(
                 ptx::to_shared(smem.b(ring.stage, k)) + g * 4 * 128, &tmap_x, x, r[0], r[1], r[2], r[3], bar);
           }
           if (lane_id == 0) {
+            MK2_STAMP_ONCE(mk2_p1, 3);
 #pragma unroll
             for (uint32_t kk = 0; kk < 2; ++kk) {
               const auto x = static_cast<int32_t>((2 * st + kk) * 128);
@@ -1147,6 +1466,7 @@ SGL_DEVICE void moe_kernel_impl(
         for (uint32_t st = 0; st < kFc2Stages; ++st) {
           ptx::mbar_wait_parity(&smem.empty[ring.stage], ring.phase ^ 1);
           if (lane_id == 0) {
+            MK2_STAMP_ONCE(mk2_p2, 15);
             uint64_t* bar = &smem.full[ring.stage];
             ptx::mbar_arrive_expect_tx(bar, 2 * kBoxTx + S::kBBoxBytes);
             const auto x = static_cast<int32_t>(st * 128);
@@ -1235,7 +1555,7 @@ SGL_DEVICE void moe_kernel_impl(
     };
     const uint32_t my_dom = kDomains > 1 ? p.sm_domain[sm_id()] % kDomains : 0;
     // domain d's items: virtual experts [v_lo(d), v_hi(d)) x its tiles of the phase
-    const uint32_t v_split = kDomains > 1 && !kTileDomains ? p.vinfo[kMaxV + 1] : num_v;
+    const uint32_t v_split = kDomains > 1 && !kTileDomains ? vinfo_tab[kMaxV + 1] : num_v;
     const auto v_lo = [&](uint32_t d) { return kTileDomains || d == 0 ? 0u : v_split; };
     const auto v_hi = [&](uint32_t d) { return kTileDomains || d + 1 == kDomains ? num_v : v_split; };
     {
@@ -1253,10 +1573,18 @@ SGL_DEVICE void moe_kernel_impl(
         }
         const uint32_t v = v_lo(dom) + i / kFc1ItemsD;
         const uint32_t tile = (kTileDomains ? dom * kFc1ItemsD : 0u) + i % kFc1ItemsD;
-        const VInfo info{p.vinfo[min(v, kMaxV - 1)]};
+        const VInfo info{vinfo_tab[min(v, kMaxV - 1)]};
         AlignedVector<uint32_t, kMaxWords> words;
-        words.load(p.token_bits, min(v, kMaxV - 1));
-        if (i >= num_items) break;
+        if constexpr (kRouteInPrologue) {
+          words.fill(0);
+          words[0] = r_bits0[min(v, kMaxV - 1)];
+        } else {
+          words.load(p.token_bits, min(v, kMaxV - 1));
+        }
+        if (i >= num_items) {
+          if (lane_id == 0) MK2_STAMP(14);
+          break;
+        }
         const uint32_t n = info.num_tokens(), first = info.chunk() * kBlockN;
         ptx::mbar_wait_parity(&smem.info_empty[iring.stage], iring.phase ^ 1);
         auto& inf = smem.info[iring.stage];
@@ -1291,6 +1619,7 @@ SGL_DEVICE void moe_kernel_impl(
       }
     }
     if (warp::elect_one_lane()) {
+      [[maybe_unused]] bool mk2_s2 = false;
       uint32_t dom = my_dom, tried = 1;
       uint32_t claim_next = atomicAdd(p.counters + Sh::kClaim2Word + dom, 1u);
       while (true) {
@@ -1318,11 +1647,22 @@ SGL_DEVICE void moe_kernel_impl(
           v = num_full * 8 + r % num_rest;
           tile = r / num_rest;
         }
+        uint32_t is_last = 0;
+        if constexpr (kPushW > 0) {
+          static_assert(kDomains == 1, "claim order = completion order per tile needs one domain");
+          const uint32_t num_rest = num_vd % 8;
+          if (j < num_full * 8 * kFc2ItemsD) {
+            is_last = num_rest == 0 && j / (8 * kFc2ItemsD) + 1 == num_full && j % 8 == 7;
+          } else {
+            is_last = (j - num_full * 8 * kFc2ItemsD) % num_rest == num_rest - 1;
+          }
+        }
         v += v_base;
         tile += kTileDomains ? dom * kFc2ItemsD : 0u;
-        const VInfo info{p.vinfo[v]};
+        const VInfo info{vinfo_tab[v]};
         while (atomic::ptx::load_acquire_u32(p.counters + v) < kFc1Items)
           ;
+        MK2_STAMP_ONCE(mk2_s2, 6);
         ptx::mbar_wait_parity(&smem.info_empty[iring.stage], iring.phase ^ 1);
         auto& inf = smem.info[iring.stage];
         inf.v = v;
@@ -1331,6 +1671,7 @@ SGL_DEVICE void moe_kernel_impl(
         inf.row_base = info.row_base();
         inf.n_fc1 = 0;
         inf.n_fc2 = info.num_tokens();
+        inf.last = is_last;
         ptx::mbar_arrive(&smem.info_full[iring.stage]);
         if constexpr (kFc2Gated) remember(iring);
         iring.advance();
@@ -1582,6 +1923,7 @@ SGL_DEVICE void moe_kernel_impl(
         return Desc::make_instr_desc_f8<128, 16>();
       }
     }();
+    [[maybe_unused]] bool mk2_m1 = false, mk2_m2 = false;
     const auto run = [&](bool fc1) {
       while (true) {
         ptx::mbar_wait_parity(&smem.info_full[iring.stage], iring.phase);
@@ -1594,6 +1936,15 @@ SGL_DEVICE void moe_kernel_impl(
         const uint32_t stages = fc1 ? kFc1Stages : kFc2Stages;
         for (uint32_t st = 0; st < stages; ++st) {
           ptx::mbar_wait_parity(&smem.full[ring.stage], ring.phase);
+#ifdef MK2_MOE_STAMPS
+          if (lane_id == 0) {
+            if (fc1) {
+              MK2_STAMP_ONCE(mk2_m1, 4);
+            } else {
+              MK2_STAMP_ONCE(mk2_m2, 7);
+            }
+          }
+#endif
           tcgen05::fence_after_thread_sync();
           if (warp::elect_one_lane()) {
             if constexpr (kMx) {
@@ -1658,6 +2009,7 @@ SGL_DEVICE void moe_kernel_impl(
     Ring<2> acc;
     Ring<kInfoDepth> iring;
     float d[2][kBlockN];
+    [[maybe_unused]] bool mk2_e1 = false, mk2_e2 = false;
     // the item's accumulator columns x c[n], then the slot goes back to the MMA and fold warps
     // (kMx FC1: one accumulator half)
     const auto load_scaled = [&](bool fc1) {
@@ -1773,12 +2125,38 @@ SGL_DEVICE void moe_kernel_impl(
       ptx::fence_proxy_async_global();
       ptx::bar_sync(BAR_EPI_ALL, 128);
       if (q == 0 && warp::elect_one_lane()) ptx::red_async_release_add(p.counters + v, 1u);
+#ifdef MK2_MOE_STAMPS
+      if (q == 0 && lane_id == 0) {
+        MK2_STAMP_ONCE(mk2_e1, 12);
+        MK2_STAMP(5);
+        MK2_COUNT(10);
+      }
+#endif
+    }
+    // MoE push: the metadata of this thread's tokens q and q + 4 (vectors 32 q + lane and + 128 of every tile), when
+    // T <= 8; the route kernel wrote it before this grid's PDL wait
+    constexpr uint32_t kPushTopK = Sh::kTopK;
+    [[maybe_unused]] int32_t push_idx[2][kPushTopK];
+    [[maybe_unused]] float push_w[2][kPushTopK];
+    if constexpr (kPushW > 0) {
+      if (push->num_tokens <= 8) {
+#pragma unroll
+        for (uint32_t i = 0; i < 2; ++i) {
+          const uint32_t t = min(q + 4 * i, push->num_tokens - 1);
+#pragma unroll
+          for (uint32_t k = 0; k < kPushTopK; ++k) {
+            push_idx[i][k] = push->idx[t * kPushTopK + k];
+            push_w[i][k] = push->weights[t * kPushTopK + k];
+          }
+        }
+      }
     }
     // FC2: box m holds hidden rows 128 (2 tile + m) + 32 q + lane
     while (true) {
       ptx::mbar_wait_parity(&smem.info_full[iring.stage], iring.phase);
       const auto& inf = smem.info[iring.stage];
       const uint32_t tile = inf.tile, row_base = inf.row_base, n_tok = inf.n_fc2;
+      [[maybe_unused]] const uint32_t push_last = kPushW > 0 ? inf.last : 0u;
       ptx::bar_sync(BAR_EPI_ALL, 128);
       if (q == 0 && lane_id == 0) ptx::mbar_arrive(&smem.info_empty[iring.stage]);
       iring.advance();
@@ -1844,6 +2222,65 @@ SGL_DEVICE void moe_kernel_impl(
             }
           }
         }
+#ifdef MK2_MOE_STAMPS
+        if (q == 0 && lane_id == 0) {
+          MK2_STAMP_ONCE(mk2_e2, 13);
+          MK2_STAMP(8);
+          MK2_COUNT(11);
+        }
+#endif
+        if constexpr (kPushW > 0) {
+          static_assert(kMx && kHasFusedShared && !kFlashInferEpilogue, "the push finalizes the fused-shared rows");
+          // the item's stores (all four warps), then one non-blocking release increment of the tile's count (as FC1
+          // publishes); the tile's last item in claim order waits for the count, then finalizes and pushes the tile
+          ptx::bar_sync(BAR_EPI_ALL, 128);
+          if (q == 0 && lane_id == 0) ptx::red_async_release_add(p.counters + Sh::kTileDoneWord + tile, 1u);
+          if (push_last) {
+            if (q == 0 && lane_id == 0) {
+              while (atomic::ptx::load_acquire_u32(p.counters + Sh::kTileDoneWord + tile) < num_v)
+                ;
+            }
+            ptx::bar_sync(BAR_EPI_ALL, 128);
+            namespace dpush = device::distributed::push;
+            const auto epoch = device::distributed::PushEpoch<kPushW>{push->ws};
+            const uint32_t offset = epoch.slot_offset(push->rank);
+            constexpr uint32_t kRowVecs = kHidden / 8, kTileVecs = 256 / 8;
+            const uint32_t num_tokens = push->num_tokens;
+            using PushVec = device::distributed::VecStorage<bf16_t>;
+            const auto store = [&](uint32_t vid, const PushVec& vec) {
+              if constexpr (kPushMc) {
+                dpush::MulticastPushPort<bf16_t>{push->ws.mc_workspace, offset}.store(vid, vec);
+              } else {
+                dpush::PushPort<bf16_t, kPushW>{push->ws.workspaces.data(), offset}.store(vid, vec);
+              }
+            };
+            const uint32_t cv = tile * kTileVecs + lane_id;  // 32 lanes = the tile's 32 vectors of a token
+            if (num_tokens <= 8) {
+              const uint32_t t0 = q, t1 = q + 4;
+              const uint32_t vid0 = t0 * kRowVecs + cv, vid1 = t1 * kRowVecs + cv;
+              PushVec vec0, vec1;
+              if (t0 < num_tokens)
+                vec0 = dpush::finalize_add_preloaded<kHidden, kPushTopK>(push_idx[0], push_w[0], p.gemm2_out, cv, vid0);
+              if (t1 < num_tokens)
+                vec1 = dpush::finalize_add_preloaded<kHidden, kPushTopK>(push_idx[1], push_w[1], p.gemm2_out, cv, vid1);
+              if (t0 < num_tokens) store(vid0, vec0);
+              if (t1 < num_tokens) store(vid1, vec1);
+            } else {
+              using Fin = dpush::FinalizeSum<kHidden, kPushTopK, float, dpush::SharedExpertMode::ADD>;
+              const typename Fin::Params fin{
+                  .gemm2_out = p.gemm2_out,
+                  .idx = push->idx,
+                  .weights = push->weights,
+                  .shared_output = p.gemm2_out,
+                  .shared_gate = nullptr,
+              };
+              for (uint32_t t = q; t < num_tokens; t += 4) {
+                const uint32_t vid = t * kRowVecs + cv;
+                store(vid, Fin{fin, t, cv, vid}.load());
+              }
+            }
+          }
+        }
       }
     }
     if constexpr (kEP) {
@@ -1854,6 +2291,7 @@ SGL_DEVICE void moe_kernel_impl(
 
   PDLTriggerSecondary<true>();
   __syncthreads();
+  if (threadIdx.x == 0) MK2_STAMP(9);
   if (warp_id == 3) {
     tcgen05::fence_after_thread_sync();
     tcgen05::dealloc(tmem_base, kTmemCols);
@@ -1904,6 +2342,77 @@ __global__ __launch_bounds__(kThreads, 1) void moe_fused_shared_kernel(
     const Params p) {
   moe_kernel_impl<Sh, kFc1Prefetch, kFc2Prefetch, kAct, 1, false, kBudget, false, kMx, false, true>(
       tmap_w13, tmap_w2, tmap_x, tmap_act, &tmap_sh_w13, &tmap_sh_w2, p);
+}
+
+// K2: moe_fused_shared_kernel that routes in its prologue (after route_prep_mx_kernel); kBudget leaves kRouteTableBytes
+// after Smem for the tables
+template <class Sh>
+inline constexpr uint32_t kRouteTableBytes = (2 * Sh::kMaxV + 2) * 4 <= 4096 ? 4096u : 8192u;
+
+template <class Sh, uint32_t kFc1Prefetch, uint32_t kFc2Prefetch, auto kAct, uint32_t kBudget>
+__global__ __launch_bounds__(kThreads, 1) void moe_fused_shared_k2_kernel(
+    const __grid_constant__ CUtensorMap tmap_w13,
+    const __grid_constant__ CUtensorMap tmap_w2,
+    const __grid_constant__ CUtensorMap tmap_x,
+    const __grid_constant__ CUtensorMap tmap_act,
+    const __grid_constant__ CUtensorMap tmap_sh_w13,
+    const __grid_constant__ CUtensorMap tmap_sh_w2,
+    const Params p,
+    const __grid_constant__ PackedRouteArgs route) {
+  moe_kernel_impl<
+      Sh,
+      kFc1Prefetch,
+      kFc2Prefetch,
+      kAct,
+      1,
+      false,
+      kBudget,
+      false,
+      true,
+      false,
+      true,
+      false,
+      0,
+      NoMoePush,
+      false,
+      true>(tmap_w13, tmap_w2, tmap_x, tmap_act, &tmap_sh_w13, &tmap_sh_w2, p, nullptr, &route);
+}
+
+// moe_fused_shared_kernel that pushes its finalized output into the push plane (see MoePush)
+template <
+    class Sh,
+    uint32_t kFc1Prefetch,
+    uint32_t kFc2Prefetch,
+    auto kAct,
+    uint32_t kBudget,
+    uint32_t kPushW,
+    typename WeightT,
+    bool kPushMc>
+__global__ __launch_bounds__(kThreads, 1) void moe_fused_shared_push_kernel(
+    const __grid_constant__ CUtensorMap tmap_w13,
+    const __grid_constant__ CUtensorMap tmap_w2,
+    const __grid_constant__ CUtensorMap tmap_x,
+    const __grid_constant__ CUtensorMap tmap_act,
+    const __grid_constant__ CUtensorMap tmap_sh_w13,
+    const __grid_constant__ CUtensorMap tmap_sh_w2,
+    const Params p,
+    const __grid_constant__ MoePush<kPushW, WeightT> push) {
+  moe_kernel_impl<
+      Sh,
+      kFc1Prefetch,
+      kFc2Prefetch,
+      kAct,
+      1,
+      false,
+      kBudget,
+      false,
+      true,
+      false,
+      true,
+      false,
+      kPushW,
+      MoePush<kPushW, WeightT>,
+      kPushMc>(tmap_w13, tmap_w2, tmap_x, tmap_act, &tmap_sh_w13, &tmap_sh_w2, p, &push);
 }
 
 }  // namespace device::fp8_block_moe
@@ -2382,6 +2891,61 @@ struct FP8BlockDecodeMoEFusedShared {
         .enable_pdl(true)(kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params);
   }
 
+  template <uint32_t kPushW, typename WeightT, bool kPushMc>
+  static void launch_moe_push(
+      DLDevice dev,
+      const void* w13_ptr,
+      const void* w2_ptr,
+      const void* sh_w13_ptr,
+      const void* sh_w2_ptr,
+      uint8_t* ws,
+      uint32_t num_tokens,
+      const device::fp8_block_moe::Params& params,
+      const device::fp8_block_moe::MoePush<kPushW, WeightT>& push) {
+    using namespace host;
+    using namespace device::fp8_block_moe;
+    constexpr uint32_t kBudget = kSmemBudget;
+    constexpr uint32_t kSmem = host::fp8_block_moe::kSmem<Sh, kBudget, kMx>;
+    static_assert(kSmem <= kBudget, "smem");
+    constexpr auto kernel =
+        moe_fused_shared_push_kernel<Sh, kFc1Prefetch, kFc2Prefetch, kAct, kBudget, kPushW, WeightT, kPushMc>;
+    const uint32_t total_rows = num_tokens * (kTopK + 1u);
+    const auto maps = host::fp8_block_moe::make_maps<Sh, kMx>(w13_ptr, w2_ptr, ws, num_tokens, total_rows);
+    const auto sh_maps = make_shared_maps(sh_w13_ptr, sh_w2_ptr);
+    runtime::set_max_dynamic_smem_per_device<kernel>(dev, kSmem);
+    const uint32_t num_sms = runtime::get_sm_count(dev.device_id);
+    const uint32_t grid = num_sms * runtime::get_blocks_per_sm(kernel, kThreads, kSmem);
+    LaunchKernel(grid, kThreads, dev, kSmem)
+        .enable_pdl(true)(kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params, push);
+  }
+
+  static void launch_moe_k2(
+      DLDevice dev,
+      const void* w13_ptr,
+      const void* w2_ptr,
+      const void* sh_w13_ptr,
+      const void* sh_w2_ptr,
+      uint8_t* ws,
+      uint32_t num_tokens,
+      const device::fp8_block_moe::Params& params,
+      const device::fp8_block_moe::PackedRouteArgs& route) {
+    using namespace host;
+    using namespace device::fp8_block_moe;
+    constexpr uint32_t kTable = kRouteTableBytes<Sh>;
+    constexpr uint32_t kBudget = kSmemBudget - kTable;
+    constexpr uint32_t kSmem = host::fp8_block_moe::kSmem<Sh, kBudget, kMx> + kTable;
+    static_assert(kSmem <= kSmemBudget, "smem");
+    constexpr auto kernel = moe_fused_shared_k2_kernel<Sh, kFc1Prefetch, kFc2Prefetch, kAct, kBudget>;
+    const uint32_t total_rows = num_tokens * (kTopK + 1u);
+    const auto maps = host::fp8_block_moe::make_maps<Sh, kMx>(w13_ptr, w2_ptr, ws, num_tokens, total_rows);
+    const auto sh_maps = make_shared_maps(sh_w13_ptr, sh_w2_ptr);
+    runtime::set_max_dynamic_smem_per_device<kernel>(dev, kSmem);
+    const uint32_t num_sms = runtime::get_sm_count(dev.device_id);
+    const uint32_t grid = num_sms * runtime::get_blocks_per_sm(kernel, kThreads, kSmem);
+    LaunchKernel(grid, kThreads, dev, kSmem)
+        .enable_pdl(true)(kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params, route);
+  }
+
   template <typename TScore, bool kFusedRouter, bool kPacked>
   static void launch_route(
       DLDevice dev,
@@ -2683,6 +3247,152 @@ struct FP8BlockDecodeMoEFusedShared {
       const tvm::ffi::TensorView expanded_idx,
       const tvm::ffi::TensorView topk_weights,
       const int64_t sm_margin) {
+    packed_router_shared_impl<0>(
+        nullptr,
+        false,
+        x,
+        packed_ka,
+        w13,
+        w13_scale,
+        w2,
+        w2_scale,
+        sh_w13,
+        sh_w13_scale,
+        sh_w2,
+        sh_w2_scale,
+        routed_scaling_factor,
+        renormalize,
+        apply_scale,
+        expert_offset,
+        workspace,
+        gemm2_out,
+        expanded_idx,
+        topk_weights,
+        sm_margin);
+  }
+
+  // run_packed_router_shared whose MoE also pushes its finalized output (routed + shared, the finalize all-reduce's
+  // prologue) into the communicator's push plane; the caller then runs the pre-pushed all-reduce. unicast: never the
+  // multicast store, even when the plane has a multicast VA.
+  template <uint32_t kPushW>
+  static void run_packed_router_shared_push(
+      host::distributed::CommunicatorRef ref,
+      const bool unicast,
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView packed_ka,
+      const tvm::ffi::TensorView w13,
+      const tvm::ffi::TensorView w13_scale,
+      const tvm::ffi::TensorView w2,
+      const tvm::ffi::TensorView w2_scale,
+      const tvm::ffi::TensorView sh_w13,
+      const tvm::ffi::TensorView sh_w13_scale,
+      const tvm::ffi::TensorView sh_w2,
+      const tvm::ffi::TensorView sh_w2_scale,
+      const double routed_scaling_factor,
+      const bool renormalize,
+      const bool apply_scale,
+      const int64_t expert_offset,
+      const tvm::ffi::TensorView workspace,
+      const tvm::ffi::TensorView gemm2_out,
+      const tvm::ffi::TensorView expanded_idx,
+      const tvm::ffi::TensorView topk_weights,
+      const int64_t sm_margin) {
+    packed_router_shared_impl<kPushW>(
+        &ref,
+        unicast,
+        x,
+        packed_ka,
+        w13,
+        w13_scale,
+        w2,
+        w2_scale,
+        sh_w13,
+        sh_w13_scale,
+        sh_w2,
+        sh_w2_scale,
+        routed_scaling_factor,
+        renormalize,
+        apply_scale,
+        expert_offset,
+        workspace,
+        gemm2_out,
+        expanded_idx,
+        topk_weights,
+        sm_margin);
+  }
+
+  // K2: the route grid only zeroes the counters and quantizes x (before its PDL wait); the MoE routes in its prologue
+  static void run_packed_router_shared_k2(
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView packed_ka,
+      const tvm::ffi::TensorView w13,
+      const tvm::ffi::TensorView w13_scale,
+      const tvm::ffi::TensorView w2,
+      const tvm::ffi::TensorView w2_scale,
+      const tvm::ffi::TensorView sh_w13,
+      const tvm::ffi::TensorView sh_w13_scale,
+      const tvm::ffi::TensorView sh_w2,
+      const tvm::ffi::TensorView sh_w2_scale,
+      const double routed_scaling_factor,
+      const bool renormalize,
+      const bool apply_scale,
+      const int64_t expert_offset,
+      const tvm::ffi::TensorView workspace,
+      const tvm::ffi::TensorView gemm2_out,
+      const tvm::ffi::TensorView expanded_idx,
+      const tvm::ffi::TensorView topk_weights,
+      const int64_t sm_margin) {
+    packed_router_shared_impl<0, true>(
+        nullptr,
+        false,
+        x,
+        packed_ka,
+        w13,
+        w13_scale,
+        w2,
+        w2_scale,
+        sh_w13,
+        sh_w13_scale,
+        sh_w2,
+        sh_w2_scale,
+        routed_scaling_factor,
+        renormalize,
+        apply_scale,
+        expert_offset,
+        workspace,
+        gemm2_out,
+        expanded_idx,
+        topk_weights,
+        sm_margin);
+  }
+
+  // kK2: `prep` (if given) replaces route_prep_mx_kernel as the MoE's PDL primary: it is called as
+  // prep(dev, counters, x_words, x8, x_sf, num_tokens) and must zero S::kMxCounterWords counters and quantize x
+  // (K2b: the router's extra CTAs, see router_k2b.cuh)
+  template <uint32_t kPushW, bool kK2 = false, class PrepFn = std::nullptr_t>
+  static void packed_router_shared_impl(
+      const host::distributed::CommunicatorRef* ref,
+      const bool unicast,
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView packed_ka,
+      const tvm::ffi::TensorView w13,
+      const tvm::ffi::TensorView w13_scale,
+      const tvm::ffi::TensorView w2,
+      const tvm::ffi::TensorView w2_scale,
+      const tvm::ffi::TensorView sh_w13,
+      const tvm::ffi::TensorView sh_w13_scale,
+      const tvm::ffi::TensorView sh_w2,
+      const tvm::ffi::TensorView sh_w2_scale,
+      const double routed_scaling_factor,
+      const bool renormalize,
+      const bool apply_scale,
+      const int64_t expert_offset,
+      const tvm::ffi::TensorView workspace,
+      const tvm::ffi::TensorView gemm2_out,
+      const tvm::ffi::TensorView expanded_idx,
+      const tvm::ffi::TensorView topk_weights,
+      const int64_t sm_margin,
+      PrepFn prep = nullptr) {
     using namespace host;
     using namespace device::fp8_block_moe;
     if constexpr (kNumExperts % 32 != 0 || kTopK > 32 || kNumExperts > 256 || kTopK > 8) {
@@ -2754,6 +3464,13 @@ struct FP8BlockDecodeMoEFusedShared {
           .expert_offset = 0u,
       };
       constexpr uint32_t kSmallThreads = 256u;
+      if constexpr (kK2 && !std::is_same_v<PrepFn, std::nullptr_t>) {
+        prep(dev, counters, x_words, ws + Sh::kX8Offset, ws + Sh::kXSfOffset, num_tokens);
+      } else if constexpr (kK2) {
+        LaunchKernel(1u + num_tokens, kSmallThreads, dev)
+            .enable_pdl(true)(
+                route_prep_mx_kernel<Sh, kSmallThreads>, counters, x_words, ws + Sh::kX8Offset, ws + Sh::kXSfOffset);
+      } else
       LaunchKernel(1u + num_tokens, kSmallThreads, dev)
           .enable_pdl(true)(
               route_packed_shared_amax_kernel<Sh, kSmallThreads>,
@@ -2786,7 +3503,51 @@ struct FP8BlockDecodeMoEFusedShared {
           .sh_w13_sf = static_cast<const uint8_t*>(sh_w13_scale.data_ptr()),
           .sh_w2_sf = static_cast<const uint8_t*>(sh_w2_scale.data_ptr()),
       };
-      launch_moe(dev, w13.data_ptr(), w2.data_ptr(), sh_w13.data_ptr(), sh_w2.data_ptr(), ws, num_tokens, params);
+      if constexpr (kK2) {
+        static_assert(kPushW == 0);
+        const PackedRouteArgs route{
+            .pre_ka = reinterpret_cast<const uint64_t*>(packed_ka.data_ptr()),
+            .ka_stride = packed_ka.stride(0),
+            .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
+            .expanded_idx = static_cast<int32_t*>(expanded_idx.data_ptr()),
+            .num_tokens = num_tokens,
+            .routed_scaling_factor = static_cast<float>(routed_scaling_factor),
+            .renormalize = renormalize,
+            .apply_scale = apply_scale,
+        };
+        launch_moe_k2(
+            dev, w13.data_ptr(), w2.data_ptr(), sh_w13.data_ptr(), sh_w2.data_ptr(), ws, num_tokens, params, route);
+      } else if constexpr (kPushW == 0) {
+        launch_moe(
+            dev,
+            w13.data_ptr(),
+            w2.data_ptr(),
+            sh_w13.data_ptr(),
+            sh_w2.data_ptr(),
+            ws,
+            num_tokens,
+            params);
+      } else {
+        const auto& plane = ref->get()->get_push_obj();
+        CHECK_HOST(plane.world_size == kPushW) << "communicator holds " << plane.world_size << " ranks";
+        const int64_t nbytes = int64_t{num_tokens} * kHidden * static_cast<int64_t>(sizeof(bf16_t));
+        CHECK_HOST(nbytes <= plane.slot_bytes) << nbytes << " bytes exceed the push slot";
+        const auto pws = plane.template get_workspace<kPushW>(nbytes);
+        const device::fp8_block_moe::MoePush<kPushW, float> push{
+            .ws = pws,
+            .rank = static_cast<uint32_t>(plane.rank),
+            .num_tokens = num_tokens,
+            .idx = static_cast<const int32_t*>(expanded_idx.data_ptr()),
+            .weights = static_cast<const float*>(topk_weights.data_ptr()),
+        };
+        if (!unicast && pws.mc_workspace != nullptr) {
+          launch_moe_push<kPushW, float, true>(
+              dev, w13.data_ptr(), w2.data_ptr(), sh_w13.data_ptr(), sh_w2.data_ptr(), ws, num_tokens, params, push);
+        } else {
+          launch_moe_push<kPushW, float, false>(
+              dev, w13.data_ptr(), w2.data_ptr(), sh_w13.data_ptr(), sh_w2.data_ptr(), ws, num_tokens, params, push);
+        }
+      }
     }
   }
 };

@@ -1548,6 +1548,23 @@ def _try_cuda_fp8_block_decode_moe(
     )
 
 
+# mk-2 K2b: calls that took the K2b path (the mk2_k2b toggle logs it per recapture).
+mk2_k2b_engaged_calls = 0
+
+
+def _mk2_k2b_fill_pending(router_logits) -> None:
+    """mk-2 K2b: a packed-key buffer the model left for the runner's router grid gets its
+    keys from the stock gate kernel when the K2b path is not taken (same values)."""
+    pending = getattr(router_logits, "_mk2_k2b_gate", None)
+    if pending is None:
+        return
+    from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_sigmoid_bias_packed
+
+    x, gate_w, bias = pending
+    router_logits._mk2_k2b_gate = None
+    tiny_gemm_sigmoid_bias_packed(x, gate_w, bias, out=router_logits)
+
+
 def _try_cuda_fp8_block_decode_moe_fused_router(
     hidden_states: torch.Tensor,
     topk_output,
@@ -1633,7 +1650,45 @@ def _try_cuda_fp8_block_decode_moe_fused_router(
     )
     if shared_mxfp8 is not None and trtllm_layout and limit is None:
         sh_w13, sh_w13_scale, sh_w2, sh_w2_scale = shared_mxfp8
-        if is_packed_ka:
+        mk2_pending = (
+            getattr(router_logits, "_mk2_k2b_gate", None) if is_packed_ka else None
+        )
+        if mk2_pending is not None and (
+            mk2_pending[0].data_ptr() != hidden_states.data_ptr()
+            or mk2_pending[0].shape != hidden_states.shape
+            or mk2_pending[1].dtype != torch.bfloat16
+            or tuple(mk2_pending[1].shape) != (quant_info.local_num_experts, hidden)
+        ):
+            # Not the gate's own input: keys from the stock gate kernel, stock MoE.
+            _mk2_k2b_fill_pending(router_logits)
+            mk2_pending = None
+        if mk2_pending is not None:
+            global mk2_k2b_engaged_calls
+            mk2_k2b_engaged_calls += 1
+            router_logits._mk2_k2b_gate = None
+            gemm2_out, expanded_idx, topk_weights, shared_output = (
+                fp8_block_decode_moe.fp8_block_decode_moe_router_k2b(
+                    hidden_states,
+                    mk2_pending[1],
+                    mk2_pending[2],
+                    quant_info.w13_weight,
+                    quant_info.w13_weight_scale_inv,
+                    quant_info.w2_weight,
+                    quant_info.w2_weight_scale_inv,
+                    sh_w13,
+                    sh_w13_scale,
+                    sh_w2,
+                    sh_w2_scale,
+                    top_k=topk_config.top_k,
+                    renormalize=bool(topk_config.renormalize),
+                    routed_scaling_factor=routed_scaling_factor,
+                    apply_scale=bool(topk_config.apply_routed_scaling_factor_on_output),
+                    swiglu_limit=limit,
+                    expert_offset=quant_info.local_expert_offset,
+                    packed_ka=router_logits,
+                )
+            )
+        elif is_packed_ka:
             gemm2_out, expanded_idx, topk_weights, shared_output = (
                 fp8_block_decode_moe.fp8_block_decode_moe_packed_router_shared(
                     hidden_states,
@@ -1839,6 +1894,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
         TopKOutputChecker.format_is_bypassed(topk_output)
         and topk_output.needs_select_experts
     ):
+        _mk2_k2b_fill_pending(topk_output.raw_router_logits)
         topk_output = topk_output.to_standard()
     materialized_topk = not use_routed_topk and TopKOutputChecker.format_is_standard(
         topk_output
@@ -1877,6 +1933,9 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
             )
             if deferred is not None:
                 return StandardCombineInput(hidden_states=deferred)
+        if TopKOutputChecker.format_is_bypassed(topk_output):
+            # mk-2 K2b not taken: the stock gate kernel fills the pending keys.
+            _mk2_k2b_fill_pending(topk_output.raw_router_logits)
 
         if quant_info.use_mxfp8:
             assert quant_info.weight_block_k == 32

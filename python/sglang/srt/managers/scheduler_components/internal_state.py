@@ -264,6 +264,7 @@ class SchedulerInternalStateController:
             "glm54_mega": _UpdateHandler(
                 self._validate_glm54_mega, self._apply_glm54_mega
             ),
+            "mk2_k2b": _UpdateHandler(self._validate_mk2_k2b, self._apply_mk2_k2b),
         }
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
@@ -444,6 +445,36 @@ class SchedulerInternalStateController:
             f"recaptured in {time.perf_counter() - t0:.1f} s; engaged calls while "
             f"capturing: front {glm_loop_front_binding.engaged_calls}, back "
             f"{glm_loop_back_binding.engaged_calls}"
+        )
+        return None
+
+    def _validate_mk2_k2b(self, key: str, value: Any) -> None:
+        """mk-2 measurement switch for paired same-server A/Bs: sets SGLANG_MK2_K2B (0/1),
+        then recaptures the target's decode / verify CUDA graphs, where the packed MXFP8
+        decode MoE picks stock (gate + route + MoE) or K2b (router grid + MoE). Idle only."""
+        if isinstance(value, bool) or value not in (0, 1):
+            raise UpdateRejected(f"{key} must be the integer 0 or 1, got {value!r}.")
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_mk2_k2b(self, key: str, value: Any) -> None:
+        import time
+
+        from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
+
+        before = envs.SGLANG_MK2_K2B.get()
+        envs.SGLANG_MK2_K2B.set(int(value))
+        self.scheduler.wait_for_launched_forward()
+        flashinfer_trtllm.mk2_k2b_engaged_calls = 0
+        t0 = time.perf_counter()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; target decode/verify graphs recaptured in "
+            f"{time.perf_counter() - t0:.1f} s; K2b calls while capturing: "
+            f"{flashinfer_trtllm.mk2_k2b_engaged_calls}"
         )
         return None
 

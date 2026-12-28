@@ -386,9 +386,9 @@ SGL_DEVICE uint64_t pack_sigmoid_bias_key_act(float logit, float bias) {
 // storing packed uint64 (key << 32 | act_bits) per (token, expert). When
 // kHalfM is true (M <= 4, kMTiles == 1), only the 64 active outputs (t < 2)
 // are reduced across the cluster, halving DSMEM st.async traffic.
+// The kernel's body, also called by grids that add CTAs of their own (K2b: fp8_block_decode/router_k2b.cuh).
 template <typename Trait, uint32_t kMTiles, bool kHalfM, bool kUsePDL>
-__global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma_sigmoid_bias_packed_kernel(
-    const __grid_constant__ TinyGEMMSigmoidBiasParams params) {
+SGL_DEVICE void tiny_mma_sigmoid_bias_packed_body(const TinyGEMMSigmoidBiasParams& params) {
   using namespace device;
   using namespace device::tiny_gemm;
   static_assert(!kHalfM || kMTiles == 1);
@@ -578,6 +578,12 @@ __global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma
       store_ka(rank * kSlice + o, sum);
     }
   }
+}
+
+template <typename Trait, uint32_t kMTiles, bool kHalfM, bool kUsePDL>
+__global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma_sigmoid_bias_packed_kernel(
+    const __grid_constant__ TinyGEMMSigmoidBiasParams params) {
+  tiny_mma_sigmoid_bias_packed_body<Trait, kMTiles, kHalfM, kUsePDL>(params);
 }
 
 template <uint32_t N, uint32_t K, uint32_t kNumWarps, uint32_t kClusterSize, uint32_t kMaxMTiles, bool kUsePDL>

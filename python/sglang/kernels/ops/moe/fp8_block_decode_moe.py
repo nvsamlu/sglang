@@ -560,6 +560,220 @@ def fp8_block_decode_moe_packed_router_shared(
     return gemm2_out, expanded_idx, topk_weights, gemm2_out[:num_tokens]
 
 
+@cache_once
+def _jit_fused_shared_push_module(
+    num_experts: int,
+    top_k: int,
+    hidden: int,
+    inter: int,
+    block_n: int,
+    world_size: int,
+    swiglu_limit: Optional[float] = None,
+    fc1_prefetch: int = FC1_PREFETCH,
+    fc2_prefetch: int = 4,
+) -> tuple[Module, int]:
+    activation, tag = cpp_activation(swiglu_limit)
+    args = make_cpp_args(
+        num_experts, top_k, hidden, inter, block_n, fc1_prefetch, fc2_prefetch
+    )
+    cls = f"FP8BlockDecodeMoEFusedShared<{args}, {activation}, true>"
+    module = load_jit(
+        "fp8_block_decode_moe_fused_shared_push",
+        *args,
+        tag,
+        "mx",
+        f"w{world_size}",
+        cuda_files=["moe/fp8_block_decode/moe_fp8_block.cuh"],
+        cuda_wrappers=[
+            (
+                "run_packed_router_shared_push",
+                f"{cls}::run_packed_router_shared_push<{world_size}>",
+            ),
+            ("workspace_bytes", f"{cls}::workspace_bytes"),
+        ],
+    )
+    return module, int(module.workspace_bytes())
+
+
+def fp8_block_decode_moe_packed_router_shared_push(
+    x: torch.Tensor,
+    packed_ka: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    sh_w13: torch.Tensor,
+    sh_w13_scale: torch.Tensor,
+    sh_w2: torch.Tensor,
+    sh_w2_scale: torch.Tensor,
+    comm,
+    world_size: int,
+    *,
+    top_k: int,
+    renormalize: bool,
+    routed_scaling_factor: float,
+    apply_scale: bool,
+    swiglu_limit: Optional[float] = None,
+    expert_offset: int = 0,
+    block_n: int = 16,
+    fc1_prefetch: int = FC1_PREFETCH,
+    fc2_prefetch: int = 4,
+    sm_margin: int = 0,
+    unicast: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``fp8_block_decode_moe_packed_router_shared`` whose MoE also pushes its finalized
+    output (``FinalizeSum`` of the routed rows + the shared rows, bf16) into ``comm``'s
+    push plane, so the next boundary is the pre-pushed all-reduce
+    (``ar_fusion.all_reduce_residual_norm_prepushed*``, 1-shot only). Returns the same
+    tuple; ``gemm2_out[:T]`` is the shape the pre-pushed op takes."""
+    num_experts = w13.shape[0]
+    hidden, inter = x.shape[1], w13.shape[1] // 2
+    if not is_packed_router_supported_shape(num_experts, top_k, hidden, inter):
+        raise ValueError(
+            "fp8_block_decode_moe_packed_router_shared_push does not support shape "
+            f"(E={num_experts}, K={top_k}, H={hidden}, I={inter})"
+        )
+    module, workspace_bytes = _jit_fused_shared_push_module(
+        num_experts,
+        top_k,
+        hidden,
+        inter,
+        block_n,
+        world_size,
+        swiglu_limit,
+        fc1_prefetch,
+        fc2_prefetch,
+    )
+    num_tokens, device = x.shape[0], x.device
+    rows = num_tokens * (top_k + 1)
+    gemm2_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
+    expanded_idx = torch.empty(num_tokens * top_k, dtype=torch.int32, device=device)
+    topk_weights = torch.empty(num_tokens, top_k, dtype=torch.float32, device=device)
+    workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
+    module.run_packed_router_shared_push(
+        comm,
+        bool(unicast),
+        x,
+        packed_ka,
+        w13.view(torch.uint8),
+        w13_scale,
+        w2.view(torch.uint8),
+        w2_scale,
+        sh_w13.view(torch.uint8),
+        sh_w13_scale,
+        sh_w2.view(torch.uint8),
+        sh_w2_scale,
+        float(routed_scaling_factor),
+        bool(renormalize),
+        bool(apply_scale),
+        expert_offset,
+        workspace,
+        gemm2_out,
+        expanded_idx,
+        topk_weights,
+        sm_margin,
+    )
+    return gemm2_out, expanded_idx, topk_weights, gemm2_out[:num_tokens]
+
+
+@cache_once
+def _jit_fused_shared_k2_module(
+    num_experts: int,
+    top_k: int,
+    hidden: int,
+    inter: int,
+    block_n: int,
+    swiglu_limit: Optional[float] = None,
+    fc1_prefetch: int = FC1_PREFETCH,
+    fc2_prefetch: int = 4,
+) -> tuple[Module, int]:
+    activation, tag = cpp_activation(swiglu_limit)
+    args = make_cpp_args(
+        num_experts, top_k, hidden, inter, block_n, fc1_prefetch, fc2_prefetch
+    )
+    cls = f"FP8BlockDecodeMoEFusedShared<{args}, {activation}, true>"
+    module = load_jit(
+        "fp8_block_decode_moe_fused_shared_k2",
+        *args,
+        tag,
+        "mx",
+        cuda_files=["moe/fp8_block_decode/moe_fp8_block.cuh"],
+        cuda_wrappers=[
+            ("run_packed_router_shared_k2", f"{cls}::run_packed_router_shared_k2"),
+            ("workspace_bytes", f"{cls}::workspace_bytes"),
+        ],
+    )
+    return module, int(module.workspace_bytes())
+
+
+def fp8_block_decode_moe_packed_router_shared_k2(
+    x: torch.Tensor,
+    packed_ka: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    sh_w13: torch.Tensor,
+    sh_w13_scale: torch.Tensor,
+    sh_w2: torch.Tensor,
+    sh_w2_scale: torch.Tensor,
+    *,
+    top_k: int,
+    renormalize: bool,
+    routed_scaling_factor: float,
+    apply_scale: bool,
+    swiglu_limit: Optional[float] = None,
+    expert_offset: int = 0,
+    block_n: int = 16,
+    fc1_prefetch: int = FC1_PREFETCH,
+    fc2_prefetch: int = 4,
+    sm_margin: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``fp8_block_decode_moe_packed_router_shared`` with the top-k + virtual-expert tables
+    computed in the MoE kernel's prologue (every CTA, shared memory) instead of the route
+    kernel, which only zeroes the counters and quantizes x before its PDL wait. Same outputs
+    bit for bit. Requires the preceding kernel (the packed router) to trigger its PDL
+    dependents only after its own griddepcontrol.wait."""
+    num_experts = w13.shape[0]
+    hidden, inter = x.shape[1], w13.shape[1] // 2
+    if not is_packed_router_supported_shape(num_experts, top_k, hidden, inter):
+        raise ValueError(
+            "fp8_block_decode_moe_packed_router_shared_k2 does not support shape "
+            f"(E={num_experts}, K={top_k}, H={hidden}, I={inter})"
+        )
+    module, workspace_bytes = _jit_fused_shared_k2_module(
+        num_experts, top_k, hidden, inter, block_n, swiglu_limit, fc1_prefetch, fc2_prefetch
+    )
+    num_tokens, device = x.shape[0], x.device
+    rows = num_tokens * (top_k + 1)
+    gemm2_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
+    expanded_idx = torch.empty(num_tokens * top_k, dtype=torch.int32, device=device)
+    topk_weights = torch.empty(num_tokens, top_k, dtype=torch.float32, device=device)
+    workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
+    module.run_packed_router_shared_k2(
+        x,
+        packed_ka,
+        w13.view(torch.uint8),
+        w13_scale,
+        w2.view(torch.uint8),
+        w2_scale,
+        sh_w13.view(torch.uint8),
+        sh_w13_scale,
+        sh_w2.view(torch.uint8),
+        sh_w2_scale,
+        float(routed_scaling_factor),
+        bool(renormalize),
+        bool(apply_scale),
+        expert_offset,
+        workspace,
+        gemm2_out,
+        expanded_idx,
+        topk_weights,
+        sm_margin,
+    )
+    return gemm2_out, expanded_idx, topk_weights, gemm2_out[:num_tokens]
+
+
 def localize_fp8_block_experts(
     w13: torch.Tensor, w2: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -572,3 +786,150 @@ def localize_fp8_block_experts(
         locality_domain.localize_rows(w.view(-1, w.shape[-1])).view(w.shape)
         for w in (w13, w2)
     )
+
+
+# ---- mk2 K2b: router (+ counter reset + MXFP8 quant of x in extra CTAs) -> MoE routing in its prologue ----
+@cache_once
+def _jit_k2b_module(
+    num_experts: int,
+    top_k: int,
+    hidden: int,
+    inter: int,
+    block_n: int,
+    swiglu_limit: Optional[float] = None,
+    fc1_prefetch: int = FC1_PREFETCH,
+    fc2_prefetch: int = 4,
+) -> tuple[Module, int]:
+    from sglang.kernels.ops.gemm.tiny_gemm import _mma_schedule
+    from sglang.kernels.jit.utils import is_arch_support_pdl
+
+    activation, tag = cpp_activation(swiglu_limit)
+    args = make_cpp_args(
+        num_experts, top_k, hidden, inter, block_n, fc1_prefetch, fc2_prefetch
+    )
+    sched = _mma_schedule(num_experts, hidden)
+    pdl = is_arch_support_pdl()
+    rargs = make_cpp_args(*sched, pdl)
+    cls = f"FP8BlockDecodeMoEFusedShared<{args}, {activation}, true>"
+    module = load_jit(
+        "fp8_block_decode_moe_k2b",
+        *args,
+        *rargs,
+        tag,
+        "mx",
+        cuda_files=["moe/fp8_block_decode/router_k2b.cuh"],
+        cuda_wrappers=[
+            ("run_k2b", f"FP8BlockDecodeMoEK2b<{cls}, {rargs}>::run"),
+            ("workspace_bytes", f"{cls}::workspace_bytes"),
+        ],
+    )
+    return module, int(module.workspace_bytes())
+
+
+def fp8_block_decode_moe_router_k2b(
+    x: torch.Tensor,
+    gate_w: torch.Tensor,
+    gate_bias: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    sh_w13: torch.Tensor,
+    sh_w13_scale: torch.Tensor,
+    sh_w2: torch.Tensor,
+    sh_w2_scale: torch.Tensor,
+    *,
+    top_k: int,
+    renormalize: bool,
+    routed_scaling_factor: float,
+    apply_scale: bool,
+    swiglu_limit: Optional[float] = None,
+    expert_offset: int = 0,
+    block_n: int = 16,
+    fc1_prefetch: int = FC1_PREFETCH,
+    fc2_prefetch: int = 4,
+    sm_margin: int = 0,
+    packed_ka: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """K2b: tiny_gemm_sigmoid_bias_packed + fp8_block_decode_moe_packed_router_shared in two grids (no route grid).
+
+    Same outputs, bit for bit, as the stock pair; num_tokens <= 32. ``packed_ka`` (int64 [T, E], optional)
+    receives the gate keys."""
+    num_experts = w13.shape[0]
+    hidden, inter = x.shape[1], w13.shape[1] // 2
+    module, workspace_bytes = _jit_k2b_module(
+        num_experts, top_k, hidden, inter, block_n, swiglu_limit, fc1_prefetch, fc2_prefetch
+    )
+    num_tokens, device = x.shape[0], x.device
+    rows = num_tokens * (top_k + 1)
+    bias = (
+        gate_bias
+        if gate_bias.dtype == torch.float32 and gate_bias.is_contiguous()
+        else gate_bias.to(torch.float32).contiguous()
+    )
+    if packed_ka is None:
+        packed_ka = torch.empty(num_tokens, num_experts, dtype=torch.int64, device=device)
+    gemm2_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
+    expanded_idx = torch.empty(num_tokens * top_k, dtype=torch.int32, device=device)
+    topk_weights = torch.empty(num_tokens, top_k, dtype=torch.float32, device=device)
+    workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
+    module.run_k2b(
+        x,
+        gate_w,
+        bias,
+        packed_ka,
+        w13.view(torch.uint8),
+        w13_scale,
+        w2.view(torch.uint8),
+        w2_scale,
+        sh_w13.view(torch.uint8),
+        sh_w13_scale,
+        sh_w2.view(torch.uint8),
+        sh_w2_scale,
+        float(routed_scaling_factor),
+        bool(renormalize),
+        bool(apply_scale),
+        expert_offset,
+        workspace,
+        gemm2_out,
+        expanded_idx,
+        topk_weights,
+        sm_margin,
+    )
+    return gemm2_out, expanded_idx, topk_weights, gemm2_out[:num_tokens]
+
+
+# ---- mk2 phase stamps: the stock fused-shared module built with -DMK2_MOE_STAMPS ----
+@cache_once
+def _jit_fused_shared_stamps_module(
+    num_experts: int,
+    top_k: int,
+    hidden: int,
+    inter: int,
+    block_n: int,
+    swiglu_limit: Optional[float] = None,
+    fc1_prefetch: int = FC1_PREFETCH,
+    fc2_prefetch: int = 4,
+) -> tuple[Module, int]:
+    activation, tag = cpp_activation(swiglu_limit)
+    args = make_cpp_args(
+        num_experts, top_k, hidden, inter, block_n, fc1_prefetch, fc2_prefetch
+    )
+    cls = f"FP8BlockDecodeMoEFusedShared<{args}, {activation}, true>"
+    wrappers = [("run_packed_router_shared", f"{cls}::run_packed_router_shared")]
+    if is_fused_router_supported_shape(num_experts, top_k, hidden, inter):
+        wrappers.append(("run_fused_router_shared", f"{cls}::run_fused_router_shared"))
+    wrappers += [
+        ("workspace_bytes", f"{cls}::workspace_bytes"),
+        ("get_stamps", "MK2Stamps::get"),
+    ]
+    module = load_jit(
+        "fp8_block_decode_moe_fused_shared_stamps",
+        *args,
+        tag,
+        "mx",
+        cuda_files=["moe/fp8_block_decode/moe_fp8_block.cuh"],
+        cuda_wrappers=wrappers,
+        extra_cuda_cflags=["-DMK2_MOE_STAMPS"],
+    )
+    return module, int(module.workspace_bytes())

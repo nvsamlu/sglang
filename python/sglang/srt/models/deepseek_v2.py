@@ -1875,11 +1875,26 @@ class DeepseekV2MoE(nn.Module):
                 expert_location_dispatch_info.ep_dispatch_algorithm in ("fake", "lp")
             )
             if num_token_non_padded is None and not requires_remapping:
-                packed_gate_ka = tiny_gemm_sigmoid_bias_packed(
-                    hidden_states,
-                    self.gate.weight,
-                    self.topk.topk_config.correction_bias,
-                )
+                if envs.SGLANG_MK2_K2B.get():
+                    # mk-2 K2b: the MoE runner computes the keys inside its router grid
+                    # (fp8_block_decode_moe_router_k2b); it fills this buffer itself,
+                    # or with tiny_gemm_sigmoid_bias_packed when it falls back.
+                    packed_gate_ka = torch.empty(
+                        (hidden_states.shape[0], self.gate.weight.shape[0]),
+                        dtype=torch.int64,
+                        device=hidden_states.device,
+                    )
+                    packed_gate_ka._mk2_k2b_gate = (
+                        hidden_states,
+                        self.gate.weight,
+                        self.topk.topk_config.correction_bias,
+                    )
+                else:
+                    packed_gate_ka = tiny_gemm_sigmoid_bias_packed(
+                        hidden_states,
+                        self.gate.weight,
+                        self.topk.topk_config.correction_bias,
+                    )
                 fuse_fp8_block_router = True
                 topk_output = BypassedTopKOutput(
                     hidden_states=hidden_states,

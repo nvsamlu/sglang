@@ -1722,6 +1722,11 @@ class Envs:
     # kv_a norms, q_b, the W_UK absorb, MRoPE and the e4m3 KV row write in one launch.
     # 0: stock. kernel_plugins/nvidia/glm_loop_front_binding.py.
     SGLANG_GLM54_MEGA_FRONT = EnvInt(0)
+    # mk-2 (campaign) K2b: on the packed MXFP8 decode MoE path (<= 32 rows), one router grid
+    # computes the gate keys, zeroes the MoE counters and quantizes x in extra post-PDL-wait
+    # CTAs; the MoE routes in its prologue (no route grid, one PDL boundary fewer). Bit-exact
+    # vs stock. Read at capture; the mk2_k2b set_internal_state key flips it and recaptures.
+    SGLANG_MK2_K2B = EnvInt(0)
     # Multi-node (MNNVL) TP groups, e.g. TP16 over 4 GB300 trays: the push-plane boundary
     # row cap (unset: the model's 64; 0 sends every boundary to FlashInfer's MNNVL
     # all-reduce + norm fusion) and the row count from which the push all-reduce runs
