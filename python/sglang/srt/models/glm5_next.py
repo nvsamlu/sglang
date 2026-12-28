@@ -84,6 +84,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import post_experts_output_is_complete
+from sglang.srt.layers.moe import decode_prelude
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
@@ -1472,6 +1473,10 @@ class Glm5NextDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.prepare(
             hidden_states, forward_batch, capture=capture_output
         )
+        if decode_prelude.applies(self, forward_batch):
+            residual = forward_batch.residual_stream.residual
+            if isinstance(residual, torch.Tensor):
+                decode_prelude.moe_decode_prelude(self, residual, forward_batch)
         # LayerNorm SP keeps the residual and mHC on this rank's rows; attention
         # and the FFN run on the gathered rows and hand back this rank's rows.
         sp_active = get_forward().sp_active
