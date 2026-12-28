@@ -1704,7 +1704,9 @@ class Envs:
     # sgl-nvidia-mega's back unit runs the split decode's attention (1), or the attention
     # with the W_UV fold and the MXFP8 o_proj-input epilogue in place of
     # bf16_bmm_small_m_mxfp8 (2). 0: stock. kernel_plugins/nvidia/glm_loop_back_binding.py.
-    SGLANG_GLM54_MEGA_BACK = EnvInt(0)
+    # Default 2 (campaign: TP8 K5 C1 -0.105 ms/verify step paired, -0.16 fresh servers); needs
+    # sgl-nvidia-mega with glm5_4 (the engine bundle's MEGA install), else a warning and stock.
+    SGLANG_GLM54_MEGA_BACK = EnvInt(2)
     # GLM-5.4 captured decode / verify at 8 or 16 heads per rank, <= 8 rows, on the slots
     # whose indexer does not run: sgl-nvidia-mega's front unit (1) runs qkv_a, the q_a /
     # kv_a norms, q_b, the W_UK absorb, MRoPE and the e4m3 KV row write in one launch.
