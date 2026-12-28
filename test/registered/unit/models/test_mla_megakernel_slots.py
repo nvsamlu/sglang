@@ -164,6 +164,11 @@ def _absorb_module(*, q_lora_rank=4, kv_lora_rank=3, rope=2):
         q_a_layernorm=lambda q: q + 1,
         kv_a_layernorm=lambda k: k + 1,
         q_b_proj_forward=q_b_proj_forward,
+        # read by the image's forward_absorb_prepare (GLM LoopLM / MXFP8 norm paths)
+        layer_id=0,
+        fuse_bmm_without_q_lora=False,
+        _fuse_rope_for_trtllm_mla=lambda forward_batch: False,
+        _qk_a_norm=lambda q, k: (q + 1, k + 1),  # the stock q_a / kv_a norms above
     )
 
 
@@ -223,7 +228,9 @@ class TestIndexerKeyGateSlot(CustomTestCase):
             n_heads=2,
             use_dsa_indexer_fusion=True,
             wk_weights_proj=MagicMock(),
+            wk_weights_tiny_gemm_max_m=0,  # the image's _wk_weights_gemm: no tiny GEMM
         )
+        indexer._wk_weights_gemm = lambda x: Indexer._wk_weights_gemm(indexer, x)
         x, kw = torch.zeros(4, 8), torch.arange(20.0).view(4, 5)
         slot = MagicMock(return_value=kw)
         with get_forward().scoped(
@@ -486,7 +493,11 @@ class TestAttentionOutputProjection(CustomTestCase):
         self.addCleanup(override.restore)
 
     def _finish(self, o_proj, slot, next_skip_topk=None):
-        module = SimpleNamespace(o_proj=o_proj, next_skip_topk=next_skip_topk)
+        module = SimpleNamespace(
+            o_proj=o_proj,
+            next_skip_topk=next_skip_topk,
+            loop_return_topk=False,  # read by the image's GLM LoopLM path
+        )
         slots = MegakernelSlots(attention_output_projection=slot)
         with (
             patch.object(forward_mla, "RowParallelLinear", _OProj),
