@@ -219,6 +219,71 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertEqual(built.exception.args[0], ["first", "third"])
         self.assertEqual(list(s.waiting_queue), [second])
 
+    def test_size_class_share_passes_over_what_it_does_not_allow(self):
+        """SGLANG_PREFILL_SHARE_SMALL_TOKENS: the resumed chunk takes the planner's
+        shared size and the scan admits only what `allows` lets through, passing
+        over the others instead of stopping; off, the stock chunk cap is used."""
+        from sglang.srt.environ import envs
+
+        class _ShareAdder(_Adder):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.rem_chunk_tokens = 8192
+
+            def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
+                self._admit(req)
+                self.rem_chunk_tokens -= chunk_tokens
+                return req  # unfinished
+
+        for share in (0, 4096):
+            with self.subTest(share=share):
+                chunk = _Req(holds_row=True, rid="chunk", input_len=64)
+                big = _Req(holds_row=False, rid="big", input_len=8)
+                small1 = _Req(holds_row=False, rid="small1", input_len=4)
+                small2 = _Req(holds_row=False, rid="small2", input_len=4)
+                s = self._scheduler(
+                    running=[],
+                    final_chunk=chunk,
+                    waiting=[big, small1, small2],
+                    adder_class=_ShareAdder,
+                )
+                s.schedule_planner.share_chunk_tokens.return_value = (
+                    6000,
+                    lambda req, rem: req.rid != "big" and rem >= 4,
+                )
+
+                def capture(can_run_list, *_args, **_kwargs):
+                    raise _BatchBuilt([r.rid for r in can_run_list])
+
+                with (
+                    envs.SGLANG_PREFILL_SHARE_SMALL_TOKENS.override(share),
+                    get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+                    patch.object(ScheduleBatch, "init_new", side_effect=capture),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    with self.assertRaises(_BatchBuilt) as built:
+                        s._get_new_batch_prefill_raw(
+                            prefill_delayer_single_pass=None,
+                            running_batch=ScheduleBatch(reqs=[]),
+                        )
+                if share:
+                    s.schedule_planner.next_chunk_tokens.assert_not_called()
+                    kwargs = s.schedule_planner.share_chunk_tokens.call_args.kwargs
+                    self.assertEqual(kwargs["small_tokens"], 4096)
+                    self.assertEqual(
+                        kwargs["floor_tokens"],
+                        envs.SGLANG_PREFILL_SHARE_FLOOR_TOKENS.get(),
+                    )
+                    self.assertEqual(
+                        built.exception.args[0], ["chunk", "small1", "small2"]
+                    )
+                    self.assertEqual(list(s.waiting_queue), [big])
+                else:
+                    s.schedule_planner.share_chunk_tokens.assert_not_called()
+                    s.schedule_planner.next_chunk_tokens.assert_called_once()
+                    # Stock scan: queue order, nothing passed over.
+                    self.assertEqual(built.exception.args[0][:2], ["chunk", "big"])
+
 
 if __name__ == "__main__":
     unittest.main()
