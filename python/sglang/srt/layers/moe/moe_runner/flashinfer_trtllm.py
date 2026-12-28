@@ -1665,6 +1665,12 @@ def _try_cuda_fp8_block_decode_moe_fused_router(
         if mk2_pending is not None:
             global mk2_k2b_engaged_calls
             mk2_k2b_engaged_calls += 1
+            if mk2_k2b_engaged_calls == 1:
+                # Server-log evidence that K2b serves this process (an env set at start logs nothing else).
+                logger.info(
+                    "mk-2 K2b: first MoE call on the K2b path (%d rows)",
+                    hidden_states.shape[0],
+                )
             router_logits._mk2_k2b_gate = None
             gemm2_out, expanded_idx, topk_weights, shared_output = (
                 fp8_block_decode_moe.fp8_block_decode_moe_router_k2b(
