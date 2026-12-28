@@ -47,6 +47,8 @@ _scales: Dict[Tuple[Any, int, int], torch.Tensor] = {}
 _fold_request: Optional[torch.Tensor] = None
 _fold_result: Any = None
 _engaged = set()
+# Launches since the last reset (the glm54_mega switch resets it around a recapture).
+engaged_calls = 0
 
 
 def mode() -> int:
@@ -81,6 +83,8 @@ def _in_capture_mode() -> bool:
 
 
 def _note(what: str) -> None:
+    global engaged_calls
+    engaged_calls += 1
     if what not in _engaged:
         _engaged.add(what)
         logger.info("GLM-5.4 mega back unit engaged: %s", what)

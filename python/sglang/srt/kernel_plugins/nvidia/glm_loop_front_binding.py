@@ -48,6 +48,8 @@ _kernels: Dict[Tuple[Any, int, float], Any] = {}
 _blobs: Dict[Tuple[Any, int, int, int], torch.Tensor] = {}
 _scratch: Dict[Tuple[Any, int], Tuple[torch.Tensor, ...]] = {}
 _noted = set()
+# Launches since the last reset (the glm54_mega switch resets it around a recapture).
+engaged_calls = 0
 
 
 def mode() -> int:
@@ -420,5 +422,7 @@ def prepare(
             q_rope,
         ],
     )
+    global engaged_calls
+    engaged_calls += 1
     _note(f"{heads} heads, {'verify' if fm.is_target_verify() else 'decode'}")
     return q_out[:rows], q_rope[:rows]

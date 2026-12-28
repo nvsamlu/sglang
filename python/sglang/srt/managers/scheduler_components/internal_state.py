@@ -261,6 +261,9 @@ class SchedulerInternalStateController:
             "simulate_acc_len": _UpdateHandler(
                 self._validate_simulate_acc_len, self._apply_simulate_acc_len
             ),
+            "glm54_mega": _UpdateHandler(
+                self._validate_glm54_mega, self._apply_glm54_mega
+            ),
         }
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
@@ -387,6 +390,56 @@ class SchedulerInternalStateController:
             f"{key}: {before} -> {new} (method={spec_utils.SIMULATE_ACC_METHOD}, "
             f"token_mode={spec_utils.SIMULATE_ACC_TOKEN_MODE}); "
             f"avg_spec_accept_length before the switch: {accept_length}"
+        )
+        return None
+
+    @staticmethod
+    def _parse_glm54_mega(value: Any):
+        parts = value.split(",") if isinstance(value, str) else []
+        if len(parts) != 2 or parts[0] not in ("0", "1") or parts[1] not in ("0", "1", "2"):
+            return None
+        return int(parts[0]), int(parts[1])
+
+    def _validate_glm54_mega(self, key: str, value: Any) -> None:
+        """Measurement switch for paired same-server A/Bs of sgl-nvidia-mega's GLM-5.4
+        units: "FRONT,BACK" sets SGLANG_GLM54_MEGA_FRONT (0/1) and SGLANG_GLM54_MEGA_BACK
+        (0/1/2), then recaptures the target's decode / verify CUDA graphs, where the
+        bindings decide. Only on a fully idle scheduler."""
+        if self._parse_glm54_mega(value) is None:
+            raise UpdateRejected(
+                f'{key} must be "FRONT,BACK" with FRONT in 0/1 and BACK in 0/1/2.'
+            )
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_glm54_mega(self, key: str, value: Any) -> None:
+        import time
+
+        from sglang.srt.kernel_plugins.nvidia import (
+            glm_loop_back_binding,
+            glm_loop_front_binding,
+        )
+
+        front, back = self._parse_glm54_mega(value)
+        before = (
+            envs.SGLANG_GLM54_MEGA_FRONT.get(),
+            envs.SGLANG_GLM54_MEGA_BACK.get(),
+        )
+        envs.SGLANG_GLM54_MEGA_FRONT.set(front)
+        envs.SGLANG_GLM54_MEGA_BACK.set(back)
+        self.scheduler.wait_for_launched_forward()
+        glm_loop_front_binding.engaged_calls = 0
+        glm_loop_back_binding.engaged_calls = 0
+        t0 = time.perf_counter()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: front,back {before} -> {(front, back)}; target decode/verify graphs "
+            f"recaptured in {time.perf_counter() - t0:.1f} s; engaged calls while "
+            f"capturing: front {glm_loop_front_binding.engaged_calls}, back "
+            f"{glm_loop_back_binding.engaged_calls}"
         )
         return None
 
