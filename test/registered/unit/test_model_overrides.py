@@ -248,6 +248,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "ep_size",
                     "moe_dense_tp_size",
                     "attn_cp_size",
+                    "cp_strategy",
                     "dcp_comm_backend",
                     "dcp_replicate_q_proj",
                     "enable_cp_tp_group_sharing",

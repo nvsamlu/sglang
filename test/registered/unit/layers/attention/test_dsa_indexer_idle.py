@@ -154,7 +154,8 @@ class TestDSAIndexerIdle(CustomTestCase):
             out_cache_loc = torch.arange(4)
             k_norm = lambda _s, _k: mk((4, 8), "k_norm")
             _apply_ssmax_to_head_gates = lambda _s, w, *_a, **_kw: w
-            _fused_q_quant = lambda _s, q, w, *_a: (q, w)
+            _fused_q_quant = lambda _s, q, w, *_a, **_kw: (q, w)
+            _fused_rope_args = lambda _s, p: (None, p)
             _fused_k_prepare_and_store = lambda _s, *_a, **_kw: None
             _project_q = lambda _s, _q, num_tokens=None: mk((num_tokens or 4, 16), "q")
             _fused_k_weights = lambda _s, _x: (mk((4, 8), "k_raw"), mk((4, 2), "w_raw"))
