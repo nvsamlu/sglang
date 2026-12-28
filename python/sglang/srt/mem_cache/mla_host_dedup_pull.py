@@ -24,6 +24,22 @@ from sglang.srt.environ import envs
 logger = logging.getLogger(__name__)
 
 RING = 4
+
+
+def _cu_wait_value32():
+    """cuStreamWaitValue32 (GEQ, wrap-safe) from libcuda, or None."""
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        return None
+    for name in ("cuStreamWaitValue32_v2", "cuStreamWaitValue32"):
+        fn = getattr(lib, name, None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            return fn
+    return None
+
 _FLAGS = 4096  # transfer-layer ids
 
 
@@ -51,6 +67,7 @@ class MlaDedupPull:
         self._opened: dict[bytes, int] = {}
         self._mod = None
         self._cur = (None, None)
+        self._wait = _cu_wait_value32() if envs.SGLANG_MLA_DEDUP_PULL_STREAM_WAIT.get() else None
 
     # ------------------------------------------------------------------ build
     def _buffers(self) -> dict:
@@ -71,7 +88,8 @@ class MlaDedupPull:
             if t.numel() > 0:
                 out[("dkv", depth)] = t
             ib = getattr(pool, "index_k_with_scale_buffer", None)
-            if ib and ib[0].numel() > 0:
+            skip = getattr(pool, "skip_topk_layers", None)
+            if ib and ib[0].numel() > 0 and (skip is None or not skip[0]) and b.has_idx:
                 out[("didx", depth)] = ib[0]
         return out
 
@@ -151,8 +169,9 @@ class MlaDedupPull:
             self.destroy()
             return None
         logger.info(
-            "MLA dedup pull ready: rank %d/%d, %d pool buffers mapped from %d peer allocations, %d CTAs/pull",
-            dedup_rank, dedup_size, len(self.row_bytes), len(self._opened), self.ctas,
+            "MLA dedup pull ready: rank %d/%d, %d pool buffers mapped from %d peer allocations, %d CTAs/pull, "
+            "stream wait-value %s",
+            dedup_rank, dedup_size, len(self.row_bytes), len(self._opened), self.ctas, self._wait is not None,
         )
         return self
 
@@ -180,6 +199,8 @@ class MlaDedupPull:
 
     def signal(self, transfer_layer_id: int, epoch: int) -> None:
         """On the h2d stream, after this rank's H2D of ``transfer_layer_id``."""
+        if transfer_layer_id >= _FLAGS:
+            raise RuntimeError(f"MLA dedup pull: transfer layer {transfer_layer_id} >= {_FLAGS} flags")
         self._mod.signal(self.flags, self.flags.data_ptr() + 4 * transfer_layer_id, epoch)
 
     def pull_layer(
@@ -231,6 +252,12 @@ class MlaDedupPull:
                     add(("dkv", depth), owner, indices, "ring")
                 if (include_draft_idx_pools is None or id(pool) in include_draft_idx_pools) and page_idx is not None:
                     add(("didx", depth), owner, page_idx, "pring")
+        if descs and self._wait is not None:
+            cu_stream = torch.cuda.current_stream(self.device).cuda_stream
+            for flag in sorted({d[4] for d in descs}):
+                err = self._wait(ctypes.c_void_p(cu_stream), flag, epoch, 0)  # CU_STREAM_WAIT_VALUE_GEQ
+                if err != 0:
+                    raise RuntimeError(f"cuStreamWaitValue32 failed: {err}")
         while descs:
             batch, descs = descs[:3], descs[3:]
             flat = []
