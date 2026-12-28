@@ -127,6 +127,9 @@ class DPBudget:
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
+        # KV capacity per rank (tokens) from the load snapshot; 0 = unknown
+        self.max_total_tokens = [0] * num_dp_ranks
+        self.kv_headroom_frac = envs.SGLANG_DP_BALANCE_KV_HEADROOM_FRAC.get()
 
     def update_budget(self, loads):
         """Update budget from shm snapshots, skipping stale reads."""
@@ -138,14 +141,37 @@ class DPBudget:
                 load.num_running_reqs + load.num_waiting_reqs
             )
             self.total_tokens[load.dp_rank] = load.num_total_tokens
+            self.max_total_tokens[load.dp_rank] = max(0, int(load.max_total_num_tokens or 0))
+
+    def _kv_room_ranks(self, estimated_tokens: int):
+        """Ranks with KV room for the prompt under the headroom limit; None = limit off."""
+        if self.kv_headroom_frac < 0:
+            return None
+        keep = 1.0 - self.kv_headroom_frac
+        return [
+            i
+            for i in range(self.num_dp_ranks)
+            if self.max_total_tokens[i] <= 0
+            or self.total_tokens[i] + estimated_tokens <= keep * self.max_total_tokens[i]
+        ]
 
     def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
-        if method == LoadBalanceMethod.TOTAL_REQUESTS:
-            target_rank = self.total_requests.index(min(self.total_requests))
+        room = self._kv_room_ranks(estimated_tokens)
+        if room is not None and not room:
+            # Every rank is short of KV: the one with the fewest KV tokens frees first
+            target_rank = min(
+                range(self.num_dp_ranks),
+                key=lambda i: (self.total_tokens[i], self.total_requests[i]),
+            )
+        elif method == LoadBalanceMethod.TOTAL_REQUESTS:
+            if room is None:
+                target_rank = self.total_requests.index(min(self.total_requests))
+            else:
+                target_rank = min(room, key=lambda i: (self.total_requests[i], i))
         elif method == LoadBalanceMethod.TOTAL_TOKENS:
             # Use total_requests as a tie-breaker when total_tokens are equal
             target_rank = min(
-                range(self.num_dp_ranks),
+                range(self.num_dp_ranks) if room is None else room,
                 key=lambda i: (self.total_tokens[i], self.total_requests[i]),
             )
         else:
@@ -233,6 +259,17 @@ class DataParallelController:
         )
 
         self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        self._ignore_routed_dp_rank = (
+            envs.SGLANG_DECODE_IGNORE_ROUTED_DP_RANK.get()
+            and get_disagg().disaggregation_mode == "decode"
+        )
+        if self._ignore_routed_dp_rank:
+            logger.info(
+                "SGLANG_DECODE_IGNORE_ROUTED_DP_RANK: decode DP rank chosen by "
+                "--load-balance-method %s, not by the router (KV headroom frac %s)",
+                get_parallel().load_balance_method,
+                envs.SGLANG_DP_BALANCE_KV_HEADROOM_FRAC.get(),
+            )
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -1036,13 +1073,35 @@ class DataParallelController:
         target_rank = req.bootstrap_room % len(self.workers)
         sock_send(self.workers[self._redirect_if_draining(target_rank)], req)
 
+    def _maybe_drop_routed_dp_rank(self, req: Req) -> None:
+        # Decode: let this controller balance instead of a router's (session-pinned) pick.
+        if (
+            req.routed_dp_rank is not None
+            and self._ignore_routed_dp_rank
+            and not is_health_check_generate_req(req)
+        ):
+            req.routed_dp_rank = None
+
+    @staticmethod
+    def _estimated_prompt_tokens(req: Req) -> int:
+        if getattr(req, "input_ids", None) is not None:
+            return len(req.input_ids)
+        if getattr(req, "input_embeds", None) is not None:
+            return len(req.input_embeds)
+        return 0
+
     def total_requests_scheduler(self, req: Req):
+        self._maybe_drop_routed_dp_rank(req)
         if self.maybe_external_dp_rank_routing(req):
             return
-        target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
+        target_worker = self.dp_budget.dispatch(
+            LoadBalanceMethod.TOTAL_REQUESTS,
+            estimated_tokens=self._estimated_prompt_tokens(req),
+        )
         sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
 
     def total_tokens_scheduler(self, req: Req):
+        self._maybe_drop_routed_dp_rank(req)
         if self.maybe_external_dp_rank_routing(req):
             return
         # input_embeds requests carry input_ids=None.

@@ -979,6 +979,14 @@ class Envs:
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
+    # PD decode with DP attention: ignore the DP rank a router (e.g. Dynamo's decode router, which pins a session to
+    # its first rank under session affinity) picks, so --load-balance-method total_requests / total_tokens places the
+    # request. Decode has no prefix cache to keep, so pinning buys nothing there. Health checks keep their rank.
+    SGLANG_DECODE_IGNORE_ROUTED_DP_RANK = EnvBool(False)
+    # DP balancing (total_requests / total_tokens): skip ranks whose KV tokens (used + pending, from the load snapshot,
+    # plus this controller's placements since) would exceed (1 - frac) of capacity with the request's prompt; if no rank
+    # fits, take the one with the fewest KV tokens. Unset or negative: off (stock behaviour).
+    SGLANG_DP_BALANCE_KV_HEADROOM_FRAC = EnvFloat(-1.0)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
     # Highest PD control-plane header version to advertise and speak; 0 falls
     # back to every backend's legacy frames. Unset: all the backend supports.
