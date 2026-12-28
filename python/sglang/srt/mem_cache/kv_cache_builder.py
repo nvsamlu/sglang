@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 
+from sglang.srt.arg_groups.hicache_hook import parse_hicache_size_by_headroom
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.runtime_context import get_exec
 
@@ -122,7 +123,8 @@ def prepare_hicache_staging(
                 return
             # Bound the scratch by the host pool's pages, an upper bound here:
             # ratio-based host pools can only shrink with post-capture KV
-            # sizing, and a --hicache-size share is at most the whole size.
+            # sizing, and a --hicache-size share is at most the whole size,
+            # or the largest size --hicache-size-by-headroom picks later.
             # Sidecars instead inherit their target host pool's capacity.
             info = pool.get_device_pool_infos()[0].buffer_info
             page_capacity = None
@@ -141,9 +143,14 @@ def prepare_hicache_staging(
                 size_per_token = mha_bytes_per_token(
                     info, pool.layer_num + len(packed_drafts)
                 )
+                host_size = memory.hicache_size
+                if memory.hicache_size_by_headroom is not None:
+                    entries = parse_hicache_size_by_headroom(
+                        memory.hicache_size_by_headroom
+                    )
+                    host_size = max(host_size, *(size for _, size in entries))
                 page_capacity = (
-                    fixed_host_token_capacity(memory.hicache_size, size_per_token)
-                    // page_size
+                    fixed_host_token_capacity(host_size, size_per_token) // page_size
                     + 1
                 )
             if memory.hicache_mem_layout == "page_unified":
