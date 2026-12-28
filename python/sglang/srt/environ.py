@@ -1131,6 +1131,10 @@ class Envs:
     # server's last N written tokens (expected in L3), logged on TP rank 0 each
     # minute with any write policy; 0 disables.
     SGLANG_HICACHE_L3_LOSS_WINDOW_TOKENS = EnvInt(0)
+    # Multiply the sliding-window (SWA) host pool's token capacity, on top of
+    # --hicache-size / --hicache-ratio (the window share follows the device byte
+    # ratio). Unset: 1.
+    SGLANG_HICACHE_SWA_HOST_SCALE = EnvFloat(None)
     # Log a breakdown of write-back eviction host time (fence / host wait / evict)
     # on TP rank 0 every N seconds; 0 disables.
     SGLANG_HICACHE_EVICT_TRACE_S = EnvFloat(0.0)

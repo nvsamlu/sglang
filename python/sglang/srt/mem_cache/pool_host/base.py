@@ -15,6 +15,7 @@ from sglang.kernels.ops.kvcache.hicache import (
     can_use_page_unified_load_back_jit_kernel,
     can_use_page_unified_write_back_jit_kernel,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
 from sglang.srt.mem_cache.pool_host._kvcacheio import (
     xpu_transfer_ops_take_row_stride,
@@ -532,6 +533,13 @@ class HostKVCache(abc.ABC):
                 )
             else:
                 self.size = int(device_capacity_tokens * host_to_device_ratio)
+            if pool_label in ("swa", "draft_swa"):
+                # On top of --hicache-size / --hicache-ratio: the window pool's
+                # share follows the device byte ratio, which a layer-striped KV
+                # host pool (x attn ranks logical tokens) outgrows.
+                swa_scale = envs.SGLANG_HICACHE_SWA_HOST_SCALE.get()
+                if swa_scale is not None and swa_scale > 0:
+                    self.size = int(self.size * swa_scale)
             # Reserve the padding page only when sizing an independent pool.
             self.page_num = self.size // self.page_size + 1
             self.size = self.page_num * self.page_size

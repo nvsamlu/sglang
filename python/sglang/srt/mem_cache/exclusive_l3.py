@@ -100,6 +100,14 @@ class ExclusiveL3Counters(msgspec.Struct):
     pins_taken: int = 0
     pinned_nodes: int = 0
     forced_unpins: int = 0
+    # Host evictions that freed less than asked with pins held: of the KV
+    # anchor (pins released, counted above) and of a window component (pins
+    # kept: the window backup or reload that asked goes without), with the
+    # tokens short.
+    kv_shortfalls: int = 0
+    kv_shortfall_tokens: int = 0
+    window_shortfalls: int = 0
+    window_shortfall_tokens: int = 0
     write_retries: int = 0
     write_giveups: int = 0
 
@@ -121,8 +129,10 @@ class ExclusiveL3Counters(msgspec.Struct):
         if victim:
             line += (
                 f", victim pins taken {self.pins_taken} (held {self.pinned_nodes}, "
-                f"forced releases {self.forced_unpins}), write retries "
-                f"{self.write_retries} (given up {self.write_giveups})"
+                f"forced releases {self.forced_unpins}), host shortfalls kv "
+                f"{self.kv_shortfalls} ({self.kv_shortfall_tokens} tokens) window "
+                f"{self.window_shortfalls} ({self.window_shortfall_tokens} tokens), "
+                f"write retries {self.write_retries} (given up {self.write_giveups})"
             )
         return line
 

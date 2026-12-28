@@ -2869,7 +2869,18 @@ class UnifiedRadixCache(BasePrefixCache):
         self._apply_eviction_result(result)
         freed = result.tracker.get(component_type, 0)
         if freed < num_tokens and self._victim_pins:
-            freed += self._release_victim_pins(num_tokens - freed, component_type)
+            counters = self._exclusive_l3.counters
+            if component_type == BASE_COMPONENT_TYPE:
+                counters.kv_shortfalls += 1
+                counters.kv_shortfall_tokens += num_tokens - freed
+                freed += self._release_victim_pins(num_tokens - freed, component_type)
+            else:
+                # A pin also holds its node's window slots; releasing pins for
+                # a window shortfall would let the next KV eviction drop their
+                # unstored pages. The window backup or reload that asked goes
+                # without (its match ends at an earlier window instead).
+                counters.window_shortfalls += 1
+                counters.window_shortfall_tokens += num_tokens - freed
         return freed
 
     # ---- Decode retraction ----
