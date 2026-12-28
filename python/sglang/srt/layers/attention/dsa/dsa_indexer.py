@@ -382,6 +382,12 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     return hadamard_transform(x, scale=hidden_size**-0.5)
 
 
+def _record_stream(stream: torch.cuda.Stream, *tensors: Optional[torch.Tensor]) -> None:
+    for tensor in tensors:
+        if tensor is not None and tensor.is_cuda:
+            tensor.record_stream(stream)
+
+
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _MQA_LOGITS_BYTES_PER_ELEM = MQA_LOGITS_BYTES_PER_ELEM
     # Index-K bytes per token: 128 FP8 values and one FP32 scale.
@@ -1486,6 +1492,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     dim=-1,
                 )
 
+            _record_stream(current_stream, key, weights_raw)
             current_stream.wait_stream(self.alt_stream)
         else:
             query = self._project_q(q_lora)
@@ -1519,11 +1526,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             with torch.cuda.stream(self.alt_stream):
                 key = self._maybe_rotate(key)
+            _record_stream(current_stream, key)
             current_stream.wait_stream(self.alt_stream)
         elif self.alt_stream is not None and is_cp_active(forward_batch):
             key = self._maybe_rotate(key)
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
+            _record_stream(self.alt_stream, key)
             query = self._maybe_rotate(query)
 
             # Gather the full key on alt_stream so the CP all-gather overlaps
@@ -1532,6 +1541,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 key = get_cp_strategy().materialize_full_indexer_k_cache(
                     key, forward_batch
                 )
+            _record_stream(current_stream, key)
             current_stream.wait_stream(self.alt_stream)
             return query, key, weights_raw
         else:
@@ -1752,6 +1762,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             q = self._project_q(q_lora, num_tokens=num_tokens).view(
                 -1, self.n_heads, self.head_dim
             )
+        # Capture-only: forward_mla forks alt_stream post-indexer without wait_stream.
+        if get_is_capture_mode():
+            _record_stream(current_stream, q)
 
         if not fuse_ssmax_in_q:
             weights_raw = self._apply_ssmax_to_head_gates(
