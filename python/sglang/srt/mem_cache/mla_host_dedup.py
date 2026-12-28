@@ -65,9 +65,25 @@ class _PreparedBroadcast(tuple):
         return obj
 
 
+# Backends whose keys can carry a per-rank prefix, so a layer stripe can store
+# rank-local pages (each rank writes and reads only its owned layers).
+_STRIPE_RANK_LOCAL_STORAGE = frozenset({"file", "mooncake"})
+
+
+def stripe_with_rank_local_storage(storage_backend: Optional[str]) -> bool:
+    """Whether the layer stripe engages with an L3 backend (opt-in)."""
+    return bool(
+        envs.SGLANG_MLA_DEDUP_STRIPE_WITH_STORAGE.get()
+        and envs.SGLANG_MLA_DEDUP_LAYER_STRIPE.get()
+        and storage_backend in _STRIPE_RANK_LOCAL_STORAGE
+    )
+
+
 def storage_supports_host_dedup(storage_backend: Optional[str]) -> bool:
     """Whether MLA/DSA host-memory dedup can engage with this storage backend."""
-    return storage_backend in _DEDUP_COMPATIBLE_STORAGE
+    return storage_backend in _DEDUP_COMPATIBLE_STORAGE or (
+        stripe_with_rank_local_storage(storage_backend)
+    )
 
 
 def mla_dedup_rank_and_size() -> tuple[int, int]:
@@ -567,6 +583,8 @@ class MLAHostDedupContext:
     prefetch_completion_sync_groups: Optional[List[torch.distributed.ProcessGroup]]
     producer_stream: Optional[object] = None
     last_write_finish_event: Optional[object] = None
+    # Striped pages go to L3 per rank (rank-tagged keys, every rank a writer).
+    rank_local_storage: bool = False
 
     @property
     def is_src(self) -> bool:
@@ -624,8 +642,10 @@ def maybe_create_mla_host_dedup_context(
 
     # Layer-striping across attention-TP ranks requires pure L2 host cache
     # (no L3 storage backend expecting full-layer pages on rank 0).
+    rank_local_storage = stripe_with_rank_local_storage(storage_backend)
     layer_stripe_enabled = bool(
-        envs.SGLANG_MLA_DEDUP_LAYER_STRIPE.get() and storage_backend in (None, "")
+        envs.SGLANG_MLA_DEDUP_LAYER_STRIPE.get()
+        and (storage_backend in (None, "") or rank_local_storage)
     )
     broadcaster = MLAHostDedupBroadcaster.build(
         kv_cache,
@@ -647,6 +667,7 @@ def maybe_create_mla_host_dedup_context(
         broadcaster,
         prefetch_hits_sync_groups,
         prefetch_completion_sync_groups,
+        rank_local_storage=rank_local_storage,
     )
 
 

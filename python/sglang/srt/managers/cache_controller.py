@@ -1023,6 +1023,9 @@ class HiCacheController:
             model_name, self.storage_host_pool, getattr(anchor, "dtype", None)
         )
         storage_writer_override = None
+        if getattr(self.storage_host_pool, "rank_local_storage", False):
+            # Layer-striped MLA host pages are rank-local in storage.
+            storage_writer_override = True
         if kv_sharded_store:
             # CP ranks own disjoint pages. With MLA and CP, elect one attention
             # TP replica per CP owner. With plain-TP MLA, TP ranks own the pages.

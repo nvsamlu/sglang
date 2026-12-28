@@ -475,6 +475,19 @@ def _hybrid_swa_full_entries(
         # The page holds only the full layers, while the same model served
         # without the window sub-pool persists every layer under its name.
         kv_host_pool.storage_format_tag = _hybrid_swa_format_tag(full_layer_mapping)
+        if (
+            mla_host_dedup_ctx is not None
+            and mla_host_dedup_ctx.layer_stripe_enabled
+            and mla_host_dedup_ctx.rank_local_storage
+        ):
+            # Each rank's pages hold only its owned layers: key them per rank
+            # (the tag prefixes every pool's L3 keys) and make every rank a
+            # writer of its own pages.
+            bcast = mla_host_dedup_ctx.broadcaster
+            kv_host_pool.storage_format_tag += (
+                f"-ls{bcast.dedup_rank}of{bcast.dedup_size}"
+            )
+            kv_host_pool.rank_local_storage = True
         return _build_pool_entries(
             config=config,
             root_host_pool=kv_host_pool,

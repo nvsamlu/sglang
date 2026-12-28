@@ -1082,6 +1082,9 @@ class Envs:
     # token capacity grows ~dedup_size x. "tokens": keep the unstriped token
     # capacity and pin ~1/dedup_size of the bytes (upstream #58985 behaviour).
     SGLANG_MLA_DEDUP_STRIPE_CAPACITY_MODE = EnvStr("bytes")
+    # Layer stripe with an L3 storage backend (file, mooncake): every rank writes
+    # and reads only its owned layers under a rank-tagged key prefix.
+    SGLANG_MLA_DEDUP_STRIPE_WITH_STORAGE = EnvBool(False)
     # Use intra-node zero-SM NVLink Copy Engine P2P broadcast (cudaMemcpyPeerAsync
     # over CUDA IPC rings) in MLAHostDedupBroadcaster, falling back to NCCL when
     # multi-node or P2P access is unavailable.
