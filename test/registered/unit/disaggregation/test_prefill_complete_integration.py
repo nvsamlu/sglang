@@ -82,6 +82,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.scheduler_test_utils import (
     FakeReq,
     decode_queue,
