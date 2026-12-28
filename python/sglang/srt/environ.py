@@ -1677,6 +1677,11 @@ class Envs:
     # with the W_UV fold and the MXFP8 o_proj-input epilogue in place of
     # bf16_bmm_small_m_mxfp8 (2). 0: stock. kernel_plugins/nvidia/glm_loop_back_binding.py.
     SGLANG_GLM54_MEGA_BACK = EnvInt(0)
+    # GLM-5.4 captured decode / verify at 8 or 16 heads per rank, <= 8 rows, on the slots
+    # whose indexer does not run: sgl-nvidia-mega's front unit (1) runs qkv_a, the q_a /
+    # kv_a norms, q_b, the W_UK absorb, MRoPE and the e4m3 KV row write in one launch.
+    # 0: stock. kernel_plugins/nvidia/glm_loop_front_binding.py.
+    SGLANG_GLM54_MEGA_FRONT = EnvInt(0)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,

@@ -288,6 +288,48 @@ def _megakernel_output_projection(
     return slots.attention_output_projection(module, x)
 
 
+def _mega_front_prepare(
+    module,
+    hidden_states,
+    positions,
+    forward_batch,
+    prev_topk_indices,
+    *,
+    stock_query_path: bool,
+):
+    """SGLANG_GLM54_MEGA_FRONT=1: ``(q_nope_out, q_pe)`` from sgl-nvidia-mega's front
+    unit for a captured GLM-5.4 decode slot whose indexer does not run, with its KV
+    rows written; None runs stock. ``stock_query_path``: no other query path of
+    forward_absorb_prepare (fused bmm, replicated Q, CP overlap, llama-4 scaling, an
+    output gate, trtllm-fused RoPE) would take this call."""
+    if envs.SGLANG_GLM54_MEGA_FRONT.get() != 1:
+        return None
+    if not (
+        stock_query_path
+        and module.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+        and module.rotary_emb is not None
+        and not module.needs_unfused_mla_qkv
+        and not module.use_deep_gemm_bmm
+        and not is_batch_invariant_mode_enabled()
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and kv_b_lora_correction(module) is None
+        and not getattr(module, "_kimi_split_gguf_kv_b", False)
+        and not module.is_dcp_q_replicate_phase(forward_batch)
+        and get_forward().megakernel_slots is None
+    ):
+        return None
+    from sglang.srt.kernel_plugins.nvidia import glm_loop_front_binding
+
+    return glm_loop_front_binding.prepare(
+        module,
+        hidden_states,
+        positions,
+        forward_batch,
+        prev_topk_indices,
+        backend=get_attn_backend(),
+    )
+
+
 def _mega_back_fold_request(module, forward_batch, attention_output_gate) -> bool:
     """SGLANG_GLM54_MEGA_BACK=2: offer W_UV to sgl-nvidia-mega's back unit for this
     attention call when forward_absorb_core would itself turn the bf16 attention output
@@ -1001,6 +1043,47 @@ class DeepseekMLAForwardMixin:
         fusion_plan: Optional[MlaBmmFusionPlan] = None
         fuse_rope_for_trtllm_mla = self._fuse_rope_for_trtllm_mla(forward_batch)
         if self.q_lora_rank is not None:
+            front = _mega_front_prepare(
+                self,
+                hidden_states,
+                positions,
+                forward_batch,
+                prev_topk_indices,
+                stock_query_path=(
+                    not fuse_bmm_attention
+                    and not q_replicate_active
+                    and cp_overlap is None
+                    and llama_4_scaling is None
+                    and attention_output_gate is None
+                    and not fuse_rope_for_trtllm_mla
+                ),
+            )
+            if front is not None:
+                # sgl-nvidia-mega's front unit ran qkv_a .. W_UK absorb + MRoPE and
+                # wrote this slot's e4m3 KV rows; the split decode reads neither k_nope
+                # nor k_pe (the pool casts on write, nothing left to store).
+                q_nope_out, q_pe = front
+                topk_indices = maybe_capture_indexer_topk(
+                    self.layer_id, prev_topk_indices
+                )
+                self._kv_cache_saved_early = True
+                return (
+                    q_pe,
+                    None,
+                    q_nope_out,
+                    None,
+                    forward_batch,
+                    zero_allocator,
+                    positions,
+                    topk_indices,
+                    llama_4_scaling,
+                    None,
+                    *(
+                        (attention_output_gate,)
+                        if hasattr(self, "prepare_attention_output_gate")
+                        else ()
+                    ),
+                )
             qkv_latent = _megakernel_qkv_latent(self, hidden_states, forward_batch)
             if qkv_latent is None:
                 qkv_latent = get_attn_tp_context().fetch_qkv_latent()
