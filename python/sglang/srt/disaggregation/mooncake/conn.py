@@ -4007,7 +4007,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         # Dummy request means the decode instance is not used, so its status can be marked as success directly
                         # Dummy request does not need to sync status to decode endpoint
                         if kv_chunk.is_last_chunk and req.room in self.request_status:
-                            self.update_status(req.room, KVPoll.Success)
+                            if self.defer_decode_allocation:
+                                # Deferred decode allocation: decode reuses a room (retraction
+                                # recompute) only after every connected prefill rank concluded it,
+                                # so an MLA dummy rank reports its conclusion too (no KV moves).
+                                # See _tp_rank_mapping, which counts these responses.
+                                self.conclude_transfer(
+                                    bootstrap_room=req.room,
+                                    status=KVPoll.Success,
+                                    targets=[(req.endpoint, req.dst_port)],
+                                )
+                            else:
+                                self.update_status(req.room, KVPoll.Success)
 
                     if self.enable_trace:
                         mooncake_trace_slice(
@@ -4354,6 +4365,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return len(self.kv_args.kv_data_ptrs) == _positional_kv_entries(
             self.is_mla_backend, len(stage_layers)
         )
+
+    def _tp_rank_mapping(
+        self, prefill_attn_tp_size: int
+    ) -> Tuple[Optional[int], List[int], int, int]:
+        """As CommonKVManager's, but under a deferred decode allocation policy an MLA
+        decode rank narrower than prefill's attention TP waits for a response from
+        every prefill rank it connects to: the dummy ranks conclude the room with a
+        status-only Success (transfer worker), so decode knows the whole group has
+        released the room before a retraction recompute reuses it."""
+        target_tp_rank, target_tp_ranks, dst_num, response_num = (
+            super()._tp_rank_mapping(prefill_attn_tp_size)
+        )
+        if self.defer_decode_allocation and response_num < len(target_tp_ranks):
+            response_num = len(target_tp_ranks)
+        return target_tp_rank, target_tp_ranks, dst_num, response_num
 
     def decode_pulls_last_pp_stage(
         self, bootstrap_room: int, last_stage_layers: range
