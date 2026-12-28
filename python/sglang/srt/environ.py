@@ -2810,6 +2810,12 @@ class Envs:
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
+    # CUDA prefill: split the DSA indexer's logits/top-k rows across attention-TP
+    # ranks for extends of at least this many rows (0: the model's default; GLM-5.2
+    # uses 1024, sglang#62104) and at least MIN_SCORES causal (row, key) scores.
+    # Per-row results are unchanged; the top-k is all-gathered.
+    SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS = EnvInt(0)
+    SGLANG_DSA_INDEXER_TP_SPLIT_MIN_SCORES = EnvInt(0)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.

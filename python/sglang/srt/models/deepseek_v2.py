@@ -3571,6 +3571,18 @@ class DeepseekV2AttentionMLA(
                 if enable_flashindexer:
                     indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
+                if _is_cuda and indexer_cls is not IndexerKPool:
+                    if is_glm_moe_dsa(config):
+                        # sglang#62104: Kimi-K3's CUDA row threshold, and amortize
+                        # the top-k gather on B300 TP4/TP8.
+                        self.indexer.tp_split_min_rows = 1024
+                        self.indexer.tp_split_min_scores = 48 * 1024 * 1024
+                    split_rows = envs.SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS.get()
+                    if split_rows > 0:
+                        self.indexer.tp_split_min_rows = split_rows
+                        self.indexer.tp_split_min_scores = (
+                            envs.SGLANG_DSA_INDEXER_TP_SPLIT_MIN_SCORES.get()
+                        )
 
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,
