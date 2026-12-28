@@ -35,6 +35,16 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
+# RadixAttention's glm_loop attributes at their defaults (a layer outside any loop).
+_RADIX_LOOP_DEFAULTS = dict(
+    loop_prefix_layer_id=None,
+    loop_window=-1,
+    loop_force_mla=False,
+    loop_current_bank=None,
+    loop_padded_query=False,
+    loop_split_decode=False,
+)
+
 
 def _routed(pool):
     """A stand-in pool whose layers its own plain router hands out."""
@@ -726,7 +736,12 @@ class TestMegakernelSparseMla(CustomTestCase):
         if fp8:
             backend.kv_cache_dtype = torch.float8_e4m3fn
         layer = SimpleNamespace(
-            layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=0.5
+            layer_id=0,
+            tp_q_head_num=2,
+            head_dim=3,
+            k_scale_float=None,
+            scaling=0.5,
+            **_RADIX_LOOP_DEFAULTS,
         )
         flashinfer_decode = ModuleType("flashinfer.decode")
         flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla = MagicMock(
