@@ -82,3 +82,23 @@ def test_push_reduce_cuda_graph(n, k, tok, stages, split_k):
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, ref)
+
+
+def test_push_reduce_env_gate(monkeypatch):
+    """SGLANG_MXFP8_SMALL_M_PUSH_REDUCE: "1" / "0" force push / pull; "auto" pushes at tensor-parallel size >= 16 and,
+    outside a server (no TP group), takes the kernel default (push)."""
+    import sglang.srt.distributed.parallel_state as ps
+    from sglang.kernels.ops.gemm import mxfp8_small_m_gemm_sm100 as mod
+    from sglang.srt.environ import envs
+
+    field = envs.SGLANG_MXFP8_SMALL_M_PUSH_REDUCE
+    for value, want in (("1", True), ("0", False), ("auto", True)):
+        with field.override(value):
+            assert mod.default_push_reduce() is want, value
+    monkeypatch.setattr(ps, "model_parallel_is_initialized", lambda: True)
+    for tp, want in ((4, False), (8, False), (16, True), (32, True)):
+        monkeypatch.setattr(ps, "get_tensor_model_parallel_world_size", lambda tp=tp: tp)
+        with field.override("auto"):
+            assert mod.default_push_reduce() is want, tp
+        with field.override("1"):
+            assert mod.default_push_reduce() is True, tp

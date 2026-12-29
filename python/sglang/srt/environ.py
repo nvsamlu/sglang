@@ -1803,8 +1803,10 @@ class Envs:
     # MRoPE / quant / KV-store kernels and a dense o_proj. 0 restores the stock fallbacks.
     SGLANG_GLM_LOOP_H4_COVERAGE = EnvBool(True)
     # Small-M MXFP8 GEMMs (qkv_a, o_proj push AR): split-K reduce by st.async push into the leader CTA instead of
-    # two cluster barriers + DSM pulls (bit-identical; tpmk). 0 restores the pull reduce.
-    SGLANG_MXFP8_SMALL_M_PUSH_REDUCE = EnvBool(True)
+    # two cluster barriers + DSM pulls (bit-identical; tpmk). "auto": on at tensor-parallel size >= 16 (TP16 measured
+    # a win in-server), pull below (TP8 K3 B1 decode cycles did not clear >= 0 in-server, though the per-kernel tails
+    # win); "1" / "0": push / pull everywhere.
+    SGLANG_MXFP8_SMALL_M_PUSH_REDUCE = EnvStr("auto")
     # GLM LoopLM decode / verify graphs at attention TP (4 or 8 heads per rank, <= 16 rows), shared (skip_topk)
     # layers: the q_a RMSNorm + MXFP8 quant run in q_b's prologue (mxfp8_small_m_gemm_rmsnorm_sm100) and the kv_a
     # RMSNorm in the W_UK + decode-prep KV-row warps, dropping fused_dual_rmsnorm_mxfp8_g32 (bit-identical q_b

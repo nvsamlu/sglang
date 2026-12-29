@@ -29,12 +29,31 @@ _SM100_SMALL_M_CONFIGS_LE16: dict[tuple[int, int], tuple[int, int, int]] = {
 }
 
 
+# SGLANG_MXFP8_SMALL_M_PUSH_REDUCE=auto: push from this tensor-parallel size up (in-server A/Bs, tpmk 12-29:
+# TP16 K5 B1/B2 decode cycles won; TP8 K3 B1 did not clear >= 0 against routing-content noise)
+_PUSH_REDUCE_AUTO_MIN_TP = 16
+
+
 def default_push_reduce() -> bool:
-    """SGLANG_MXFP8_SMALL_M_PUSH_REDUCE (default on): the split-K st.async push reduce of the small-M kernels
-    (mxfp8_small_m_gemm, mxfp8_small_m_gemm_push); 0 = the cluster-barrier pull reduce. Bit-identical outputs."""
+    """SGLANG_MXFP8_SMALL_M_PUSH_REDUCE: the split-K st.async push reduce of the small-M kernels (mxfp8_small_m_gemm,
+    mxfp8_small_m_gemm_push) instead of the cluster-barrier pull reduce; bit-identical outputs. "1" / "0" force it;
+    "auto" (default) pushes at tensor-parallel size >= _PUSH_REDUCE_AUTO_MIN_TP, and outside a server (no TP
+    group: kernel tests, tools) takes the kernel default, push."""
     from sglang.srt.environ import envs
 
-    return bool(envs.SGLANG_MXFP8_SMALL_M_PUSH_REDUCE.get())
+    mode = str(envs.SGLANG_MXFP8_SMALL_M_PUSH_REDUCE.get()).strip().lower()
+    if mode in ("1", "true", "on"):
+        return True
+    if mode in ("0", "false", "off"):
+        return False
+    from sglang.srt.distributed.parallel_state import (
+        get_tensor_model_parallel_world_size,
+        model_parallel_is_initialized,
+    )
+
+    if not model_parallel_is_initialized():
+        return True
+    return get_tensor_model_parallel_world_size() >= _PUSH_REDUCE_AUTO_MIN_TP
 
 
 def is_supported_arch() -> bool:
