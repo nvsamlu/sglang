@@ -30,7 +30,10 @@ _MIN_WEIGHT_ELEMS = 8 * 1024 * 1024  # 16 MiB BF16 weight floor
 
 # (num_warps, rows_per_warp) tuned on SM103 (B300) in rotating cold-HBM CUDA graphs.
 _SHAPE_CONFIGS: dict[Tuple[int, int], Tuple[int, int]] = {
-    (19360, 6144): (4, 2),  # TP8 lm_head: 2420 CTAs
+    # TP8 lm_head: 1210 CTAs. eng-kc-v76d2 (GB300, cold HBM, graph): (8, 2) 37.5 us (6.34 TB/s) vs the
+    # earlier (4, 2) 40.2 us; every launch shape is bitwise the same (test_bf16_gemv_small_m_configs.py).
+    # TP16 9680 x 6144 keeps the fallback (8, 2): 19.75 us (6.02 TB/s), the best shape measured.
+    (19360, 6144): (8, 2),
     (6144, 12288): (8, 1),  # NextN eh_proj: 768 CTAs
 }
 
