@@ -1101,7 +1101,7 @@ class Envs:
     # owner's pool over NVLink (one kernel per layer, GPU-side flags; no slot ring or CPU handshakes), so the
     # load is enqueued in a few ms and overlaps the forward. 0 keeps the P2P CE chain.
     SGLANG_MLA_DEDUP_PULL = EnvBool(False)
-    SGLANG_MLA_DEDUP_PULL_CTAS = EnvInt(16)
+    SGLANG_MLA_DEDUP_PULL_CTAS = EnvInt(32)
     # Wait for the owner's flag in the stream front end (cuStreamWaitValue32) instead of spinning SMs.
     SGLANG_MLA_DEDUP_PULL_STREAM_WAIT = EnvBool(True)
     # Fail fast instead of falling back to NCCL if SGLANG_MLA_DEDUP_P2P_CE=1

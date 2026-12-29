@@ -247,10 +247,15 @@ class MlaDedupPull:
         me = self.rank
         descs = []
 
-        def add(key, owner, local_idx, ring_key):
+        # Whole pages move as one contiguous row (page_size token rows of a page are adjacent in the pool):
+        # one owner index load per page instead of per token, so the pull is bandwidth- not latency-bound.
+        page = max(1, getattr(b.device_pool, "page_size", 1))
+        kv_by_page = page > 1 and page_idx is not None
+
+        def add(key, owner, local_idx, ring_key, scale=1):
             if owner == me or key not in self.row_bytes:
                 return
-            rb = self.row_bytes[key]
+            rb = self.row_bytes[key] * scale
             ring_peer = self.peer[ring_key][owner]
             stride = (self.max_rows if ring_key == "ring" else self.pring.shape[1]) * 8
             descs.append(
@@ -266,7 +271,10 @@ class MlaDedupPull:
             )
 
         if include_target_kv:
-            add(("kv", layer_id), b.kv_owner_for_layer(layer_id), indices, "ring")
+            if kv_by_page:
+                add(("kv", layer_id), b.kv_owner_for_layer(layer_id), page_idx, "pring", page)
+            else:
+                add(("kv", layer_id), b.kv_owner_for_layer(layer_id), indices, "ring")
         if include_target_idx and page_idx is not None and ("idx", layer_id) in self.row_bytes:
             add(("idx", layer_id), b.idx_owner_for_layer(layer_id), page_idx, "pring")
         draft_map = getattr(b, "_draft_pools_by_layer", None)
@@ -274,7 +282,10 @@ class MlaDedupPull:
             for depth, pool in draft_map.get(layer_id, ()):
                 owner = b.draft_owner(depth)
                 if include_draft_kv_pools is None or id(pool) in include_draft_kv_pools:
-                    add(("dkv", depth), owner, indices, "ring")
+                    if kv_by_page:
+                        add(("dkv", depth), owner, page_idx, "pring", page)
+                    else:
+                        add(("dkv", depth), owner, indices, "ring")
                 if (include_draft_idx_pools is None or id(pool) in include_draft_idx_pools) and page_idx is not None:
                     add(("didx", depth), owner, page_idx, "pring")
         if descs and self._wait is not None:
