@@ -113,12 +113,11 @@ struct Smem {
 // completing on the leader's red_full; the leader sums r = 1, 2, .. in the pull reduce's order (bit-identical). No
 // cluster barrier after the MMAs. Otherwise the pull reduce: peers stage their partial in smem.w[0], cluster barrier,
 // the leader reads them over DSM (one request per 16 B lane, ~90 ns each in series), cluster barrier.
-// Push for split-K 3..4 at kTok <= 16 and split-K 2 at kTok 16 (GB300, GLM-5.4 qkv_a / o_proj in a PDL chain: the
-// epilogue 1.5 -> 0.7 us at (8, *, 4), 2.2 -> 1.1 at (16, *, 4); qkv_a -0.2..-0.9 us, o_proj (16, 8, 2) -1.0). Not
-// (8, *, 2): there the o_proj chain measured +0.16..+0.21 us (its +4 KB of smem, unexplained) -> the pull reduce.
+// Push for split-K 2..4 at kTok <= 16 (GB300, GLM-5.4 qkv_a / o_proj in a PDL chain, 5 fresh graph captures each:
+// the epilogue 1.5 -> 0.7 us at (8, *, 4), 2.2 -> 1.1 at (16, *, 4); qkv_a -0.34..-0.58 us, o_proj (8, 8, 2) -0.16..
+// -0.28, (16, 8, 2) -0.80).
 template <uint32_t kTok, uint32_t kSplitK, bool kPush>
-inline constexpr bool kUsePushReduce =
-    kPush && kSplitK > 1 && kSplitK <= 4 && (kTok == 16 || (kTok == 8 && kSplitK > 2));
+inline constexpr bool kUsePushReduce = kPush && kSplitK > 1 && kSplitK <= 4 && kTok <= 16;
 
 template <uint32_t kTok, uint32_t kStages, uint32_t kRecv>
 struct SmemRecv : Smem<kTok, kStages> {
