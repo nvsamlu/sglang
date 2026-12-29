@@ -95,6 +95,10 @@ from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
+# SGLANG_GLM_LOOP_QB_NORM_FOLD=auto: the largest row count per attention head count (heads per rank) at which the fold
+# runs. GB300 layer chain (qkv_a -> norm -> q_b -> W_UK + prep, real GLM-5.4 weights, push reduce on both sides,
+# 5 fresh graph captures): H4 R6 -1.03 us; H8 R4 -1.29, R8 -0.58, R12 -0.16 (tpmk ND8).
+_QB_NORM_FOLD_AUTO_MAX_ROWS = {4: 16, 8: 8}
 _ENABLE_DSA_Q8KV8_BORN_FP8_Q = envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
 _ENABLE_DSA_Q8KV8_QPREP_OVERLAP = envs.SGLANG_ENABLE_DSA_Q8KV8_QPREP_OVERLAP.get()
 
@@ -477,7 +481,12 @@ class DeepseekMLAForwardMixin:
         fused_dual_rmsnorm_mxfp8_g32: a captured GLM LoopLM decode / verify graph at attention TP (4 or 8 heads per
         rank, <= 16 rows) on a shared layer (no bf16 q consumer), whose only k_nope consumer is the fused W_UK +
         decode-prep launch (no CP, mega slot, born-FP8 q, LoRA or H64 path). Else None: the stock norms."""
-        if not envs.SGLANG_GLM_LOOP_QB_NORM_FOLD.get():
+        mode = (envs.SGLANG_GLM_LOOP_QB_NORM_FOLD.get() or "0").strip().lower()
+        if mode in ("0", "false", "off", "no"):
+            return None
+        if mode == "auto" and q.shape[0] > _QB_NORM_FOLD_AUTO_MAX_ROWS.get(
+            self.num_local_heads, 0
+        ):
             return None
         from sglang.srt.model_executor.runner import get_is_capture_mode
 
