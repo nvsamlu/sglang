@@ -2013,12 +2013,17 @@ class _ExclusiveL3Suite:
         self.assertEqual(list(self._pins()), nodes[:2])
         self.assertEqual(self.tracker.counters.pins_taken, 2)
         self.writes.assert_not_called()
+        # Under the watermark the gate is shut and no gate tick is counted.
+        self.assertEqual(self.tracker.write_gate(used_tokens=0), "below")
+        self.assertEqual(self.tracker.counters.gate_ticks, 0)
+        self.assertIn("write gate ticks 0", self.tracker.counters.summary(stage=0, victim=True))
         # Writes start; each landed write releases its node's pin.
         self.tracker.start_used_tokens = 0
         self.tracker.reserve_tokens = self.tracker.host_tokens
         self._settle_writes()
         self.assertEqual(self._written_nodes(nodes), nodes[:2])
         self.assertEqual(list(self._pins()), [])
+        self.assertEqual(self.tracker.write_gate(used_tokens=0), "empty")
         self.cache.evict_host(2 * _SEQ)
         self.assertEqual(self._lost_tokens(), 0)
         self.assertEqual(self.tracker.counters.forced_unpins, 0)

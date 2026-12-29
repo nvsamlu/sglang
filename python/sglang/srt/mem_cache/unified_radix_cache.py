@@ -5656,6 +5656,15 @@ class UnifiedRadixCache(BasePrefixCache):
             tracker.on_write_issued(
                 self._write_storage_spec(node_id, spec), node_id, spec.host_value
             )
+        if self._victim_pins is not None:
+            gate = tracker.write_gate(used_tokens=used_tokens)
+            if gate in ("inflight", "reserve", "open"):
+                counters = tracker.counters
+                counters.gate_ticks += 1
+                if gate == "inflight":
+                    counters.gate_inflight_ticks += 1
+                elif gate == "reserve":
+                    counters.gate_reserve_ticks += 1
         self._report_exclusive_l3_summary()
 
     def _is_host_only(self, node_id: NodeId) -> bool:
@@ -5672,6 +5681,9 @@ class UnifiedRadixCache(BasePrefixCache):
             tracker.counters.remove_misses = self.cache_controller.storage_remove_misses
         if self._victim_pins is not None:
             tracker.counters.pinned_nodes = len(self._victim_pins)
+            tracker.counters.inflight_now = tracker.inflight_tokens
+            tracker.counters.written_host_only_now = tracker.written_host_only_tokens
+            tracker.counters.reserve = tracker.reserve_tokens
         if self._exclusive_l3_reports and tracker.take_summary(now=time.monotonic()):
             logger.info(
                 tracker.counters.summary(

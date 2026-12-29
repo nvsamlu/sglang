@@ -110,6 +110,16 @@ class ExclusiveL3Counters(msgspec.Struct):
     window_shortfall_tokens: int = 0
     write_retries: int = 0
     write_giveups: int = 0
+    # Victim mode's write-ahead gate: pump ticks above the watermark with
+    # nodes queued, and of those the ticks the in-flight cap or the reserve
+    # (written host-only + in flight) stopped; and the gate's levels at the
+    # last summary (tokens).
+    gate_ticks: int = 0
+    gate_inflight_ticks: int = 0
+    gate_reserve_ticks: int = 0
+    inflight_now: int = 0
+    written_host_only_now: int = 0
+    reserve: int = 0
 
     def summary(
         self, *, stage: int, moves: bool = False, victim: bool = False
@@ -132,7 +142,11 @@ class ExclusiveL3Counters(msgspec.Struct):
                 f"forced releases {self.forced_unpins}), host shortfalls kv "
                 f"{self.kv_shortfalls} ({self.kv_shortfall_tokens} tokens) window "
                 f"{self.window_shortfalls} ({self.window_shortfall_tokens} tokens), "
-                f"write retries {self.write_retries} (given up {self.write_giveups})"
+                f"write retries {self.write_retries} (given up {self.write_giveups}), "
+                f"write gate ticks {self.gate_ticks} (in-flight cap "
+                f"{self.gate_inflight_ticks}, reserve {self.gate_reserve_ticks}), in "
+                f"flight {self.inflight_now}, written host-only "
+                f"{self.written_host_only_now} of reserve {self.reserve}"
             )
         return line
 
@@ -297,6 +311,19 @@ class ExclusiveL3Tracker:
             and self.written_host_only_tokens + self.inflight_tokens
             < self.reserve_tokens
         )
+
+    def write_gate(self, *, used_tokens: int) -> str:
+        """What keeps wants_write False: "empty" (no node queued), "below"
+        (under the watermark), "inflight" (cap), "reserve"; else "open"."""
+        if not self._queue:
+            return "empty"
+        if used_tokens < self.start_used_tokens:
+            return "below"
+        if self.inflight_tokens >= self.max_inflight_tokens:
+            return "inflight"
+        if self.written_host_only_tokens + self.inflight_tokens >= self.reserve_tokens:
+            return "reserve"
+        return "open"
 
     def pop_oldest(self) -> NodeId:
         node_id, _ = self._queue.popitem(last=False)
