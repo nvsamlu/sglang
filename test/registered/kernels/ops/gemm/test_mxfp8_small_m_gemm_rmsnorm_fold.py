@@ -5,6 +5,9 @@ fused_dual_rmsnorm_mxfp8_g32's q operand fed to mxfp8_small_m_gemm_sm100 with th
 kv: bf16_bmm_small_m_with_decode_prep(k_weight=...) on the raw kv_a must store the same e4m3 KV rows (and the same
 q_nope / rotated q_pe) as the stock launch on dual_rmsnorm's normed k. The q_a / kv_a rows are strided views of one
 [M, 2624] qkv_a output, as in the server.
+served q_b: the stock server runs q_b on FlashInfer's cute-dsl MXFP8 GEMM, not the small-M kernel, so the fold's q_b
+output differs from the served one by fp32 K-accumulation order only (Q2, at most one bf16 rounding step per element);
+this is the fold's only non-bitwise op in the server.
 """
 
 import types
@@ -76,6 +79,52 @@ def test_fold_q_b_matches_dual_norm_small_m(n, m):
         ref2 = mxfp8_small_m_gemm_sm100(q8, qsf, w8, ws, tok=alt[0], stages=alt[1], split_k=alt[2])
         torch.cuda.synchronize()
         assert torch.equal(out2, ref2), (m, n, alt)
+
+
+@pytest.mark.parametrize("n", [1024, 2048])
+@pytest.mark.parametrize("m", [1, 4, 6, 8, 12, 16])
+def test_fold_q_b_vs_served_cute_dsl(n, m):
+    """The served q_b without the fold: the dual-norm MXFP8 operand through flashinfer_mxfp8_blockscaled_linear
+    (backend cute-dsl, the server's mxfp8 dense backend; N 1024 / 2048 at K 2048 is outside the small-M tables, so it
+    runs FlashInfer's cute-dsl MXFP8 GEMM, autotuned per M bucket in the server). The fold runs q_b as the small-M
+    tcgen05 split-K kernel instead. The operand is bitwise (test above), so the only in-server difference is q_b's fp32
+    K-accumulation order (Q2): every element may flip by at most one bf16 rounding step (plus a small absolute floor
+    for cancelling sums). The fraction of bitwise-equal elements is printed."""
+    from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_rmsnorm_sm100 import (
+        can_use,
+        mxfp8_small_m_gemm_rmsnorm_sm100,
+    )
+    from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_sm100 import (
+        can_use_mxfp8_small_m_gemm_sm100,
+    )
+    from sglang.srt.layers.quantization.fp8_utils import (
+        flashinfer_mxfp8_blockscaled_linear,
+    )
+
+    qkv, gq, gk = _qkv(m, seed=300 + m)
+    w8, ws = _weight(n, QA, seed=n + 7)
+    cfg = can_use(qkv[:, :QA], gq, w8)
+    assert cfg is not None
+    q8, qsf, _ = _dual_norm(qkv, gq, gk)
+    # the served linear would take the small-M kernel if its tables covered q_b; they do not, so it is cute-dsl
+    assert can_use_mxfp8_small_m_gemm_sm100(q8, qsf, w8, ws) is None, (m, n)
+    served = flashinfer_mxfp8_blockscaled_linear(
+        q8, w8, ws, input_scale=qsf, output_dtype=torch.bfloat16, backend="cute-dsl"
+    )
+    out = mxfp8_small_m_gemm_rmsnorm_sm100(qkv[:, :QA], gq, EPS, w8, ws, config=cfg)
+    torch.cuda.synchronize()
+    a, b = out.float(), served.float()
+    assert torch.isfinite(a).all() and torch.isfinite(b).all()
+    diff = (a - b).abs()
+    # one bf16 step at the larger magnitude: 2^(floor(log2|x|) - 7)
+    mag = torch.maximum(a.abs(), b.abs()).clamp_min(1e-30)
+    ulp = torch.exp2(torch.floor(torch.log2(mag)) - 7)
+    floor_abs = 1e-3 * b.pow(2).mean().sqrt()
+    bad = diff > ulp + floor_abs
+    eq = (out == served).float().mean().item()
+    print(f"q_b fold vs served cute-dsl m={m} n={n} cfg={cfg}: bitwise {eq:.4f}, max|d| {diff.max().item():.3g}, "
+          f"max|d|/ulp {(diff / ulp).max().item():.2f}")
+    assert not bad.any(), (m, n, cfg, diff.max().item(), int(bad.sum()))
 
 
 def _rot(dev):
