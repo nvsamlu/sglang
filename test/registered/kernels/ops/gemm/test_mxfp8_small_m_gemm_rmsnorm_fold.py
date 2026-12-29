@@ -102,7 +102,8 @@ def test_fold_kv_norm_in_decode_prep(heads, m):
     _, _, k_out = _dual_norm(qkv, gq, gk)
     g = torch.Generator(device="cpu").manual_seed(heads)
     q = (torch.randn(m, heads, QKH, generator=g)).to(torch.bfloat16).to(dev)
-    w_kc = (torch.randn(heads, NOPE, KVL, generator=g) * 0.05).to(torch.bfloat16).to(dev)
+    # MLA's w_kc: a [H, NOPE, KVL] view of a contiguous [H, KVL, NOPE] weight
+    w_kc = (torch.randn(heads, KVL, NOPE, generator=g) * 0.05).to(torch.bfloat16).to(dev).transpose(1, 2)
     positions = torch.randint(1000, 60000, (3, m), generator=g, dtype=torch.int64).to(dev)
     slots = 1024
     loc = torch.randperm(slots, generator=g)[:m].to(torch.int64).to(dev)
