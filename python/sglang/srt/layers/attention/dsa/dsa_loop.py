@@ -322,6 +322,8 @@ def trtllm_split_decode_applies(
         and q_rope is not None
         and cos_sin_cache is None
         and 0 < rows
+        # h64fb ROUTE: 64-head calls stay on trtllm-gen when the fused h64 decode is off
+        and not h64fb_route_applies(backend, layer=layer)
         and (
             rows <= TRTLLM_SPLIT_DECODE_MAX_ROWS
             or flashmla_decode_applies(
@@ -403,20 +405,77 @@ def fused_h64_decode_applies(
 ) -> bool:
     """Whether this trtllm decode-phase call runs ``forward_fused_h64_decode`` on the
     fp8 query instead of the split-K decode or trtllm-gen."""
+    return backend.loop_fused_h64_decode and _h64_slot(
+        backend, layer=layer, forward_batch=forward_batch, rows=rows, k_scale=k_scale
+    )
+
+
+def _h64_slot(
+    backend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    rows: int,
+    k_scale: float,
+) -> bool:
+    """A trtllm decode-phase call of the shape the fused 64-head decode takes."""
     max_rows = (
         FUSED_H64_SPLITS[-1][0]
         if layer.loop_prefix_layer_id is not None
         else FUSED_H64_SINGLE_BANK_MAX_ROWS
     )
     return (
-        backend.loop_fused_h64_decode
-        and _split_decode_call(backend, layer=layer, forward_batch=forward_batch)
+        _split_decode_call(backend, layer=layer, forward_batch=forward_batch)
         and layer.tp_q_head_num == FUSED_H64_HEADS
         and 0 < rows <= max_rows
         and backend.device_sm_major == 10
         and backend.kv_cache_dtype == torch.float8_e4m3fn
         and backend.kv_cache_dim == 576
         and k_scale == 1.0
+    )
+
+
+# h64fb-1 (campaign, audit-23 F4): the fallback ladder for SGLANG_ENABLE_GLM_LOOP_FUSED_H64_DECODE=0, the
+# configuration with no FP8 query in a non-FlashInfer attention kernel. SGLANG_H64FB bits act only at 64
+# heads per rank (attention TP1 / DEP) with the fused 64-head decode OFF (backend.loop_fused_h64_decode):
+#   1 ROUTE: decode-phase calls of <= TRTLLM_SPLIT_DECODE_MAX_ROWS rows run FlashInfer's trtllm-gen sparse
+#            MLA (fp8 query, the kernel InferenceX MODELS.md names) instead of the BF16-query split-K decode
+#            (glm_loop_fp8_sparse_decode: 16 heads per CTA cluster, 2 waves at 16 rows).
+#   2 FEED:  the h64 query prep (the DEP front, F2a's fused W_UK + MRoPE + e4m3 cast + KV row store) still
+#            runs on those slots and hands its e4m3 query -- e4m3(bf16(q)) at unit scale, the bytes the stock
+#            trtllm path's cast writes up to W_UK's fp32 accumulation order (Q2) -- to trtllm-gen. A fed
+#            call never takes the split-K decode. SGLANG_H64FB_FEED_MAX_ROWS (default 256) caps fed rows.
+# Default 0: stock. Set from the env at import; set_internal_state key h64fb flips it for A/Bs.
+H64FB_ROUTE = 1
+H64FB_FEED = 2
+h64fb_mode = int(os.environ.get("SGLANG_H64FB", "0") or 0)
+h64fb_feed_max_rows = int(os.environ.get("SGLANG_H64FB_FEED_MAX_ROWS", "256") or 256)
+
+
+def h64fb_route_applies(backend, *, layer: RadixAttention) -> bool:
+    return bool(
+        h64fb_mode & H64FB_ROUTE
+        and not getattr(backend, "loop_fused_h64_decode", True)
+        and layer.tp_q_head_num == FUSED_H64_HEADS
+    )
+
+
+def h64fb_feed_applies(
+    backend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    rows: int,
+    k_scale: float,
+) -> bool:
+    """Whether this call's h64 query prep feeds trtllm-gen (the fused h64 decode being off)."""
+    return bool(
+        h64fb_mode & H64FB_FEED
+        and not getattr(backend, "loop_fused_h64_decode", True)
+        and rows <= h64fb_feed_max_rows
+        and _h64_slot(
+            backend, layer=layer, forward_batch=forward_batch, rows=rows, k_scale=k_scale
+        )
     )
 
 
@@ -430,10 +489,12 @@ def fused_h64_prep_applies(
     rotary_emb,
 ) -> bool:
     """Whether forward_mla hands this decode call its q_pe and k_pe unrotated, for
-    ``FusedH64Prep`` to rotate, cast and store right before the fused 64-head decode."""
+    ``FusedH64Prep`` to rotate, cast and store right before the fused 64-head decode
+    (or, under h64fb FEED, right before trtllm-gen)."""
     from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 
     k_scale = getattr(layer, "k_scale_float", None)
+    k_scale = 1.0 if k_scale is None else k_scale
     return (
         isinstance(backend, DeepseekSparseAttnBackend)
         and backend.dsa_decode_impl == "trtllm"
@@ -442,12 +503,21 @@ def fused_h64_prep_applies(
         and getattr(rotary_emb, "axis_map", None) is not None
         and not rotary_emb.is_neox_style
         and rotary_emb.rotary_dim == rotary_emb.head_size == 64
-        and fused_h64_decode_applies(
-            backend,
-            layer=layer,
-            forward_batch=forward_batch,
-            rows=rows,
-            k_scale=1.0 if k_scale is None else k_scale,
+        and (
+            fused_h64_decode_applies(
+                backend,
+                layer=layer,
+                forward_batch=forward_batch,
+                rows=rows,
+                k_scale=k_scale,
+            )
+            or h64fb_feed_applies(
+                backend,
+                layer=layer,
+                forward_batch=forward_batch,
+                rows=rows,
+                k_scale=k_scale,
+            )
         )
     )
 

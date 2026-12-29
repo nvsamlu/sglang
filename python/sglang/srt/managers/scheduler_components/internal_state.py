@@ -341,6 +341,7 @@ class SchedulerInternalStateController:
                 )
             },
             "dftd": _UpdateHandler(self._validate_dftd, self._apply_dftd),
+            "h64fb": _UpdateHandler(self._validate_h64fb, self._apply_h64fb),
             "dftd_eplb_stat": _UpdateHandler(
                 self._validate_dftd_eplb_stat, self._apply_dftd_eplb_stat
             ),
@@ -929,6 +930,136 @@ class SchedulerInternalStateController:
             f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} "
             f"in {t1 - t0:.1f} s, target decode/verify graphs in "
             f"{time.perf_counter() - t1:.1f} s"
+        )
+        return None
+
+    # h64fb-1 (audit-23 F4) measurement switch, same-server A/Bs only (never in a recipe):
+    #   1 = the booted h64 path (fused 64-head FP8-query decode on; SGLANG_BMM_SMALL_M_H64 as booted)
+    #   0 = SGLANG_ENABLE_GLM_LOOP_FUSED_H64_DECODE=0 on every DSA backend, SGLANG_BMM_SMALL_M_H64=0 (the =0 twin)
+    #   2 = 0 + h64fb ROUTE (<= 16-row 64-head calls on trtllm-gen, not the BF16 split-K decode)
+    #   3 = 2 + h64fb FEED (the DEP front / F2a prep feed trtllm-gen; SGLANG_BMM_SMALL_M_H64 as booted)
+    #   4 = 0 + FEED only (fed calls on trtllm-gen; unfed <= 16-row calls keep the split-K decode)
+    # Recaptures the draft and target decode graphs (as dftd). Idle only.
+    _H64FB_VALUES = {0: (False, 0), 1: (True, 0), 2: (False, 1), 3: (False, 3), 4: (False, 2)}
+
+    def _h64fb_dsa_backends(self):
+        """Every DeepseekSparseAttnBackend of this rank (target + draft): an attribute walk from the
+        target model runner and the draft worker plus a gc scan under gc.unfreeze (sglang freezes its
+        startup objects; depmk-1's depmk_h64 v5). Cached after the first find."""
+        cached = getattr(self, "_h64fb_dsa_found", None)
+        if cached:
+            return cached
+        import gc
+
+        import torch
+
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+        found, seen = {}, set()
+        stack = [
+            (r, 0)
+            for r in (self.scheduler.tp_worker.model_runner, self.scheduler.draft_worker)
+            if r is not None
+        ]
+        while stack:
+            o, d = stack.pop()
+            if id(o) in seen:
+                continue
+            seen.add(id(o))
+            try:
+                if isinstance(o, DeepseekSparseAttnBackend):
+                    found[id(o)] = o
+                if d >= 7 or isinstance(
+                    o, (torch.Tensor, torch.nn.Module, str, bytes, int, float, bool, type)
+                ):
+                    continue
+                if isinstance(o, dict):
+                    vals = list(o.values()) if len(o) <= 4096 else []
+                elif isinstance(o, (list, tuple, set, frozenset)):
+                    vals = list(o) if len(o) <= 4096 else []
+                else:
+                    dct = getattr(o, "__dict__", None)
+                    vals = list(dct.values()) if isinstance(dct, dict) else []
+            except Exception:  # noqa: BLE001
+                continue
+            stack.extend((v, d + 1) for v in vals)
+        n_walk = len(found)
+        n_frozen = gc.get_freeze_count()
+        if n_frozen:
+            gc.unfreeze()
+        try:
+            for o in gc.get_objects():
+                try:
+                    if isinstance(o, DeepseekSparseAttnBackend):
+                        found[id(o)] = o
+                except Exception:  # noqa: BLE001
+                    continue
+        finally:
+            if n_frozen:
+                gc.freeze()
+        self._h64fb_dsa_found = list(found.values())
+        logger.info(
+            f"h64fb: DSA backends found by the walk {n_walk}, total {len(found)} "
+            f"(frozen objects {n_frozen})"
+        )
+        return self._h64fb_dsa_found
+
+    def _validate_h64fb(self, key: str, value: Any) -> None:
+        if isinstance(value, bool) or value not in self._H64FB_VALUES:
+            raise UpdateRejected(
+                f"{key} must be one of {sorted(self._H64FB_VALUES)}, got {value!r}."
+            )
+        self._validate_dftd("dftd", 0)
+        if not self._h64fb_dsa_backends():
+            raise UpdateRejected(f"{key}: no DeepseekSparseAttnBackend on this rank.")
+
+    def _apply_h64fb(self, key: str, value: Any) -> None:
+        import os
+        import time
+
+        from sglang.srt.layers.attention.dsa import dsa_loop
+
+        self.scheduler.wait_for_launched_forward()
+        if not hasattr(self, "_h64fb_bmm_booted"):
+            self._h64fb_bmm_booted = os.environ.get("SGLANG_BMM_SMALL_M_H64")
+        on, mode = self._H64FB_VALUES[int(value)]
+        booted = self._h64fb_bmm_booted
+        if (on or mode & dsa_loop.H64FB_FEED) and booted is not None:
+            os.environ["SGLANG_BMM_SMALL_M_H64"] = booted
+        elif on or mode & dsa_loop.H64FB_FEED:
+            os.environ.pop("SGLANG_BMM_SMALL_M_H64", None)
+        else:
+            os.environ["SGLANG_BMM_SMALL_M_H64"] = "0"
+        envs.SGLANG_ENABLE_GLM_LOOP_FUSED_H64_DECODE.set(on)
+        dsa_loop.h64fb_mode = mode
+        backends = self._h64fb_dsa_backends()
+        for o in backends:
+            o.loop_fused_h64_decode = on
+        t0 = time.perf_counter()
+        spec = self.scheduler.draft_worker
+        dw = getattr(spec, "_draft_worker", None)
+        draft_done = False
+        if dw is not None and hasattr(dw, "_capture_cuda_graphs"):
+            from sglang.srt.configs.model_execution import draft_model_scope
+            from sglang.srt.speculative.spec_utils import (
+                draft_pp_context,
+                draft_tp_context,
+            )
+
+            with (
+                draft_pp_context(),
+                draft_tp_context(dw.parallel_layout),
+                draft_model_scope(),
+            ):
+                dw._capture_cuda_graphs()
+            draft_done = True
+        t1 = time.perf_counter()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: -> {int(value)} (h64 {'on' if on else 'off'}, SGLANG_H64FB mode {mode}) on "
+            f"{len(backends)} DSA backends, SGLANG_BMM_SMALL_M_H64="
+            f"{os.environ.get('SGLANG_BMM_SMALL_M_H64')}; draft graphs recaptured={draft_done} "
+            f"in {t1 - t0:.1f} s, target decode/verify graphs in {time.perf_counter() - t1:.1f} s"
         )
         return None
 

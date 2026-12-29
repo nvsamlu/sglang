@@ -6153,19 +6153,32 @@ class DeepseekSparseAttnBackend(
             rows=q.shape[0],
             k_scale=k_scale,
         )
+        # h64fb-1 FEED (dsa_loop.h64fb_feed_applies): with the fused 64-head decode off,
+        # the h64 query prep still runs and trtllm-gen reads its e4m3 query.
+        h64fb_feed = not fused_h64 and dsa_loop.h64fb_feed_applies(
+            self,
+            layer=layer,
+            forward_batch=forward_batch,
+            rows=q.shape[0],
+            k_scale=k_scale,
+        )
         prep = None
         if getattr(loop_mrope, "front_prep", False):
             # depk-3 SGLANG_GLM54_DEP_FRONT: forward_mla's prep runs the slot's whole
             # query side (qkv_a .. W_UK, MRoPE) and stores its KV rows, launched by the
             # fused 64-head decode right before it.
-            if not fused_h64 or save_kv_cache or q.data_ptr() != loop_mrope.q.data_ptr():
+            if (
+                not (fused_h64 or h64fb_feed)
+                or save_kv_cache
+                or q.data_ptr() != loop_mrope.q.data_ptr()
+            ):
                 raise RuntimeError(
                     f"layer {layer.layer_id}: the GLM-5.4 DEP front's query reached a "
                     "call that is not its fused 64-head decode"
                 )
             prep = loop_mrope
         elif loop_mrope is not None:
-            if fused_h64 and save_kv_cache:
+            if (fused_h64 or h64fb_feed) and save_kv_cache:
                 prep = dsa_loop.FusedH64Prep.try_create(
                     self,
                     layer=layer,
@@ -6187,6 +6200,7 @@ class DeepseekSparseAttnBackend(
         split_query = (
             (q, q_rope)
             if not fused_h64
+            and not h64fb_feed
             and dsa_loop.trtllm_split_decode_applies(
                 self,
                 layer=layer,
@@ -6222,6 +6236,8 @@ class DeepseekSparseAttnBackend(
             )
         q_prebuilt = (
             self._trtllm_fused_q
+            # a prep (h64 / h64fb FEED) builds the e4m3 query itself
+            and prep is None
             and self.kv_cache_dtype == torch.float8_e4m3fn
             and cos_sin_cache is None
             and q_rope is not None
@@ -6240,6 +6256,10 @@ class DeepseekSparseAttnBackend(
         )
         if prep is not None:
             q, merge_query = prep.q, False
+            if not fused_h64:
+                # h64fb FEED: launch the prep now (query + this call's KV rows), before
+                # any kernel below reads either; trtllm-gen then takes its e4m3 query.
+                prep.run()
         elif skip_fp8_cast:
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)
