@@ -268,6 +268,7 @@ class SchedulerInternalStateController:
             "plmk2_back": _UpdateHandler(
                 self._validate_plmk2_back, self._apply_plmk2_back
             ),
+            "moek_c1": _UpdateHandler(self._validate_moek_c1, self._apply_moek_c1),
             "prefill_share_small_tokens": _UpdateHandler(
                 self._validate_prefill_share, self._apply_prefill_share
             ),
@@ -574,6 +575,38 @@ class SchedulerInternalStateController:
             f"{key}: {before} -> {int(value)}; target decode/verify graphs recaptured in "
             f"{time.perf_counter() - t0:.1f} s; fused back calls while capturing: "
             f"{plmk2_back_binding.engaged_calls}"
+        )
+        return None
+
+    def _validate_moek_c1(self, key: str, value: Any) -> None:
+        """moek-1 measurement switch for same-server A/Bs: sets SGLANG_MOEK_C1 (0/1), then recaptures the
+        target's decode / verify CUDA graphs, where the K2b MoE takes fc2_prefetch 4 or 4 | 256 (C1, FC2
+        run-ahead; bit-exact). Only acts with SGLANG_MK2_K2B=1. Idle only."""
+        if isinstance(value, bool) or value not in (0, 1):
+            raise UpdateRejected(f"{key} must be the integer 0 or 1, got {value!r}.")
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_moek_c1(self, key: str, value: Any) -> None:
+        import time
+
+        from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
+
+        before = envs.SGLANG_MOEK_C1.get()
+        envs.SGLANG_MOEK_C1.set(int(value))
+        self.scheduler.wait_for_launched_forward()
+        flashinfer_trtllm.mk2_k2b_engaged_calls = 0
+        flashinfer_trtllm.moek_c1_engaged_calls = 0
+        t0 = time.perf_counter()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; target decode/verify graphs recaptured in "
+            f"{time.perf_counter() - t0:.1f} s; K2b calls while capturing: "
+            f"{flashinfer_trtllm.mk2_k2b_engaged_calls}, of which run-ahead: "
+            f"{flashinfer_trtllm.moek_c1_engaged_calls}"
         )
         return None
 

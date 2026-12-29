@@ -1552,6 +1552,19 @@ def _try_cuda_fp8_block_decode_moe(
 mk2_k2b_engaged_calls = 0
 
 
+# moek-1 C1 (SGLANG_MOEK_C1): K2b's fc2_prefetch, 4 (served) or 4 | 256 (FC2 run-ahead, bit-exact). Read per call,
+# i.e. at capture; moek_c1_engaged_calls counts the K2b calls that took the run-ahead.
+moek_c1_engaged_calls = 0
+
+
+def _moek_c1_fc2_prefetch() -> int:
+    global moek_c1_engaged_calls
+    if envs.SGLANG_MOEK_C1.get():
+        moek_c1_engaged_calls += 1
+        return 4 | 256
+    return 4
+
+
 def _mk2_k2b_fill_pending(router_logits) -> None:
     """mk-2 K2b: a packed-key buffer the model left for the runner's router grid gets its
     keys from the stock gate kernel when the K2b path is not taken (same values)."""
@@ -1691,6 +1704,7 @@ def _try_cuda_fp8_block_decode_moe_fused_router(
                     apply_scale=bool(topk_config.apply_routed_scaling_factor_on_output),
                     swiglu_limit=limit,
                     expert_offset=quant_info.local_expert_offset,
+                    fc2_prefetch=_moek_c1_fc2_prefetch(),
                     packed_ka=router_logits,
                 )
             )

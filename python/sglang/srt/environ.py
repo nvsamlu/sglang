@@ -1812,6 +1812,12 @@ class Envs:
     # CTAs; the MoE routes in its prologue (no route grid, one PDL boundary fewer). Bit-exact
     # vs stock. Read at capture; the mk2_k2b set_internal_state key flips it and recaptures.
     SGLANG_MK2_K2B = EnvInt(0)
+    # moek-1 (campaign) C1, FC2 run-ahead on the K2b MoE (fc2_prefetch | 256): the scheduler publishes FC2
+    # items without waiting for their virtual expert's FC1; the producer streams W2 as soon as a stage is
+    # free and loads the activation box after the FC1 counter's acquire. Same loads and math (bit-exact vs
+    # 0). Only with SGLANG_MK2_K2B. Read at capture; the moek_c1 set_internal_state key flips it and
+    # recaptures. Default off.
+    SGLANG_MOEK_C1 = EnvInt(0)
     # Prefill chunk sharing by size class (any schedule policy; length-blind: uncached
     # prefill sizes only). While a prompt is prefilled in chunks, waiting requests with at
     # most this many uncached tokens join each pass ahead of the chunk's next part, in

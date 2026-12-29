@@ -1263,7 +1263,21 @@ SGL_DEVICE float warp_copy_scales(float* dst, const float* scales, uint32_t n, u
   return __uint_as_float(warp::reduce_max(__float_as_uint(m)));
 }
 
-// kFc1Prefetch / kFc2Prefetch: items a CTA may hold per phase (see the MXFP4 decode MoE kernel).
+// non-blocking mbarrier phase test (.acquire.cta, as mbar_wait_parity): true once the phase with `parity` completed
+SGL_DEVICE bool mbar_test_parity(const uint64_t* bar, uint32_t parity) {
+  uint32_t ok;
+  asm volatile(
+      "{\n\t.reg .pred p;\n\t"
+      "mbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2;\n\t"
+      "selp.u32 %0, 1, 0, p;\n\t}\n"
+      : "=r"(ok)
+      : "r"(ptx::to_shared(bar)), "r"(parity)
+      : "memory");
+  return ok != 0;
+}
+
+// kFc1Prefetch / kFc2Prefetch: items a CTA may hold per phase (see the MXFP4 decode MoE kernel). kFc2Prefetch bit 8
+// (| 256, default off) selects the FC2 run-ahead (moek C1, see the producer).
 // kDomains > 1: the weights are homed per locality domain, each domain has its own FC1 and FC2 claim queue, and a CTA
 // drains its SM's domain first, then the others. kTileDomains: domain d holds the channel tiles [d I / D, (d + 1) I /
 // D) of both W13 halves and the W2 rows [d H / D, (d + 1) H / D) of every expert (DeepGEMM's `localize_rows` of the [E,
@@ -1304,6 +1318,13 @@ SGL_DEVICE void moe_kernel_impl(
   constexpr uint32_t kFc1Stages = kMx ? kHidden / 256 : Sh::kFc1Stages, kFc2Stages = Sh::kFc2Stages;
   constexpr uint32_t kStages = num_stages<kBlockN, Sh::kMaxStages, kBudget, kMx, kEP>();
   static_assert(kStages >= 2);
+  // moek C1, FC2 run-ahead (kFc2Prefetch | 256): the scheduler publishes FC2 items without waiting for their virtual
+  // expert's FC1; the producer issues a stage's W2 boxes as soon as the stage is free and its activation box once the
+  // FC1 counter is published (the acquire moves from the scheduler to the producer). Same loads and math (bit-exact):
+  // CTAs with no FC1 item stream W2 while FC1 runs elsewhere, and no CTA waits for a W2 landing after the acquire.
+  constexpr bool kFc2RunAhead = (kFc2Prefetch & 256u) != 0;
+  constexpr uint32_t kFc2Pf = kFc2Prefetch & 255u;
+  static_assert(!kFc2RunAhead || (kMx && !kEP), "FC2 run-ahead: MXFP8 producer, no EP");
   static_assert(kDomains >= 1 && kDomains <= Sh::kMaxDomains);
   static_assert(!kEP || kMx, "the EP chain feeds the MXFP8 core (its x rows are re-armed by the route grid)");
   static_assert(!kCkpt || (kMx && kEP && kDomains == 1), "checkpoint-layout experts: EP, no localization");
@@ -1453,7 +1474,75 @@ SGL_DEVICE void moe_kernel_impl(
         }
         iring.advance();
       }
-      while (true) {
+      if constexpr (kFc2RunAhead) {
+        // lane 0 polls three things, blocking on none: (A) activation boxes of issued stages whose FC1 is published,
+        // in issue order; (B) the next published item; (C) its next stage's W2 boxes once that stage is free. A stage
+        // whose W2 is issued holds its full barrier open (expect_tx counts the activation box) until (A) issues the
+        // box, so nothing here may wait on a stage or an item while (A) has work: the MMA frees stages in order.
+        if (lane_id == 0) {
+          [[maybe_unused]] bool mk2_a2 = false;
+          uint32_t pv[kStages], ps[kStages], pk[kStages];
+          int32_t prb[kStages];
+          uint32_t ph = 0, np = 0, ready_v = 0xFFFFFFFFu;
+          bool done = false, cur = false;
+          uint32_t cv = 0, cst = 0;
+          int32_t cy = 0, crb = 0;
+          const CUtensorMap* cmap = &tmap_w2;
+          while (true) {
+            while (np > 0) {
+              const uint32_t v = pv[ph];
+              if (v != ready_v) {
+                if (atomic::ptx::load_acquire_u32(p.counters + v) < kFc1Items) break;
+                ready_v = v;
+              }
+              MK2_STAMP_ONCE(mk2_a2, 6);
+              uint64_t* const abar = &smem.full[ps[ph]];
+              ptx::cp_async_bulk_tensor_2d(
+                  ptx::to_shared(smem.b(ps[ph], 0)), &tmap_act, static_cast<int32_t>(pk[ph] * 128), prb[ph], abar);
+              // the token atom (the FC1 epilogues' intermediate scales of K 128 step pk), moved here from the scale warp
+              ptx::cp_async_bulk_g2s(
+                  smem.sfb(ps[ph], 0), p.act_sf + (size_t(v) * Sh::kActSfAtoms + pk[ph]) * kAtomBytes, kAtomBytes, abar);
+              ph = ph + 1 == kStages ? 0u : ph + 1;
+              --np;
+            }
+            if (!cur && !done && mbar_test_parity(&smem.info_full[iring.stage], iring.phase)) {
+              const auto& inf = smem.info[iring.stage];
+              if (inf.n_fc2 == 0) {
+                done = true;
+              } else {
+                const bool is_sh = kHasFusedShared && (inf.e == Sh::kNumExperts);
+                cmap = is_sh ? tmap_sh_w2 : &tmap_w2;
+                cy = is_sh ? static_cast<int32_t>(2 * inf.tile * 128)
+                           : static_cast<int32_t>(inf.e * kHidden + 2 * inf.tile * 128);
+                crb = static_cast<int32_t>(inf.row_base);
+                cv = inf.v;
+                cst = 0;
+                cur = true;
+                iring.advance();
+              }
+            }
+            if (cur && np < kStages && mbar_test_parity(&smem.empty[ring.stage], ring.phase ^ 1)) {
+              MK2_STAMP_ONCE(mk2_p2, 15);
+              uint64_t* bar = &smem.full[ring.stage];
+              ptx::mbar_arrive_expect_tx(bar, 2 * kBoxTx + S::kBBoxBytes + kAtomBytes);
+              const auto x = static_cast<int32_t>(cst * 128);
+              ptx::tma_load_2d_hint(ptx::to_shared(smem.a(ring.stage, 0)), cmap, x, cy, bar, policy);
+              ptx::tma_load_2d_hint(ptx::to_shared(smem.a(ring.stage, 1)), cmap, x, cy + 128, bar, policy);
+              const uint32_t slot = ph + np < kStages ? ph + np : ph + np - kStages;
+              pv[slot] = cv;
+              ps[slot] = ring.stage;
+              pk[slot] = cst;
+              prb[slot] = crb;
+              ++np;
+              ring.advance();
+              if (++cst == kFc2Stages) cur = false;
+            }
+            if (done && !cur && np == 0) break;
+          }
+        }
+        __syncwarp();
+      }
+      while (!kFc2RunAhead) {
         ptx::mbar_wait_parity(&smem.info_full[iring.stage], iring.phase);
         const auto& inf = smem.info[iring.stage];
         if (inf.n_fc2 == 0) break;
@@ -1537,11 +1626,11 @@ SGL_DEVICE void moe_kernel_impl(
   } else if (warp_id == WARP_SCHED) {
     // scheduler: claims items one at a time and publishes them on the info ring (FC1: with the token list)
     static_assert(1 <= kFc1Prefetch && kFc1Prefetch <= kInfoDepth + 1);
-    static_assert(2 <= kFc2Prefetch && kFc2Prefetch <= kInfoDepth + 2);
+    static_assert(2 <= kFc2Pf && kFc2Pf <= kInfoDepth + 2);
     constexpr bool kFc1Gated = kFc1Prefetch >= 2 && kFc1Prefetch <= kInfoDepth;
-    constexpr bool kFc2Gated = kFc2Prefetch <= kInfoDepth + 1;
+    constexpr bool kFc2Gated = kFc2Pf <= kInfoDepth + 1;
     Ring<kInfoDepth> iring;
-    constexpr uint32_t kHist = std::max({kFc1Prefetch - 1, kFc2Gated ? kFc2Prefetch - 1 : 0u, 1u});
+    constexpr uint32_t kHist = std::max({kFc1Prefetch - 1, kFc2Gated ? kFc2Pf - 1 : 0u, 1u});
     Ring<kInfoDepth> hist[kHist];
     bool has_hist[kHist] = {};
     const auto remember = [&](const Ring<kInfoDepth>& r) {
@@ -1632,8 +1721,8 @@ SGL_DEVICE void moe_kernel_impl(
           continue;
         }
         if constexpr (kFc2Gated) {
-          const auto& h = hist[kFc2Prefetch - 2];
-          if (has_hist[kFc2Prefetch - 2]) ptx::mbar_wait_parity(&smem.info_empty[h.stage], h.phase);
+          const auto& h = hist[kFc2Pf - 2];
+          if (has_hist[kFc2Pf - 2]) ptx::mbar_wait_parity(&smem.info_empty[h.stage], h.phase);
         }
         claim_next = atomicAdd(p.counters + Sh::kClaim2Word + dom, 1u);
         uint32_t v, tile;
@@ -1660,9 +1749,11 @@ SGL_DEVICE void moe_kernel_impl(
         v += v_base;
         tile += kTileDomains ? dom * kFc2ItemsD : 0u;
         const VInfo info{vinfo_tab[v]};
-        while (atomic::ptx::load_acquire_u32(p.counters + v) < kFc1Items)
-          ;
-        MK2_STAMP_ONCE(mk2_s2, 6);
+        if constexpr (!kFc2RunAhead) {  // run-ahead: the producer acquires before the activation box
+          while (atomic::ptx::load_acquire_u32(p.counters + v) < kFc1Items)
+            ;
+          MK2_STAMP_ONCE(mk2_s2, 6);
+        }
         ptx::mbar_wait_parity(&smem.info_empty[iring.stage], iring.phase ^ 1);
         auto& inf = smem.info[iring.stage];
         inf.v = v;
@@ -1800,8 +1891,11 @@ SGL_DEVICE void moe_kernel_impl(
         __syncwarp();
         if (lane_id == 0) {
           uint64_t* bar = &smem.full[ring.stage];
-          ptx::mbar_arrive_expect_tx(bar, (kCkpt ? 1 : 3) * kAtomBytes);
-          ptx::cp_async_bulk_g2s(smem.sfb(ring.stage, 0), sfb_src + st * kAtomBytes, kAtomBytes, bar);
+          // run-ahead: the producer copies the token atom (FC1 output) after its acquire; this warp the weights' atoms
+          ptx::mbar_arrive_expect_tx(bar, (kCkpt ? 1 : 3) * kAtomBytes - (kFc2RunAhead ? kAtomBytes : 0u));
+          if constexpr (!kFc2RunAhead) {
+            ptx::cp_async_bulk_g2s(smem.sfb(ring.stage, 0), sfb_src + st * kAtomBytes, kAtomBytes, bar);
+          }
           if constexpr (!kCkpt) {
 #pragma unroll
             for (uint32_t m = 0; m < 2; ++m) {
