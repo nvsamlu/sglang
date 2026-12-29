@@ -358,11 +358,14 @@ static_assert(
 
 // A CTA's coordinates plus the steps both kernels share: barrier init, Q staging, KV tile loads
 // and the cluster merge. kMode: 0 stock (plain output stores), 1 Lamport output half, 2 = 1 + fuzz skew.
-template <int kHeads, uint32_t kCluster, int kMode = 0>
+// kSkipPadHeads (8-head kernel; campaign l3cmb-1 PADpush): the cluster merge moves only the heads that exist
+// (TP16: 4 of the group's 8), see pushed_heads().
+template <int kHeads, uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false>
 struct CtaContext {
   using Storage = SharedStorage<kHeads, kCluster>;
   static constexpr int kSliceDims = Storage::kSliceDims;
   static constexpr uint32_t kRecvBytes = kCluster * (kHeads * kSliceDims * 4 + kHeads * 2 * 4);
+  static_assert(!kSkipPadHeads || kHeads == 8, "kSkipPadHeads: 8-head kernel only");
 
   const Params& params;
   Storage& smem;
@@ -390,6 +393,27 @@ struct CtaContext {
             (params.keys_b + kTileRowsB - 1) / kTileRowsB);
   }
 
+  // The group heads whose partial O and (max, sum) go out in the cluster merge: all kHeads, or with
+  // kSkipPadHeads the valid heads rounded up to the (max, sum) pair. merge_and_store reads no padding head
+  // (it skips head_begin + head >= valid_heads before any load), so skipping their pushes is bitwise.
+  SGL_DEVICE int pushed_heads() const {
+    if constexpr (kSkipPadHeads) {
+      const int v = params.valid_heads - head_begin;
+      return v >= kHeads ? kHeads : ((v + 1) & ~1);
+    } else {
+      return kHeads;
+    }
+  }
+  // The bytes every rank pushes to this CTA (recv_bar's transaction count).
+  SGL_DEVICE uint32_t recv_bytes() const {
+    if constexpr (kSkipPadHeads) {
+      const uint32_t h = static_cast<uint32_t>(pushed_heads());
+      return kCluster * (h * kSliceDims * 4 + h * 2 * 4);
+    } else {
+      return kRecvBytes;
+    }
+  }
+
   // The query head that group head `head` reads: itself, or (past valid_heads) a real one.
   SGL_DEVICE int q_head(int head) const {
     const int h = head_begin + head;
@@ -414,7 +438,7 @@ struct CtaContext {
       device::ptx::mbar_init(&smem.q_bar, 1);
       for (int buffer = 0; buffer < Storage::kKvBuffers; ++buffer)
         device::ptx::mbar_init(&smem.kv_bar[buffer], kTileRows);
-      device::ptx::mbar_arrive_expect_tx(&smem.recv_bar, kRecvBytes);
+      device::ptx::mbar_arrive_expect_tx(&smem.recv_bar, recv_bytes());
       device::ptx::fence_barrier_init();
     }
     ptx::barrier_cluster_arrive_relaxed();
@@ -577,10 +601,10 @@ struct CtaContext {
 //   P.V  A = V^T, 16 dims x 16 rows;            B = P^T, 16 rows x 8 heads  -> O^T [16 dims][8 heads]
 // so a lane's softmax state is heads 2 lane_in_group and 2 lane_in_group + 1 in both MMAs.
 // The heads are N because 8 heads as M would leave half of every 16-row MMA as padding.
-template <uint32_t kCluster, int kMode = 0>
+template <uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false>
 __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __grid_constant__ Params params) {
   constexpr int kHeads = 8;
-  using Context = CtaContext<kHeads, kCluster, kMode>;
+  using Context = CtaContext<kHeads, kCluster, kMode, kSkipPadHeads>;
   using Storage = typename Context::Storage;
   extern __shared__ __align__(128) uint8_t smem_raw[];
   Storage& smem = *reinterpret_cast<Storage*>(smem_raw);
@@ -783,7 +807,9 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
   // The partial O goes from the P.V registers to the rank owning each dim slice: per head
   // 2t + c, 4 dims of chunk pair j (elements c and c + 2 of out_acc[2j] and out_acc[2j + 1]).
   ptx::barrier_cluster_wait();
-  if (warp < kPvWarps) {
+  // Lanes with lane_in_group t push heads 2t, 2t + 1 (all 8 heads unless kSkipPadHeads).
+  const int pushed = cta.pushed_heads();
+  if (warp < kPvWarps && 2 * lane_in_group < pushed) {
     const uint32_t recv_bar = device::ptx::to_shared(&smem.recv_bar);
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
@@ -809,7 +835,7 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
   }
   __syncthreads();
   // (max, sum) of heads 2t, 2t + 1 go to every rank, from warp 0's lanes with lane_group == 0.
-  if (warp == 0 && lane_group == 0) {
+  if (warp == 0 && lane_group == 0 && 2 * lane_in_group < pushed) {
     const int head_a = 2 * lane_in_group;
     float sum_a = 0.f, sum_b = 0.f;
 #pragma unroll
@@ -1069,16 +1095,19 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
  *         a multiple of it. Fewer CTAs each take more key tiles, and more clusters fit in a wave.
  * \tparam kMode          0 stock (run); 1 Lamport output (run_lamport, 8 heads per group only); 2 = 1 plus a per-CTA
  *         delay before the stores (deadlock fuzz only).
+ * \tparam kSkipPadHeads  8 heads per group only: the cluster merge pushes only the valid heads (TP16's 4 of 8;
+ *         bitwise, the padding heads are never stored). Campaign l3cmb-1 PADpush, opt-in.
  */
-template <uint32_t kHeadsPerGroup, uint32_t kCluster, int kMode = 0>
+template <uint32_t kHeadsPerGroup, uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false>
 struct GlmLoopFp8SparseDecode {
   static_assert(kHeadsPerGroup == 8 || kHeadsPerGroup == 16);
   static_assert(kCluster == 4 || kCluster == 8 || kCluster == 16);
   static_assert(kMode == 0 || (kHeadsPerGroup == 8 && (kMode == 1 || kMode == 2)), "Lamport output: 8-head kernel");
+  static_assert(!kSkipPadHeads || kHeadsPerGroup == 8, "kSkipPadHeads: 8-head kernel only");
   // if constexpr, not ?:, so a module instantiates (and compiles) only its own kernel.
   static constexpr auto pick_kernel() {
     if constexpr (kHeadsPerGroup == 8) {
-      return device::glm_loop_fp8_decode::fp8_sparse_decode_h8_kernel<kCluster, kMode>;
+      return device::glm_loop_fp8_decode::fp8_sparse_decode_h8_kernel<kCluster, kMode, kSkipPadHeads>;
     } else {
       return device::glm_loop_fp8_decode::fp8_sparse_decode_h16_kernel<kCluster>;
     }

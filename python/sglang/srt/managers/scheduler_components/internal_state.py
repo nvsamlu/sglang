@@ -338,6 +338,9 @@ class SchedulerInternalStateController:
             "moemk_pair_route": _UpdateHandler(
                 self._validate_recapture_flag, self._apply_moemk_pair_route
             ),
+            "l3cmb1_padpush": _UpdateHandler(
+                self._validate_recapture_flag, self._apply_l3cmb1_padpush
+            ),
             "push_ar_early_tail": _UpdateHandler(
                 self._validate_recapture_flag, self._apply_push_ar_early_tail
             ),
@@ -1012,7 +1015,7 @@ class SchedulerInternalStateController:
     # ---- engine-4 (v7.6k) runtime keys for boot-time envs (same-server A/Bs; a recipe sets the env instead) ----
 
     def _validate_recapture_flag(self, key: str, value: Any) -> None:
-        """moemk_pair_route / push_ar_early_tail / k2b_aux_split: 0 or 1, idle only, control requests broadcast
+        """moemk_pair_route / push_ar_early_tail / k2b_aux_split / l3cmb1_padpush: 0 or 1, idle only, control requests broadcast
         over the TP group (the switch recaptures graphs, which runs collectives on every rank)."""
         if isinstance(value, bool) or value not in (0, 1):
             raise UpdateRejected(f"{key} must be the integer 0 or 1, got {value!r}.")
@@ -1074,6 +1077,24 @@ class SchedulerInternalStateController:
             f"target decode/verify graphs in {tt:.1f} s; K2b calls while capturing: "
             f"{flashinfer_trtllm.mk2_k2b_engaged_calls}, of which pair route: "
             f"{flashinfer_trtllm.moemk_pair_engaged_calls}"
+        )
+        return None
+
+    def _apply_l3cmb1_padpush(self, key: str, value: Any) -> None:
+        """l3cmb-1 PADpush (SGLANG_L3CMB1_PADPUSH, read per GLM LoopLM fp8 sparse decode call at capture): sets the
+        env, recaptures the draft and target decode graphs and logs the attention calls that took the padding-skip
+        merge while capturing (TP16 only: 4 local heads in an 8-head group). Bitwise."""
+        from sglang.kernels.ops.attention import glm_loop_fp8_sparse_decode as fp8_decode
+
+        before = envs.SGLANG_L3CMB1_PADPUSH.get()
+        envs.SGLANG_L3CMB1_PADPUSH.set(bool(value))
+        self.scheduler.wait_for_launched_forward()
+        fp8_decode.padpush_calls = 0
+        draft_done, td, tt = self._recapture_draft_and_target()
+        logger.info(
+            f"{key}: {int(before)} -> {int(value)}; draft graphs recaptured={draft_done} in {td:.1f} s, "
+            f"target decode/verify graphs in {tt:.1f} s; l3cmb1 padpush attention calls while capturing: "
+            f"{fp8_decode.padpush_calls}"
         )
         return None
 

@@ -1923,6 +1923,11 @@ class Envs:
     # there). Only with SGLANG_MK2_K2B; rows <= 8 keep the stock launch and instance. Read at capture. Default off.
     # The moemk_pair_route set_internal_state key sets it and recaptures the draft and target decode graphs.
     SGLANG_MOEMK_PAIR_ROUTE = EnvInt(0)
+    # l3cmb-1 PADpush (campaign): the GLM LoopLM fp8 sparse decode attention's cluster merge moves only the real
+    # heads when the local heads pad an 8-head group (TP16: 4 of 8), for the stock and the a1-lite Lamport
+    # builds. Bitwise (padding heads are never stored). Read per call at capture (set_internal_state key
+    # l3cmb1_padpush recaptures). Off = stock.
+    SGLANG_L3CMB1_PADPUSH = EnvBool(False)
     # hop-1 (campaign) push AR early tail and K2b router aux split. The C++ launchers read these with getenv at
     # every host launch (launch.cuh push_ar_early_tail, router_k2b.cuh k2b_aux_split; nonzero = on), so a CUDA
     # graph keeps the value of its capture. Declared here so the push_ar_early_tail / k2b_aux_split

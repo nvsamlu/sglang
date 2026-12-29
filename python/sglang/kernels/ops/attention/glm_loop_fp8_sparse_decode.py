@@ -50,8 +50,28 @@ def _toolchain_supported() -> bool:
     ) and jit_cuda_version() >= (13, 0)
 
 
+# Campaign l3cmb-1 PADpush (opt-in: SGLANG_L3CMB1_PADPUSH; set_internal_state key l3cmb1_padpush recaptures): with
+# fewer local heads than the 8-head group (TP16: 4 + 4 padding), the cluster merge pushes and broadcasts only the
+# real heads' partials (kSkipPadHeads; half the DSMEM merge bytes at TP16). Bitwise: the padding heads are never
+# stored. Read at every call, so a graph recapture flips captured launches; padpush_calls counts the calls that took
+# it (engagement, reset by the key).
+padpush_calls = 0
+
+
+def _skip_pad(num_heads: int, heads_per_group: int) -> bool:
+    global padpush_calls
+    if heads_per_group != 8 or num_heads >= heads_per_group:
+        return False
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_L3CMB1_PADPUSH.get():
+        return False
+    padpush_calls += 1
+    return True
+
+
 @cache_once
-def _jit_fp8_sparse_decode_module(heads_per_group: int, cluster: int) -> Module:
+def _jit_fp8_sparse_decode_module(heads_per_group: int, cluster: int, skip_pad: bool = False) -> Module:
     if not _toolchain_supported():
         raise RuntimeError(
             "glm_loop_fp8_sparse_decode needs SM100 / SM103 / SM107 and a CUDA 13.0+ JIT toolchain"
@@ -61,7 +81,8 @@ def _jit_fp8_sparse_decode_module(heads_per_group: int, cluster: int) -> Module:
             f"heads per group must be 8 or 16 and cluster size 4, 8 or 16, got "
             f"{heads_per_group} and {cluster}"
         )
-    args = make_cpp_args(heads_per_group, cluster)
+    # The stock module keeps its template arguments (and JIT cache key); PADpush is a 4th one.
+    args = make_cpp_args(heads_per_group, cluster, 0, True) if skip_pad else make_cpp_args(heads_per_group, cluster)
     return load_jit(
         "glm_loop_fp8_sparse_decode",
         *args,
@@ -72,7 +93,9 @@ def _jit_fp8_sparse_decode_module(heads_per_group: int, cluster: int) -> Module:
 
 
 @cache_once
-def _jit_fp8_sparse_decode_lamport_module(cluster: int, mode: int = 1, cuda_file: str = "") -> Module:
+def _jit_fp8_sparse_decode_lamport_module(
+    cluster: int, mode: int = 1, cuda_file: str = "", skip_pad: bool = False
+) -> Module:
     """The 8-head kernel whose output goes to a Lamport double buffer (campaign a1-lite); mode 2 adds the per-CTA
     store delay of the deadlock fuzz. ``cuda_file`` (absolute path) overrides the in-tree source (benches)."""
     if not _toolchain_supported():
@@ -81,7 +104,7 @@ def _jit_fp8_sparse_decode_lamport_module(cluster: int, mode: int = 1, cuda_file
         )
     if cluster not in (4, 8, 16) or mode not in (1, 2):
         raise RuntimeError(f"Lamport output: cluster 4, 8 or 16 and mode 1 or 2, got {cluster}, {mode}")
-    args = make_cpp_args(8, cluster, mode)
+    args = make_cpp_args(8, cluster, mode, True) if skip_pad else make_cpp_args(8, cluster, mode)
     return load_jit(
         "glm_loop_fp8_sparse_decode_lamport",
         *args,
@@ -164,8 +187,9 @@ def sparse_mla_decode_fp8(
         out = torch.empty(
             (rows, num_heads, _D_LATENT), dtype=torch.bfloat16, device=q.device
         )
+    heads_per_group, cluster = _launch_config(rows=rows, num_heads=num_heads)
     module = _jit_fp8_sparse_decode_module(
-        *_launch_config(rows=rows, num_heads=num_heads)
+        heads_per_group, cluster, _skip_pad(num_heads, heads_per_group)
     )
     module.run(
         q[:, :num_heads, :_D_LATENT],
@@ -217,7 +241,9 @@ def sparse_mla_decode_fp8_lamport(
     hpg, cluster = _launch_config(rows=rows, num_heads=num_heads)
     if hpg != 8:
         raise ValueError(f"Lamport output needs the 8-head kernel, launch config {(hpg, cluster)}")
-    module = _jit_fp8_sparse_decode_lamport_module(cluster, 1 if skew_ns is None else 2, cuda_file)
+    module = _jit_fp8_sparse_decode_lamport_module(
+        cluster, 1 if skew_ns is None else 2, cuda_file, _skip_pad(num_heads, hpg)
+    )
     module.run_lamport(
         q[:, :num_heads, :_D_LATENT],
         q_rope[:, :num_heads],
