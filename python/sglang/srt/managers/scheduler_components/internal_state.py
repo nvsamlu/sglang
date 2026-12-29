@@ -350,6 +350,10 @@ class SchedulerInternalStateController:
             "k2b_aux_split": _UpdateHandler(
                 self._validate_recapture_flag, self._apply_k2b_aux_split
             ),
+            # egranr-1 RSflag: push AR trigger point (bit mask 0..15: 1/2 late, 4/8 early), recaptures.
+            "push_ar_late_trigger": _UpdateHandler(
+                self._validate_push_ar_late_trigger, self._apply_push_ar_late_trigger
+            ),
             "hicache_storage_hit_loss_requeries": _UpdateHandler(
                 self._validate_hit_loss_requeries, self._apply_hit_loss_requeries
             ),
@@ -1135,6 +1139,33 @@ class SchedulerInternalStateController:
             f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} in {td:.1f} s, "
             f"target decode/verify graphs in {tt:.1f} s; K2b launches with the aux split while capturing: "
             f"{fp8_block_decode_moe.k2b_aux_split_launches}"
+        )
+        return None
+
+    def _validate_push_ar_late_trigger(self, key: str, value: Any) -> None:
+        """egranr-1 RSflag (SGLANG_PUSH_AR_LATE_TRIGGER): a bit mask in [0, 15] (late = after the poll: 1 pushing 1-shot
+        push AR kernels, e.g. the MoE-finalize hop1, 2 pre-pushed ones, hop2; early = at entry: 4 / 8 for the same
+        classes), then the recapture switches' checks (idle only, control requests broadcast over the TP group)."""
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 15:
+            raise UpdateRejected(f"{key} must be an integer in [0, 15], got {value!r}.")
+        self._validate_recapture_flag(key, 0)
+
+    def _apply_push_ar_late_trigger(self, key: str, value: Any) -> None:
+        """egranr-1 RSflag push AR late trigger (SGLANG_PUSH_AR_LATE_TRIGGER, read by the C++ launcher at every host
+        launch): the 1-shot TRIGGER_AFTER_PUSH kernels release their dependent grid at the point the mask selects
+        (late: after the poll; early: at kernel entry) instead of after the push. Sets the env in this rank's process, recaptures the draft and target decode graphs and logs the
+        push launches made with the env nonzero while capturing. Bitwise (only the dependent's launch moves)."""
+        from sglang.kernels.ops.communication.fused_all_reduce import push
+
+        before = envs.SGLANG_PUSH_AR_LATE_TRIGGER.get()
+        envs.SGLANG_PUSH_AR_LATE_TRIGGER.set(int(value))
+        self.scheduler.wait_for_launched_forward()
+        push.late_trigger_launches = 0
+        draft_done, td, tt = self._recapture_draft_and_target()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} in {td:.1f} s, "
+            f"target decode/verify graphs in {tt:.1f} s; push AR launches with the late-trigger env nonzero "
+            f"while capturing: {push.late_trigger_launches}"
         )
         return None
 

@@ -1936,6 +1936,14 @@ class Envs:
     # Engagement: push.early_tail_launches / fp8_block_decode_moe.k2b_aux_split_launches (logged by the keys).
     SGLANG_PUSH_AR_EARLY_TAIL = EnvInt(0)
     SGLANG_K2B_AUX_SPLIT = EnvInt(0)
+    # egranr-1 (campaign) RSflag: push AR trigger point, a bit mask read by launch.cuh push_ar_late_trigger at every
+    # host launch, for the 1-shot TRIGGER_AFTER_PUSH kernels (default: the dependent grid is released right after the
+    # push). Late, after the poll: 1 = pushing kernels (e.g. the MoE-finalize hop1), 2 = pre-pushed ones (hop2).
+    # Early, at kernel entry: 4 / 8 for the same classes (wins over late), so the dependent's CTAs (e.g. FrontTc's
+    # pre-wait weight fill) land on SMs the MoE has freed while the hop runs. Bitwise (the dependent's PDL wait is
+    # unchanged; only its launch moves). Default 0. The push_ar_late_trigger set_internal_state key sets it and
+    # recaptures. Engagement: push.late_trigger_launches.
+    SGLANG_PUSH_AR_LATE_TRIGGER = EnvInt(0)
     # Prefill chunk sharing by size class (any schedule policy; length-blind: uncached
     # prefill sizes only). While a prompt is prefilled in chunks, waiting requests with at
     # most this many uncached tokens join each pass ahead of the chunk's next part, in

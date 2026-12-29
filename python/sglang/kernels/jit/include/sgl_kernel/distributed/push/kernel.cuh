@@ -35,6 +35,13 @@ struct PushParams {
   // the epilogue, and the epoch commit right after the push (in the post-push window) or, with kPrePushed, right after
   // the poll (after this rank's producer has read the phase). The grid then ends at the epilogue's stores.
   uint32_t early_tail;
+  // Trigger point (egranr-1 RSflag; SGLANG_PUSH_AR_LATE_TRIGGER, default 0; 1-shot kernels compiled with
+  // kTriggerAfterPush only): 0 = stock, the dependent grid is released right after the push; 1 = late, right after the
+  // poll (before the epilogue), so the dependent's pre-wait work (e.g. a weight fill) does not stream through this
+  // hop's poll; 2 = early, at kernel entry (before the PDL wait), so the dependent's CTAs land on SMs the primary has
+  // already freed. The dependent's PDL wait still waits for this whole grid: bit-identical outputs (only its launch
+  // moves).
+  uint32_t late_trigger;
 };
 
 #define AR_PUSH                                   \
@@ -61,6 +68,10 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
   using Tile = RowTile<kHiddenSize, kClusterSize>;
   __shared__ typename EpilogueT::template Smem<kClusterSize, Tile::kNumWarps> smem;
   smem.init();
+  [[maybe_unused]] const uint32_t trigger_point = p.late_trigger;  // block-uniform (kernel parameter)
+  if constexpr (kTriggerAfterPush) {
+    if (trigger_point == 2u) PDLTriggerSecondary<kUsePDL>();
+  }
 
   const auto row = blockIdx.x;
   const auto col = blockIdx.y * Tile::kNumThreads + threadIdx.x;
@@ -84,7 +95,9 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
     }
   }
 
-  if constexpr (kTriggerAfterPush) PDLTriggerSecondary<kUsePDL>();
+  if constexpr (kTriggerAfterPush) {
+    if (trigger_point == 0u) PDLTriggerSecondary<kUsePDL>();
+  }
   // early tail, not pre-pushed: every thread read the phase at entry, so the CTA counts itself in now, in the window
   // where the poll would only wait for the peers' partials (the phase flips once every CTA has committed)
   const bool early_tail = p.early_tail != 0;  // block-uniform (kernel parameter)
@@ -105,6 +118,9 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
       return poll.wait_reduce(vid);
     }
   }();
+  if constexpr (kTriggerAfterPush) {
+    if (trigger_point == 1u) PDLTriggerSecondary<kUsePDL>();
+  }
 
   const auto reset_slots = [&] {
     if constexpr (kSkipSelfSlot) {

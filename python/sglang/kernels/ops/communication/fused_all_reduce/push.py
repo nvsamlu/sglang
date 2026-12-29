@@ -51,6 +51,9 @@ if TYPE_CHECKING:
 # keeps the value of its capture, so the push_ar_early_tail set_internal_state key resets this, sets the env and
 # recaptures, and logs the count. Python-side only: no kernel source changes.
 early_tail_launches = 0
+# egranr-1 (campaign) RSflag: host launches of any push op made while SGLANG_PUSH_AR_LATE_TRIGGER is nonzero (the
+# 1-shot TRIGGER_AFTER_PUSH kernels act on its bits; others ignore it); reset and logged by push_ar_late_trigger.
+late_trigger_launches = 0
 
 
 def _c_env_on(name: str) -> bool:
@@ -70,6 +73,9 @@ def _module(
     if _c_env_on("SGLANG_PUSH_AR_EARLY_TAIL"):
         global early_tail_launches
         early_tail_launches += 1
+    if _c_env_on("SGLANG_PUSH_AR_LATE_TRIGGER"):
+        global late_trigger_launches
+        late_trigger_launches += 1
     return _load_module(pattern, fn, world_size, hidden_size, cluster_size, *args)
 
 

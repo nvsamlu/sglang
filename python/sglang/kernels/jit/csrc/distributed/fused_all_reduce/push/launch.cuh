@@ -59,6 +59,19 @@ inline uint32_t push_ar_early_tail() {
   return (s != nullptr && *s != '\0' && std::strtol(s, nullptr, 10) != 0) ? 1u : 0u;
 }
 
+// Trigger point of the 1-shot kernels compiled with TRIGGER_AFTER_PUSH (see PushParams::late_trigger; egranr-1
+// RSflag): SGLANG_PUSH_AR_LATE_TRIGGER, a bit mask, default 0. Late (after the poll): bit 1 for kernels that push (MoE
+// finalize hop1, residual-norm ARs), bit 2 for PRE_PUSHED kernels (hop2 after o_proj). Early (at entry): bit 4 /
+// bit 8 for the same two classes; early wins over late. Read at every host launch (a CUDA graph keeps the value of its
+// capture; the push_ar_late_trigger set_internal_state key recaptures). Bit-identical outputs.
+inline uint32_t push_ar_late_trigger(bool pre_pushed) {
+  const char* s = std::getenv("SGLANG_PUSH_AR_LATE_TRIGGER");
+  if (s == nullptr || *s == '\0') return 0u;
+  const long v = std::strtol(s, nullptr, 10);
+  if ((v & (pre_pushed ? 8L : 4L)) != 0) return 2u;
+  return (v & (pre_pushed ? 2L : 1L)) != 0 ? 1u : 0u;
+}
+
 // How an entry compiles its 1-shot kernel: bit flags, or-ed into the `kFlags` template argument.
 enum LaunchFlags : uint32_t {
   EMPTY_FLAG = 0,
@@ -107,6 +120,7 @@ struct PushLauncher {
         .ws = plane.get_workspace<kWorldSize>(nbytes),
         .rank = plane.rank,
         .early_tail = push_ar_early_tail(),
+        .late_trigger = push_ar_late_trigger((kFlags & PRE_PUSHED) != 0),
     };
     const auto grid = dim3(static_cast<uint32_t>(num_tokens), kClusterSize);
     const auto device = shape.get_device();
