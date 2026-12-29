@@ -19,21 +19,25 @@ logger = logging.getLogger(__name__)
 _logged = set()
 
 
+_MODULES = {}
+
+
 def _jit_module(world_size: int):
-    from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
+    mod = _MODULES.get(world_size)
+    if mod is not None:
+        return mod
+    from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit
 
-    @cache_once
-    def build(world: int, pdl: bool):
-        flag = "true" if pdl else "false"
-        return load_jit(
-            "dftd_a2a",
-            flag,
-            f"world{world}",
-            cuda_files=["distributed/dftd_a2a.cuh"],
-            cuda_wrappers=[("run", f"DftdA2A<{flag}>::run<{world}>")],
-        )
-
-    return build(world_size, bool(is_arch_support_pdl()))
+    flag = "true" if is_arch_support_pdl() else "false"
+    mod = load_jit(
+        "dftd_a2a",
+        flag,
+        f"world{world_size}",
+        cuda_files=["distributed/dftd_a2a.cuh"],
+        cuda_wrappers=[("run", f"DftdA2A<{flag}>::run<{world_size}>")],
+    )
+    _MODULES[world_size] = mod
+    return mod
 
 
 def _push_gather(group, shard_width: int):
@@ -51,8 +55,24 @@ def _push_gather(group, shard_width: int):
     return gather if isinstance(gather, NVLinkVocabGather) else None
 
 
+_BROKEN = False
+
+
 def prebuild(group, shard_width: int) -> bool:
-    return _push_gather(group, shard_width) is not None
+    """Request the shard-width lease (before the workspaces are finalized) and build
+    the kernel now, so a build failure turns the A2A bit into NCCL at startup instead
+    of failing a graph capture later."""
+    global _BROKEN
+    if _push_gather(group, shard_width) is None:
+        return False
+    try:
+        _jit_module(group.world_size)
+    except Exception as e:  # noqa: BLE001
+        _BROKEN = True
+        logger.warning(f"dftd A2A: kernel build failed, A2A stays on NCCL: {e!r}")
+        return False
+    logger.info(f"dftd A2A: kernel built for world {group.world_size}")
+    return True
 
 
 def push_row_all_to_all(
@@ -65,7 +85,8 @@ def push_row_all_to_all(
 ) -> Optional[torch.Tensor]:
     world = group.world_size
     if (
-        local_logits.dtype != torch.bfloat16
+        _BROKEN
+        or local_logits.dtype != torch.bfloat16
         or local_logits.dim() != 2
         or local_logits.shape[0] != local_rows * world
         or local_logits.shape[1] % 8 != 0
