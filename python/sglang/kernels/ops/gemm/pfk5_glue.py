@@ -34,19 +34,29 @@ import triton.language as tl
 # 1/448 as the fp32 constant `1.0f / 448.0f` of the stock CUDA kernel.
 _INV448_F32 = struct.unpack("<f", struct.pack("<f", 1.0 / 448.0))[0]
 
-_MASK = int(os.environ.get("SGLANG_PFK5_GLUE", "0") or 0)
+# SGLANG_PFK5_GLUE / set_internal_state pfk5_glue value: bits 0-1 enable R1 / R2; bits 4-7 = SMs left free by the
+# persistent kernels, in units of 8 (room for kernels of other streams, e.g. CP all-gathers, to start alongside).
+_VALUE = int(os.environ.get("SGLANG_PFK5_GLUE", "0") or 0)
 # Python-side call counts (captured graphs count once per capture, eager calls once per call).
 CALLS: Counter = Counter()
 
 
 def glue_mask() -> int:
-    return _MASK
+    return _VALUE & 3
+
+
+def sm_margin() -> int:
+    return 8 * ((_VALUE >> 4) & 15)
 
 
 def set_glue_mask(value: int) -> int:
-    global _MASK
-    before, _MASK = _MASK, int(value)
+    global _VALUE
+    before, _VALUE = _VALUE, int(value)
     return before
+
+
+def _progs(tiles: int, device) -> int:
+    return max(1, min(tiles, _num_sms(device) - sm_margin()))
 
 
 def _tma_ok(t: torch.Tensor) -> bool:
@@ -452,7 +462,7 @@ def wuk_born_q_fp8_tma(
     else:
         r_desc = or_desc = o_desc
     tiles = h * triton.cdiv(t, bm) * (n // bn)
-    progs = min(tiles, _num_sms(q_nope.device)) if persistent else tiles
+    progs = _progs(tiles, q_nope.device) if persistent else tiles
     _wuk_tma_kernel[(progs,)](
         a_desc, b_desc, o_desc, r_desc, or_desc, out, q_rope, t, h,
         out.stride(0), out.stride(1), q_rope.stride(0), q_rope.stride(1),
@@ -561,7 +571,7 @@ def wuv_bmm_mxfp8_tma(
     obn = bn // 2 if subtile else bn
     o_desc = TensorDescriptor(out, [t, ncols], [ncols, 1], [bm, obn])
     tiles = h * triton.cdiv(t, bm) * (n // bn)
-    progs = min(tiles, _num_sms(attn.device)) if persistent else tiles
+    progs = _progs(tiles, attn.device) if persistent else tiles
     _wuv_tma_kernel[(progs,)](
         a_desc, b_desc, o_desc, scales.view(torch.int32), t, h,
         K=k, N=n, BM=bm, BN=bn, BK=bk, NUM_PROGS=progs, WS=ws, SUBTILE=subtile, INV448=_INV448_F32,

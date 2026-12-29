@@ -80,7 +80,11 @@ class SchedulerInternalStateController:
     def _add_pfk5_glue(self, state: Dict[str, Any]) -> None:
         from sglang.kernels.ops.gemm import pfk5_glue
 
-        state["pfk5_glue"] = {"mask": pfk5_glue.glue_mask(), "calls": dict(pfk5_glue.CALLS)}
+        state["pfk5_glue"] = {
+            "mask": pfk5_glue.glue_mask(),
+            "sm_margin": pfk5_glue.sm_margin(),
+            "calls": dict(pfk5_glue.CALLS),
+        }
 
     def _add_topology(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
@@ -686,11 +690,15 @@ class SchedulerInternalStateController:
         return None
 
     def _validate_pfk5_glue(self, key: str, value: Any) -> None:
-        """pfk-5 measurement switch for paired same-server A/Bs: sets the SGLANG_PFK5_GLUE mask
-        (0..3; 1: R1 born-fp8 CP prefill query, 2: R2 W_UV + MXFP8 o_proj input), then releases
-        and recaptures the target's prefill CUDA graphs, where the gates decide. Idle only."""
-        if isinstance(value, bool) or value not in (0, 1, 2, 3):
-            raise UpdateRejected(f"{key} must be the integer 0, 1, 2 or 3, got {value!r}.")
+        """pfk-5 measurement switch for paired same-server A/Bs: sets the SGLANG_PFK5_GLUE value
+        (bit 0: R1 born-fp8 CP prefill query, bit 1: R2 W_UV + MXFP8 o_proj input, bits 4-7: SMs
+        the persistent kernels leave free, / 8), then releases and recaptures the target's prefill
+        CUDA graphs, where the gates decide. Idle only."""
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 256:
+            raise UpdateRejected(
+                f"{key} must be an integer in [0, 256) (bits 0-1: R1/R2, bits 4-7: free SMs / 8), "
+                f"got {value!r}."
+            )
         if not self.scheduler.is_fully_idle():
             raise UpdateRejected(
                 f"Updating {key} is rejected while requests are in flight; retry "
