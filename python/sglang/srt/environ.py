@@ -2106,6 +2106,11 @@ class Envs:
     # Chunk size for the rebalance expert-weight P2P exchange; set
     # >= num_physical_experts to submit a single batch_isend_irecv.
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvInt(32)
+    # eplb-1: non-blocking placement transitions (copy-engine pushes into a peer inbox, per-layer swap at a step
+    # boundary; eplb/nonblocking.py). Needs --enable-eplb with 0 redundant experts; refuses (stock stays) otherwise.
+    SGLANG_EPLB_NONBLOCKING = EnvBool(False)
+    # Rank 0 appends one JSON line per finished non-blocking transition here (empty: log only).
+    SGLANG_EPLB_NONBLOCKING_STATS = EnvStr("")
     # Reshuffle experts in the elastic scale finalizer, not the next EPLB tick.
     SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE = EnvBool(True)
 

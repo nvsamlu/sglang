@@ -981,6 +981,9 @@ class ModelRunner:
             ),
         )
         allocate_mega_moe_buffers(self.model)
+        if self.eplb_manager is not None:
+            # eplb-1: SGLANG_EPLB_NONBLOCKING inbox + peer maps, before the KV cache is sized.
+            self.eplb_manager.maybe_init_nonblocking()
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -2410,7 +2413,7 @@ class ModelRunner:
 
         # should_advance_eplb_counter is always True on non-hip platform
         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
-            self.eplb_manager.on_forward_pass_end()
+            self.eplb_manager.on_forward_pass_end(forward_batch)
 
         if dumper.may_enable:
             dumper.step()

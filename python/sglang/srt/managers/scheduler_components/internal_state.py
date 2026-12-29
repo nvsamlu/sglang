@@ -348,6 +348,9 @@ class SchedulerInternalStateController:
             "dftd_eplb_place": _UpdateHandler(
                 self._validate_dftd_eplb_place, self._apply_dftd_eplb_place
             ),
+            "eplb_nb_place": _UpdateHandler(
+                self._validate_eplb_nb_place, self._apply_eplb_nb_place
+            ),
             "dg_mega_moe_wide_tile": _UpdateHandler(
                 self._validate_dg_mega_moe_wide_tile,
                 self._apply_dg_mega_moe_wide_tile,
@@ -1144,6 +1147,31 @@ class SchedulerInternalStateController:
             f"{key}: {before} -> {int(value)}; DeepGEMM decode BLOCK_M now {probe}; "
             f"graphs recaptured in {time.perf_counter() - t0:.1f} s"
         )
+        return None
+
+    # eplb-1 non-blocking EPLB switch (SGLANG_EPLB_NONBLOCKING=1; same-server A/Bs and tests, never in a recipe).
+    def _validate_eplb_nb_place(self, key: str, value: Any) -> None:
+        """Queue a non-blocking placement transition; it starts at the next forward pass on every rank and moves
+        one MoE layer every ~2 passes while requests keep decoding. 0: trivial placement; 1: the engine's own
+        placement from its live recorder window; 2: re-install the last recorder placement; >= 100: a seeded
+        random permutation (exactness tests)."""
+        if isinstance(value, bool) or not isinstance(value, int) or not (value in (0, 1, 2) or value >= 100):
+            raise UpdateRejected(f"{key} must be 0, 1, 2 or an int >= 100, got {value!r}.")
+        mgr = self.scheduler.tp_worker.model_runner.eplb_manager
+        if mgr is None or mgr.nonblocking is None:
+            raise UpdateRejected(f"{key} needs --enable-eplb and SGLANG_EPLB_NONBLOCKING=1.")
+        from sglang.srt.runtime_context import is_control_broadcast_local
+
+        if is_control_broadcast_local():
+            raise UpdateRejected(
+                f"Updating {key} needs control requests broadcast over the TP group; "
+                "start without --enable-dp-attention-local-control-broadcast."
+            )
+
+    def _apply_eplb_nb_place(self, key: str, value: Any) -> None:
+        mgr = self.scheduler.tp_worker.model_runner.eplb_manager
+        mgr.request_nonblocking(int(value))
+        logger.info(f"{key}: queued non-blocking transition {int(value)}")
         return None
 
     def _validate_dftd_eplb_place(self, key: str, value: Any) -> None:

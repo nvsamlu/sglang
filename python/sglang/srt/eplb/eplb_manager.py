@@ -81,8 +81,38 @@ class EPLBManager:
         )
 
         self._main_generator = self._entrypoint()
+        # eplb-1: SGLANG_EPLB_NONBLOCKING (default off) set up by maybe_init_nonblocking after the model is built.
+        self._nonblocking = None
 
-    def on_forward_pass_end(self):
+    def maybe_init_nonblocking(self):
+        """Set up non-blocking transitions (SGLANG_EPLB_NONBLOCKING=1) once the MoE weights are final and before
+        the KV cache is sized (the inbox is device memory). Collective over the EP group."""
+        if not envs.SGLANG_EPLB_NONBLOCKING.get() or self._nonblocking is not None:
+            return
+        from sglang.srt.eplb.nonblocking import EngineNonBlockingEPLB
+
+        self._nonblocking = EngineNonBlockingEPLB.create(
+            model=self._get_model(),
+            model_config=self._model_config,
+            owner_of_shared_layer=self._owner_of_shared_layer,
+        )
+
+    @property
+    def nonblocking(self):
+        return self._nonblocking
+
+    def request_nonblocking(self, value: int):
+        """Queue a non-blocking transition (0 trivial, 1 from the live recorder, 2 the saved recorder placement,
+        >= 100 a seeded permutation). Must be called at the same pass on every EP rank."""
+        if self._nonblocking is None:
+            raise RuntimeError("non-blocking EPLB is not active (SGLANG_EPLB_NONBLOCKING=1 and --enable-eplb)")
+        self._nonblocking.request(value)
+
+    def on_forward_pass_end(self, forward_batch=None):
+        if self._nonblocking is not None:
+            # a pass with prefill tokens on any DP rank (globally synced flag) is tagged, so stall stats can tell
+            # prefill steps from transition costs
+            self._nonblocking.on_pass(extend=bool(getattr(forward_batch, "is_extend_in_batch", False)))
         next(self._main_generator)
 
     def reset_generator(self):
@@ -104,6 +134,10 @@ class EPLBManager:
             for _ in range(self._rebalance_num_iterations):
                 yield
 
+            if self._nonblocking is not None:
+                if self._rebalance_disabled_reason is None and not self._nonblocking.busy:
+                    self._nonblocking.request(1)
+                continue
             yield from self.rebalance()
 
     def rebalance(self):
