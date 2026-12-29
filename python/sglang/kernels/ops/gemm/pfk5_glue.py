@@ -34,7 +34,8 @@ import triton.language as tl
 # 1/448 as the fp32 constant `1.0f / 448.0f` of the stock CUDA kernel.
 _INV448_F32 = struct.unpack("<f", struct.pack("<f", 1.0 / 448.0))[0]
 
-# SGLANG_PFK5_GLUE / set_internal_state pfk5_glue value: bits 0-1 enable R1 / R2; bits 4-7 = SMs left free by the
+# SGLANG_PFK5_GLUE / set_internal_state pfk5_glue value: bits 0-1 enable R1 / R2, bit 2 the multi-row Hadamard
+# launch (kernels/ops/quantization/hadamard.py, the DSA indexer's q / k rotation); bits 4-7 = SMs left free by the
 # persistent kernels, in units of 8 (room for kernels of other streams, e.g. CP all-gathers, to start alongside).
 _VALUE = int(os.environ.get("SGLANG_PFK5_GLUE", "0") or 0)
 # Python-side call counts (captured graphs count once per capture, eager calls once per call).
@@ -43,6 +44,11 @@ CALLS: Counter = Counter()
 
 def glue_mask() -> int:
     return _VALUE & 3
+
+
+def glue_value() -> int:
+    """The whole value: bits 0-1 R1/R2, bit 2 multi-row Hadamard launch, bits 4-7 free SMs / 8."""
+    return _VALUE
 
 
 def sm_margin() -> int:

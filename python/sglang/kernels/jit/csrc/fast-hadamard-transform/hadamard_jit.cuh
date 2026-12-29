@@ -175,6 +175,51 @@ __global__ __launch_bounds__(Ktraits::kNThreads) void fast_hadamard_transform_ke
   store_output<kNChunks, kNElts, input_t>(out, x_vals, params.dim, params.scale);
 }
 
+// pfk-5: kRows rows per CTA for the sub-warp power-of-two sizes of 16-bit rows (dim <= 256: kNThreads <= 32
+// lanes per row, one chunk). The stock launch runs one row per CTA of kNThreads (16 threads for dim 128), which
+// caps an SM at 32 such CTAs. Each row's math is the stock kernel's: the same per-thread loads and butterflies,
+// then the xor shuffles among the row's kNThreads lanes (lane = threadIdx.x % kNThreads, as in
+// hadamard_mult_warp), the same scale multiply and float -> 16-bit conversion on store: bitwise identical.
+template <typename Ktraits, int kRows>
+__global__ __launch_bounds__(Ktraits::kNThreads* kRows) void fast_hadamard_transform_rows_kernel(
+    HadamardParamsBase params) {
+  constexpr int kNThreads = Ktraits::kNThreads;
+  constexpr int kNElts = Ktraits::kNElts;
+  static_assert(Ktraits::kNChunks == 1 && kNThreads <= 32 && 32 % kNThreads == 0);
+  static_assert((kNThreads * kRows) % 32 == 0 || kNThreads * kRows < 32);
+  using input_t = typename Ktraits::input_t;
+  using vec_t = typename Ktraits::vec_t;
+  constexpr int kLogNElts = cilog2(kNElts);
+  constexpr int kLogWarpSize = cilog2(kNThreads);
+
+  const int tid = static_cast<int>(threadIdx.x) % kNThreads;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * kRows + static_cast<int>(threadIdx.x) / kNThreads;
+  // Rows past the batch still run the butterflies (every lane joins the shuffles) but neither load nor store.
+  const bool live = row < params.batch && tid * kNElts < params.dim;
+  const input_t* x = reinterpret_cast<const input_t*>(params.x_ptr) + (live ? row * params.x_batch_stride : 0);
+  input_t* out = reinterpret_cast<input_t*>(params.out_ptr) + (live ? row * params.out_batch_stride : 0);
+
+  input_t x_load[1][kNElts] = {0};
+  if (live) {
+    reinterpret_cast<vec_t*>(x_load)[0] = reinterpret_cast<const vec_t*>(x)[tid];
+  }
+  float x_vals[1][kNElts];
+#pragma unroll
+  for (int i = 0; i < kNElts; ++i) {
+    x_vals[0][i] = float(x_load[0][i]);
+  }
+  hadamard_mult_thread<kLogNElts, 1>(x_vals);
+  hadamard_mult_warp<kLogWarpSize, 0, 1, kNElts>(x_vals);
+  input_t out_store[1][kNElts];
+#pragma unroll
+  for (int i = 0; i < kNElts; ++i) {
+    out_store[0][i] = x_vals[0][i] * params.scale;
+  }
+  if (live) {
+    reinterpret_cast<vec_t*>(out)[tid] = reinterpret_cast<const vec_t*>(out_store)[0];
+  }
+}
+
 // Upstream's launch shapes as compile-time tables.
 // Threads per row of the power-of-two sizes, indexed by kLogN (3..15).
 inline constexpr int kPow2NumThreads[] = {0, 0, 0, 1, 2, 4, 8, 16, 32, 32, 128, 256, 256, 256, 256, 256};
@@ -195,7 +240,7 @@ constexpr auto find_mn_config(int multiple) -> std::tuple<int, int, int> {
 
 // One module per (multiple, log_N, dtype), chosen in kernels/ops/quantization/hadamard.py:
 // a row of dim elements is transformed as kMultiple x 2^kLogN, dim <= kMultiple << kLogN.
-template <int kMultiple, int kLogN, typename DType>
+template <int kMultiple, int kLogN, typename DType, int kRows = 1>
 struct HadamardKernel {
   static constexpr bool kPow2 = kMultiple == 1;
   static constexpr auto kMN = find_mn_config(kMultiple);
@@ -210,6 +255,10 @@ struct HadamardKernel {
       FastHadamardKernelTraits<kNumThreads, kLogN, DType>,
       FastHadamardMNKernelTraits<kNumThreads, kLogN, kMultiple, std::get<1>(kMN), std::get<2>(kMN), DType>>;
   static constexpr auto kernel = fast_hadamard_transform_kernel<Ktraits>;
+  // pfk-5 multi-row launch (kRows > 1): only where one row is one chunk of at most a warp.
+  static constexpr bool kMultiRow = kRows > 1;
+  static_assert(!kMultiRow || (kPow2 && sizeof(DType) == 2 && kNumThreads <= 32 && Ktraits::kNChunks == 1));
+  static constexpr auto rows_kernel = fast_hadamard_transform_rows_kernel<Ktraits, (kRows > 1 ? kRows : 1)>;
   // Row granularity; the Python side pads to it (pad_multiple in hadamard.py).
   static constexpr int64_t kDimAlign = kPow2 ? 8 : 4 * kMultiple;
 
@@ -250,7 +299,14 @@ struct HadamardKernel {
         .x_ptr = const_cast<void*>(x.data_ptr()),
         .out_ptr = const_cast<void*>(out.data_ptr()),
     };
-    LaunchKernel(static_cast<uint32_t>(batch), kNumThreads, device.unwrap(), Ktraits::kSmemSize)(kernel, params);
+    if constexpr (kMultiRow) {
+      const auto grid = static_cast<uint32_t>((batch + kRows - 1) / kRows);
+      if (grid > 0) {
+        LaunchKernel(grid, kNumThreads * kRows, device.unwrap(), 0)(rows_kernel, params);
+      }
+    } else {
+      LaunchKernel(static_cast<uint32_t>(batch), kNumThreads, device.unwrap(), Ktraits::kSmemSize)(kernel, params);
+    }
   }
 };
 
