@@ -1813,6 +1813,8 @@ class Envs:
     # CuTe-DSL MXFP8 o_proj: W_UV + MXFP8 + o_proj as one persistent kernel (sgl-nvidia-mega persist/dep_back) in
     # place of bf16_bmm_small_m_mxfp8 (or bmm + quantize) -> split-K GEMM; served weights read in place; bit-identical
     # at <= 8 rows. kernel_plugins/nvidia/depmk_back_binding.py; the depmk_back set_internal_state key recaptures.
+    # depmk-2 DepBack-wide (DBW, bits 2+): 78 = 2 + wide 17-128 rows + early trigger, no L2 prefetch (a2 WIN; Q2 at
+    # > 32 rows: split-K 2 o_proj vs FlashInfer's tactic); 590 = 78 + wide only to 64 rows. Never 14 (prefetch loses).
     SGLANG_DEPMK_BACK = EnvInt(0)
     # engine-2 (campaign) v7.6g: EAGLE draft decode / extend graphs carry num_token_non_padded under
     # attention TP 1 + EP, so their padded rows (an idle DP rank: all rows) route to no expert in the

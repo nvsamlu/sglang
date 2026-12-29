@@ -724,11 +724,16 @@ class SchedulerInternalStateController:
     def _validate_depmk_back(self, key: str, value: Any) -> None:
         """depmk-1 measurement switch for paired same-server A/Bs: sets SGLANG_DEPMK_BACK (0 stock, 1 the
         DEP back pair = W_UV + MXFP8 + o_proj in one persistent kernel, 2 the pair + the h64 attention's PDL
-        trigger at entry), then recaptures the target's decode / verify CUDA graphs. Draft graphs stay as booted.
-        Idle only; needs control requests broadcast over the TP group (the recapture runs collectives on every
-        rank)."""
-        if isinstance(value, bool) or value not in (0, 1, 2):
-            raise UpdateRejected(f"{key} must be the integer 0, 1 or 2, got {value!r}.")
+        trigger at entry; + 4: depmk-2's DepBack-wide at 17-128 rows; + 8 with 4: its attention trigger at entry + L2
+        prefetch; + 16 / 32 with 4: the o_proj kernel DBW-O2 2x4 / 3x8; + 64 / 128 / 192 with 8: that prefetch off / a
+        quarter / an eighth; + 512 with 4: wide only to 64 rows), then recaptures the target's decode / verify
+        CUDA graphs. Draft graphs stay as booted. Idle only; needs control requests broadcast over the TP group (the
+        recapture runs collectives on every rank)."""
+        ok_vals = (0, 1, 2) + tuple(b + w for w in (4, 12, 20, 28, 36, 44) for b in (0, 1, 2)) + tuple(
+            b + w + p for p in (64, 128, 192) for w in (12, 28, 44) for b in (0, 1, 2))
+        ok_vals += tuple(v + 512 for v in ok_vals if v & 4)
+        if isinstance(value, bool) or value not in ok_vals:
+            raise UpdateRejected(f"{key} must be one of {ok_vals}, got {value!r}.")
         from sglang.srt.runtime_context import is_control_broadcast_local
 
         if is_control_broadcast_local():
@@ -751,12 +756,13 @@ class SchedulerInternalStateController:
         envs.SGLANG_DEPMK_BACK.set(int(value))
         self.scheduler.wait_for_launched_forward()
         depmk_back_binding.engaged_calls = 0
+        depmk_back_binding.wide_calls = 0
         t0 = time.perf_counter()
         self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
         logger.info(
             f"{key}: {before} -> {int(value)}; target decode/verify graphs recaptured in "
             f"{time.perf_counter() - t0:.1f} s; DEP back calls while capturing: "
-            f"{depmk_back_binding.engaged_calls}"
+            f"{depmk_back_binding.engaged_calls}, wide {depmk_back_binding.wide_calls}"
         )
         return None
 
