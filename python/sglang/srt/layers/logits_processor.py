@@ -1657,7 +1657,10 @@ class LogitsProcessor(nn.Module):
             and not self.final_logit_softcapping
             and self.verify_lm_head is None
             and not self._keeps_lm_head_dtype(logits_metadata)
-            and not logits_metadata.forward_mode.is_target_verify()
+            and (
+                not logits_metadata.forward_mode.is_target_verify()
+                or (dftd_flags.on(dftd_flags.VERIFY) and not self.sharded_verify)
+            )
             and hidden_states.dim() == 2
             and hidden_states.is_cuda
             and get_parallel().attn_cp_size == 1
@@ -1710,10 +1713,7 @@ class LogitsProcessor(nn.Module):
             return None
         group = get_parallel().tp_group
         local = hidden_states.contiguous()
-        gather = vocab_gather_for(
-            group, local_width=local.shape[1], dtype=local.dtype, slot_rows=0
-        )
-        gathered = gather.gather_stacked(local)
+        gathered = _dftd_hidden_gather(group, local)
         with get_forward().scoped(lora_batch_layout=LoRABatchLayout.TP_GLOBAL):
             shard_logits = self._compute_lm_head(gathered, lm_head, embedding_bias)
         apply_logit_scale(shard_logits, self.logit_scale)
@@ -2776,6 +2776,58 @@ def prebuild_lm_head_vp_gathers(model: nn.Module, *, dtype: torch.dtype) -> None
             module.prebuild_lm_head_vp_gather(heads[0], dtype=dtype)
 
 
+# dftd: multimem (NVLS) all-gather of the hidden rows per group, for groups without
+# a push plane (world > 16, e.g. DEP32) or when MMAG forces it; None = not built.
+_DFTD_MMAG: dict = {}
+
+
+def _dftd_mmag_rows() -> int:
+    import os
+
+    return max(1, int(os.environ.get("SGLANG_DFTD_MMAG_ROWS", "64")))
+
+
+def _dftd_hidden_gather(group, local: torch.Tensor) -> torch.Tensor:
+    """``[rows, H]`` per rank -> ``[world * rows, H]`` rank-major (every rank the same
+    rows). Push all-gather on the group's NVLink plane (world <= 16), else the multimem
+    all-gather built by prebuild_dftd_gathers, else NCCL."""
+    from sglang.srt.utils import dftd_flags
+
+    rows, width = local.shape
+    world = group.world_size
+    mm = _DFTD_MMAG.get(group.unique_name)
+    if mm is not None and (world > 16 or dftd_flags.on(dftd_flags.MMAG)):
+        flat = local.contiguous().view(1, rows * width)
+        # guarded inside: kernel when it fits, else NCCL all_gather(dim=-1); both give
+        # [1, world * rows * H] rank-major
+        return mm(flat).view(world * rows, width)
+    gather = vocab_gather_for(
+        group, local_width=width, dtype=local.dtype, slot_rows=0
+    )
+    return gather.gather_stacked(local)
+
+
+def _dftd_prebuild_mmag(group, width: int, dtype: torch.dtype) -> bool:
+    """Collective (every rank, same order, before graph capture)."""
+    import os
+
+    if group.unique_name in _DFTD_MMAG or dtype != torch.bfloat16:
+        return _DFTD_MMAG.get(group.unique_name) is not None
+    want = group.world_size > 16 or os.environ.get("SGLANG_DFTD_PREBUILD", "0") == "1"
+    if not want or group.world_size <= 1:
+        _DFTD_MMAG[group.unique_name] = None
+        return False
+    mm = triton_symm_mem_ag.MultimemAllGatherer(max_tokens=1)
+    rows = _dftd_mmag_rows()
+    ok = mm.prebuild(hidden_size=rows * width, dtype=dtype)
+    _DFTD_MMAG[group.unique_name] = mm if ok else None
+    logger.info(
+        f"dftd: multimem hidden all-gather on {group.unique_name} (world "
+        f"{group.world_size}, up to {rows} rows x {width}): {'built' if ok else 'off'}"
+    )
+    return ok
+
+
 def prebuild_dftd_gathers(model: nn.Module, *, dtype: torch.dtype) -> int:
     """dftd LMHEAD: build the hidden-row push gather of every DP-attention TP-a2a
     LogitsProcessor before the workspaces are finalized (collective, every rank in
@@ -2805,6 +2857,8 @@ def prebuild_dftd_gathers(model: nn.Module, *, dtype: torch.dtype) -> int:
             group = get_parallel().tp_group
             vocab_gather_for(group, local_width=width, dtype=dtype, slot_rows=0)
             built += 1
+            if _dftd_prebuild_mmag(group, width, dtype):
+                built += 1
             # dftd A2A: the logits all-to-all rides the same push plane; its lease
             # is keyed by the vocab shard width (BF16 logits).
             shard = int(heads[0].num_embeddings_per_partition)

@@ -19,6 +19,11 @@ noted.
      elements whose bits differ, the elements whose values differ (-0.0 == +0.0),
      and the largest absolute difference. ``selftest_report`` reads and resets them;
      the ``dftd`` set_internal_state handler logs it on every switch.
+ 16  MMAG: with LMHEAD, gather the hidden rows with the multimem (NVLS) all-gather
+     (triton_symm_mem_ag) even where the group has a push plane (world <= 16); above
+     16 ranks (no push plane, e.g. DEP32) LMHEAD uses it whenever it was built.
+ 32  VERIFY: the LMHEAD path also for the target's verify LM head (not sharded
+     verify).
 """
 
 from __future__ import annotations
@@ -29,6 +34,8 @@ GLUE = 1
 LMHEAD = 2
 A2A = 4
 SELFTEST = 8
+MMAG = 16
+VERIFY = 32
 
 
 def _parse(value) -> int:
