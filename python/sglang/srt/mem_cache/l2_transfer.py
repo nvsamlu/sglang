@@ -481,6 +481,8 @@ class L2TransferEngine:
                     if on_layer_done is not None:
                         on_layer_done(layer_id)
                 stream.wait_stream(self.h2d_local_stream)
+                if pull is not None and pull.check_enabled:
+                    pull.check(stream)
                 self._record_stream(raw_transfers + transfers, self.h2d_local_stream)
             else:
                 for layer_id in range(transfer_layer_id_max):

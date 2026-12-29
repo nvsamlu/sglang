@@ -21,6 +21,7 @@ namespace device::mla_dedup_pull {
 
 inline constexpr uint32_t kThreads = 512;
 inline constexpr uint32_t kMaxDescs = 3;
+inline constexpr uint32_t kUnroll = 8;
 
 struct Desc {
   uint8_t* dst;            // local pool layer base
@@ -74,7 +75,17 @@ __global__ void __launch_bounds__(kThreads) pull_kernel(const __grid_constant__ 
       di = __shfl_sync(0xffffffffu, di, 0);
       const uint4* s = reinterpret_cast<const uint4*>(d.src + static_cast<uint64_t>(si) * d.row_bytes);
       uint4* t = reinterpret_cast<uint4*>(d.dst + static_cast<uint64_t>(di) * d.row_bytes);
-      for (uint64_t v = lane; v < vecs; v += 32) {
+      // kUnroll independent 16 B loads per lane in flight before their stores: a plain load->store loop keeps one
+      // NVLink round trip in flight per lane (the store may alias the next load), which capped the pull at ~110 GB/s.
+      uint64_t v = lane;
+      for (; v + 32u * (kUnroll - 1) < vecs; v += 32u * kUnroll) {
+        uint4 buf[kUnroll];
+#pragma unroll
+        for (uint32_t u = 0; u < kUnroll; ++u) buf[u] = __ldcg(s + v + 32u * u);
+#pragma unroll
+        for (uint32_t u = 0; u < kUnroll; ++u) t[v + 32u * u] = buf[u];
+      }
+      for (; v < vecs; v += 32) {
         t[v] = __ldcg(s + v);
       }
     }

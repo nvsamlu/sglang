@@ -91,6 +91,8 @@ class MlaDedupPull:
         self._mod = None
         self._cur = (None, None)
         self._wait = _cu_wait_value32() if envs.SGLANG_MLA_DEDUP_PULL_STREAM_WAIT.get() else None
+        self.check_enabled = envs.SGLANG_MLA_DEDUP_PULL_CHECK.get()
+        self.bufs: dict = {}
 
     # ------------------------------------------------------------------ build
     def _buffers(self) -> dict:
@@ -143,6 +145,7 @@ class MlaDedupPull:
                 exports[key] = _ipc_export(self.rt, t)
             for key, t in (("flags", self.flags), ("ring", self.ring), ("pring", self.pring)):
                 exports[key] = _ipc_export(self.rt, t)
+            self.bufs = bufs
             local_ptrs = {key: int(t.data_ptr()) for key, t in bufs.items()}
             local_ptrs.update(flags=self.flags.data_ptr(), ring=self.ring.data_ptr(), pring=self.pring.data_ptr())
             payload = (exports, local_ptrs)
@@ -303,6 +306,37 @@ class MlaDedupPull:
             rows = max(d[5] for d in batch)
             blocks = max(1, min(self.ctas, (rows + 15) // 16))
             self._mod.pull(self.flags, len(batch), epoch, blocks, *flat)
+
+    def check(self, stream) -> None:
+        """Debug (SGLANG_MLA_DEDUP_PULL_CHECK=1), after a whole load: log an order-sensitive digest of this rank's pool
+        rows for the loaded tokens, per buffer kind. The owner wrote its layers by H2D, the others by pull; every rank
+        holds the same rows, so all ranks must log identical digests for an epoch (compare the log lines offline)."""
+        indices, page_idx = self._cur
+        page = max(1, getattr(self.b.device_pool, "page_size", 1))
+        kv_by_page = page > 1 and page_idx is not None
+        stream.synchronize()
+        kinds: dict = {}
+        with torch.cuda.stream(stream):
+            for n, (key, t) in enumerate(sorted(self.bufs.items(), key=lambda kv: (kv[0][0], kv[0][1]))):
+                rb = self.row_bytes[key]
+                if key[0] in ("kv", "dkv"):
+                    idx, rb = (page_idx, rb * page) if kv_by_page else (indices, rb)
+                else:
+                    idx = page_idx
+                if idx is None or idx.numel() == 0:
+                    continue
+                flat = t.view(-1).view(torch.uint8)
+                nrows = flat.numel() // rb
+                m = flat[: nrows * rb].view(nrows, rb).view(torch.int32)
+                rs = m.index_select(0, idx.to(m.device)).to(torch.int64).sum(dim=1) % 1000003
+                pos = torch.arange(1, rs.numel() + 1, device=rs.device, dtype=torch.int64)
+                dg = int((rs * pos).sum().item()) % 2305843009213693951
+                acc = kinds.get(key[0], 0)
+                kinds[key[0]] = (acc * 1000003 + dg + n) % 2305843009213693951
+        logger.info(
+            "MLA dedup pull check epoch=%d rank=%d rows=%d %s",
+            self.epoch, self.rank, indices.numel(), " ".join(f"{k}={v:016x}" for k, v in sorted(kinds.items())),
+        )
 
     def destroy(self) -> None:
         for base in self._opened.values():

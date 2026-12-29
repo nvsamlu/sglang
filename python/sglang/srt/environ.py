@@ -1104,6 +1104,7 @@ class Envs:
     SGLANG_MLA_DEDUP_PULL_CTAS = EnvInt(32)
     # Wait for the owner's flag in the stream front end (cuStreamWaitValue32) instead of spinning SMs.
     SGLANG_MLA_DEDUP_PULL_STREAM_WAIT = EnvBool(True)
+    SGLANG_MLA_DEDUP_PULL_CHECK = EnvBool(False)
     # Fail fast instead of falling back to NCCL if SGLANG_MLA_DEDUP_P2P_CE=1
     # cannot initialize the P2P Copy Engine transport.
     SGLANG_MLA_DEDUP_P2P_CE_STRICT = EnvBool(False)
