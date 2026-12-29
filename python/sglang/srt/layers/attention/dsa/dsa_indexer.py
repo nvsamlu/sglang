@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import time
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -151,6 +152,74 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 
 FLASHINDEXER_TOPK_HEADS = 8
+
+_EXACT_FUSED_TOPK_PREWARMED: set = set()
+
+
+def _prewarm_exact_fused_indexer_topk_jit(num_heads: int, topk: int) -> None:
+    """Build (or load from the JIT cache) the exact fused FP8 prefill top-k modules now.
+
+    The path only runs for prefill batches whose longest sequence reaches
+    SGLANG_DSA_EXACT_FUSED_TOPK_MIN_SEQ_LEN (393216 with DeepGEMM MX logits), so
+    without this the first such request builds them inside its forward: three
+    sequential nvcc builds of ~5.5-8 s each on GB300 that block the scheduler for
+    ~26 s (every rank waits on the build lock), a TTFT outlier on every server
+    whose JIT cache lacks them, i.e. every cold server. Only the build moves:
+    the modules and their launches are unchanged. Decode-only servers skip it.
+    """
+    key = (num_heads, topk)
+    if key in _EXACT_FUSED_TOPK_PREWARMED:
+        return
+    _EXACT_FUSED_TOPK_PREWARMED.add(key)
+    if not envs.SGLANG_DSA_PREWARM_EXACT_FUSED_TOPK.get():
+        return
+    try:
+        from sglang.srt.runtime_context import get_disagg, get_server_args
+
+        if get_disagg().disaggregation_mode == "decode":
+            return
+        page_size = getattr(get_server_args(), "page_size", None)
+    except Exception:  # no runtime context (unit tests): build what the path always needs
+        page_size = None
+    t0 = time.perf_counter()
+    try:
+        from sglang.kernels.ops.attention.dsa.litetopk_prefill.fp8_indexer import (
+            DEFAULT_KV_STAGES,
+            DEFAULT_Q_STAGES,
+            _jit_fp8_indexer_module,
+        )
+        from sglang.kernels.ops.attention.dsa.litetopk_prefill.fp8_indexer_exact_fallback import (
+            _jit_fp8_indexer_exact_fallback_module,
+        )
+        from sglang.kernels.ops.attention.dsa.litetopk_prefill.topk_candidates import (
+            _jit_topk_candidates_module,
+        )
+        from sglang.kernels.ops.attention.topk_page_table import (
+            _jit_topk_page_table_transform_module,
+        )
+
+        # Same arguments as the runtime calls (fp8_indexer_exact_topk ->
+        # fp8_indexer_candidates(exact_relu=True), topk_candidates on fp32 scores,
+        # fp8_indexer_exact_fallback; the PAGED transform at the server page size).
+        _jit_fp8_indexer_module(num_heads, DEFAULT_KV_STAGES, DEFAULT_Q_STAGES, True)
+        _jit_topk_candidates_module(topk, torch.float32)
+        _jit_fp8_indexer_exact_fallback_module(num_heads, topk)
+        if page_size and page_size > 1:
+            _jit_topk_page_table_transform_module(page_size, topk)
+    except Exception as e:
+        logger.warning(
+            "DSA exact fused top-k JIT prewarm failed; the first prefill at or past "
+            "the fused-top-k length builds it instead: %s",
+            e,
+        )
+        return
+    logger.info(
+        "DSA exact fused top-k JIT modules ready (heads %d, topk %d, page %s) in %.1f s",
+        num_heads,
+        topk,
+        page_size,
+        time.perf_counter() - t0,
+    )
 
 
 class SampledPrefillTopk(Enum):
@@ -662,6 +731,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self._init_flashindexer_gate()
         self.sampled_prefill_topk = self._choose_sampled_prefill_topk(config)
         self.use_exact_fused_indexer_topk = self._choose_exact_fused_indexer_topk()
+        if self.use_exact_fused_indexer_topk:
+            _prewarm_exact_fused_indexer_topk_jit(
+                self.n_heads if self.linear_gate is None else FLASHINDEXER_TOPK_HEADS,
+                self.index_topk,
+            )
         if dsa_shards_index_k() and (self.num_init_tokens or self.num_local_tokens):
             raise ValueError(
                 "DSA with --dcp-size > 1 does not support index_init_tokens / "

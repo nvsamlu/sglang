@@ -2975,6 +2975,9 @@ class Envs:
     # longest sequence is at least this long, the dense logits + top-k below (0: 393216 with
     # DeepGEMM MX logits, 196608 with fp32 logits).
     SGLANG_DSA_EXACT_FUSED_TOPK_MIN_SEQ_LEN = EnvInt(0)
+    # Build the exact fused top-k JIT modules at model init (prefill and aggregated
+    # servers) instead of inside the first forward that reaches the length above.
+    SGLANG_DSA_PREWARM_EXACT_FUSED_TOPK = EnvBool(True)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
