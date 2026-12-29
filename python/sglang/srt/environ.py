@@ -1780,12 +1780,15 @@ class Envs:
     # non-persistent launch: qkv_a (split-K) + q_a / kv_a RMSNorms (q_a MXFP8 as stock) + q_b
     # + W_UK + MRoPE + e4m3 q and KV row, on the captured target verify / decode slots whose
     # indexer does not run, <= 32 rows. It runs as the fused 64-head decode's prep (PDL into
-    # it) and the slot's input norm triggers PDL at its start. 0: stock. 2: also compare each
+    # it); SGLANG_GLM54_DEP_FRONT_TAS=1 also moves the slot's input norm's PDL trigger to its start.
+    # 0: stock. 2: also compare each
     # layer's first engaged call against stock (log only). kernel_plugins/nvidia/glm54_dep_front.py.
     SGLANG_GLM54_DEP_FRONT = EnvInt(0)
     # With SGLANG_GLM54_DEP_FRONT: whether the front slots' input norm triggers PDL at its start
-    # (the front's weight prologue then overlaps the norm and the MoE tail). False: at its end.
-    SGLANG_GLM54_DEP_FRONT_TAS = EnvBool(True)
+    # (the front's weight prologue then overlaps the norm and the MoE tail). Default off: at DEP4
+    # it slowed every target-forward MegaMoE by +22-38 us (depk3 dfab1/dfab2, two servers), a
+    # net loss of ~3 ms/cycle; with the trigger at the norm's end the front gains 2.6-3.9 us/slot.
+    SGLANG_GLM54_DEP_FRONT_TAS = EnvBool(False)
     # mk-2 (campaign) K2b: on the packed MXFP8 decode MoE path (<= 32 rows), one router grid
     # computes the gate keys, zeroes the MoE counters and quantizes x in extra post-PDL-wait
     # CTAs; the MoE routes in its prologue (no route grid, one PDL boundary fewer). Bit-exact
