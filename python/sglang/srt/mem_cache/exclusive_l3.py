@@ -407,6 +407,16 @@ class L3LossWindow:
         self.lost_tokens = 0
         self.swa_gap_lookups = 0
         self.swa_gap_tokens = 0
+        # The gap split by where it comes from, when the lookup carries this
+        # rank's own folded hit: this rank's own windows (its KV runs past its
+        # last stored window) vs other ranks (this rank could restore more than
+        # the rank-agreed MIN: another rank misses pages or windows).
+        self.gap_own_lookups = 0
+        self.gap_own_tokens = 0
+        self.gap_rank_lookups = 0
+        self.gap_rank_tokens = 0
+        # Gap boundary keys seen, for repeat counts in the detail log.
+        self._gap_keys: OrderedDict[str, int] = OrderedDict()
         self._reported: tuple = ()
         self._reported_at = float("-inf")
 
@@ -422,20 +432,47 @@ class L3LossWindow:
             self._keys.popitem(last=False)
 
     def on_lookup(
-        self, chain: list, *, kv_hit_pages: int, restorable_pages: int
-    ) -> None:
+        self,
+        chain: list,
+        *,
+        kv_hit_pages: int,
+        restorable_pages: int,
+        own_restorable_pages: Optional[int] = None,
+    ) -> Optional[str]:
         """``chain`` is the queried page-key chain, ``kv_hit_pages`` the
         rank-agreed KV prefix present in L3 and ``restorable_pages`` the
-        prefix usable with its SWA window, both counted from the chain start."""
+        prefix usable with its SWA window, both counted from the chain start;
+        ``own_restorable_pages`` this rank's own folded hit (before the MIN).
+        Returns a detail line for a gap of at least 64k tokens."""
         page_size = self.page_size
         self.lookups += 1
         self.lookup_kv_hit_tokens += kv_hit_pages * page_size
         self.lookup_restorable_tokens += restorable_pages * page_size
+        detail = None
         if restorable_pages < kv_hit_pages:
             self.swa_gap_lookups += 1
             self.swa_gap_tokens += (kv_hit_pages - restorable_pages) * page_size
+            if own_restorable_pages is not None:
+                own = max(restorable_pages, min(own_restorable_pages, kv_hit_pages))
+                if own < kv_hit_pages:
+                    self.gap_own_lookups += 1
+                    self.gap_own_tokens += (kv_hit_pages - own) * page_size
+                if own > restorable_pages:
+                    self.gap_rank_lookups += 1
+                    self.gap_rank_tokens += (own - restorable_pages) * page_size
+            if (kv_hit_pages - restorable_pages) * page_size >= 65536 and restorable_pages < len(chain):
+                key = str(chain[restorable_pages])
+                repeat = self._gap_keys.pop(key, 0)
+                self._gap_keys[key] = repeat + 1
+                while len(self._gap_keys) > 4096:
+                    self._gap_keys.popitem(last=False)
+                detail = (
+                    f"HiCache L3 gap detail: kv hit {kv_hit_pages} pages, own "
+                    f"{own_restorable_pages}, agreed {restorable_pages}, chain "
+                    f"{len(chain)}, boundary key {key[:16]}, seen before {repeat}"
+                )
         if kv_hit_pages >= len(chain) or chain[kv_hit_pages] not in self._keys:
-            return
+            return detail
         run = 0
         for key in chain[kv_hit_pages:]:
             if key not in self._keys:
@@ -443,6 +480,7 @@ class L3LossWindow:
             run += 1
         self.lost_lookups += 1
         self.lost_tokens += run * page_size
+        return detail
 
     def take_summary(self, *, now: float) -> Optional[str]:
         snapshot = (
@@ -462,5 +500,7 @@ class L3LossWindow:
             f"(kv hit {self.lookup_kv_hit_tokens}, restorable "
             f"{self.lookup_restorable_tokens} tokens), lost {self.lost_lookups} "
             f"lookups ({self.lost_tokens} tokens), swa-window gaps "
-            f"{self.swa_gap_lookups} lookups ({self.swa_gap_tokens} tokens)"
+            f"{self.swa_gap_lookups} lookups ({self.swa_gap_tokens} tokens; own window "
+            f"{self.gap_own_lookups} / {self.gap_own_tokens}, other ranks "
+            f"{self.gap_rank_lookups} / {self.gap_rank_tokens})"
         )

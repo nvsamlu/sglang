@@ -4937,9 +4937,23 @@ class UnifiedRadixCache(BasePrefixCache):
         restorable = offset + operation.storage_hit_count // self.page_size
         verdicts = getattr(operation, "query_pool_hit_pages", None) or {}
         kv_pages = verdicts.get(PoolName.KV, restorable)
-        self._l3_loss_window.on_lookup(
-            chain, kv_hit_pages=kv_pages, restorable_pages=min(restorable, kv_pages)
+        # This rank's own folded hit before the MIN (absent on an assumed-stored
+        # span, which queried nothing).
+        own = None
+        result = getattr(operation, "pool_storage_result", None)
+        if verdicts and result is not None:
+            own = result.kv_hit_pages
+        detail = self._l3_loss_window.on_lookup(
+            chain,
+            kv_hit_pages=kv_pages,
+            restorable_pages=min(restorable, kv_pages),
+            own_restorable_pages=own,
         )
+        if detail is not None and (
+            self.tp_world_size == 1
+            or torch.distributed.get_rank(group=self.tp_group) == 0
+        ):
+            logger.info("%s (stage %d)", detail, self.pp_rank)
 
     def _report_l3_loss_window(self) -> None:
         if not (

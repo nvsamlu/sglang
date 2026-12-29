@@ -2259,8 +2259,28 @@ class TestL3LossWindow(CustomTestCase):
         self.assertEqual(window.lost_lookups, 2)
         line = window.take_summary(now=0.0)
         self.assertIn("lost 2 lookups (12 tokens)", line)
-        self.assertIn("swa-window gaps 1 lookups (4 tokens)", line)
+        self.assertIn("swa-window gaps 1 lookups (4 tokens;", line)
         self.assertIsNone(window.take_summary(now=10.0))
+
+    def test_splits_a_gap_into_own_windows_and_other_ranks(self):
+        window = exclusive_l3.L3LossWindow(window_tokens=16, page_size=4)
+        chain = ["a", "b", "c", "d", "e"]
+        # KV to 5, this rank restores 4, the MIN over ranks 2.
+        window.on_lookup(chain, kv_hit_pages=5, restorable_pages=2, own_restorable_pages=4)
+        self.assertEqual((window.gap_own_lookups, window.gap_own_tokens), (1, 4))
+        self.assertEqual((window.gap_rank_lookups, window.gap_rank_tokens), (1, 8))
+        # This rank alone holds the cut: no other-rank share.
+        window.on_lookup(chain, kv_hit_pages=5, restorable_pages=3, own_restorable_pages=3)
+        self.assertEqual(window.gap_rank_lookups, 1)
+        self.assertEqual((window.gap_own_lookups, window.gap_own_tokens), (2, 12))
+        # A 64k-token gap returns a detail line naming its boundary key.
+        big = exclusive_l3.L3LossWindow(window_tokens=16, page_size=65536)
+        detail = big.on_lookup(chain, kv_hit_pages=3, restorable_pages=1, own_restorable_pages=3)
+        self.assertIn("boundary key b", detail)
+        self.assertIn("seen before 0", detail)
+        detail = big.on_lookup(chain, kv_hit_pages=3, restorable_pages=1, own_restorable_pages=1)
+        self.assertIn("seen before 1", detail)
+        self.assertIn("other ranks 1 / 131072", big.take_summary(now=0.0))
 
 
 class TestL3SettleWindow(CustomTestCase):
