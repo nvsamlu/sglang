@@ -52,7 +52,7 @@ def _run(scores, bias, x, bufs, live=None, l2p=None):
 @unittest.skipUnless(torch.cuda.is_available() and fused.available(), "needs CUDA + the JIT kernel")
 class TestFusedRouteLogicalToPhysical(CustomTestCase):
     def _check(self, m, score_dtype, map_dtype, live_n):
-        scores, bias, x = _inputs(m, score_dtype, seed=m * 7 + live_n)
+        scores, bias, x = _inputs(m, score_dtype, seed=m * 7 + (live_n or 0))
         live = None if live_n is None else torch.tensor([live_n], dtype=torch.int32, device="cuda")
         g = torch.Generator(device="cpu").manual_seed(m + 11)
         l2p = torch.randperm(256, generator=g).to(map_dtype).cuda()
