@@ -3742,7 +3742,11 @@ class CommonKVReceiver(BaseKVReceiver):
                 f"prefill={info.decode_allocation_policy}, decode={policy}. "
                 "Set --disaggregation-decode-allocation-policy identically on both roles."
             )
-        elif self.kv_mgr.defer_decode_allocation and info.attn_cp_size != 1:
+        elif (
+            self.kv_mgr.defer_decode_allocation
+            and info.attn_cp_size != 1
+            and policy != "prefill_start"
+        ):
             reason = f"{policy} requires peer attention CP1"
         elif policy == "just_in_time" and info.attn_tp_size != 1:
             # Each prefill attention TP rank would pace readiness on its own.
@@ -3755,6 +3759,9 @@ class CommonKVReceiver(BaseKVReceiver):
                 if info.target_tp_ranks_by_pp is not None
                 else len(info.target_tp_ranks) * len(info.target_pp_ranks)
             )
+            # Under attention CP every target CP rank (all of them, or rank 0
+            # alone when only it sends) is a connected prefill rank.
+            * len(info.target_cp_ranks or [0])
         ):
             # A recompute reuses the room only after every registered rank concludes.
             reason = (

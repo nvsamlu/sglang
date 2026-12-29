@@ -208,27 +208,31 @@ class TestAllocationIntegration(CustomTestCase):
         decode=None,
         fan_in=1,
         skip_bootstrap=False,
+        cp_size=1,
     ):
+        """``cp_size`` > 1: ``stages`` are the attention CP ranks of one prefill
+        (all of them send), not PP stages."""
         stages = stages or [self.prefill]
         decode = decode or self.decode
         receiver = MooncakeKVReceiver(decode, "prefill:8998", room)
         receiver.bootstrap_infos = [
             {"rank_ip": mgr.local_ip, "rank_port": mgr.rank_port} for mgr in stages
         ]
+        pp_size = 1 if cp_size > 1 else len(stages)
         decode.prefill_info_table = {
             receiver.bootstrap_addr: PrefillServerInfo(
                 attn_tp_size=1,
-                attn_cp_size=1,
+                attn_cp_size=cp_size,
                 dp_size=1,
-                pp_size=len(stages),
+                pp_size=pp_size,
                 page_size=1,
                 kv_cache_dtype=None,
                 follow_bootstrap_room=True,
                 decode_allocation_policy=policy,
                 target_tp_rank=0,
                 target_tp_ranks=[0],
-                target_cp_ranks=[0],
-                target_pp_ranks=list(range(len(stages))),
+                target_cp_ranks=list(range(cp_size)),
+                target_pp_ranks=list(range(pp_size)),
                 required_dst_info_num=fan_in,
                 required_prefill_response_num=len(stages),
             )
@@ -2364,6 +2368,120 @@ class TestAllocationIntegration(CustomTestCase):
             _validate_deferred_decode_allocation(
                 ServerArgs(**{**base, "enable_hierarchical_cache": True})
             )
+
+    def test_prefill_start_accepts_attention_cp_prefill(self):
+        base = dict(
+            model_path="dummy",
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            tp_size=4,
+            attn_cp_size=4,
+        )
+        _validate_deferred_decode_allocation(
+            ServerArgs(**base, disaggregation_decode_allocation_policy="prefill_start")
+        )
+        for policy in ("prefill_complete", "just_in_time"):
+            with self.subTest(policy=policy):
+                with self.assertRaisesRegex(ValueError, "context parallelism"):
+                    _validate_deferred_decode_allocation(
+                        ServerArgs(
+                            **base, disaggregation_decode_allocation_policy=policy
+                        )
+                    )
+
+    def cp_ranks(self, cp_size):
+        """Prefill managers of the attention CP ranks of one prefill server."""
+        ranks = [self.prefill]
+        for cp_rank in range(1, cp_size):
+            ranks.append(self.manager("prefill", 1 + 2 * cp_rank))
+        for cp_rank, mgr in enumerate(ranks):
+            mgr._prefill_unique_rank = Mock(return_value=cp_rank)
+            self.endpoints[(mgr.local_ip, mgr.rank_port)] = mgr
+        return ranks
+
+    def use_prefill_start(self):
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_start"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+    def test_prefill_start_cp_room_succeeds_only_after_every_cp_rank(self):
+        """Attention CP prefill where every CP rank sends: decode connects to each
+        CP rank, admits on the first readiness, and succeeds only after every CP
+        rank concluded the room."""
+        self.use_prefill_start()
+        ranks = self.cp_ranks(4)
+        senders = [MooncakeKVSender(mgr, "prefill:8998", 1) for mgr in ranks]
+        receiver = self.receiver(stages=ranks, policy="prefill_start", cp_size=4)
+        self.assertIsNone(receiver.conclude_state)
+        self.flush()
+        for mgr in ranks:
+            self.assertEqual(mgr.deferred_bootstrap.rooms[1].endpoints, [DECODE])
+        self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+        # Every CP rank schedules the request in the same iteration; the first
+        # readiness admits the room.
+        senders[0].signal_decode_readiness()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        for cp_rank, (mgr, sender) in enumerate(zip(ranks, senders)):
+            if cp_rank:
+                sender.signal_decode_readiness()
+                self.flush()
+            mgr.conclude_transfer(
+                bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+            )
+            sender.clear()
+            self.flush()
+            self.assertEqual(
+                receiver.poll(),
+                KVPoll.Success if cp_rank == 3 else KVPoll.WaitingForInput,
+            )
+        for mgr in ranks:
+            self.assertEqual(mgr.deferred_bootstrap.rooms, {})
+
+    def test_cp_peer_response_count_includes_every_cp_rank(self):
+        self.use_prefill_start()
+        ranks = self.cp_ranks(4)
+        for room, (target_cp_ranks, responses, ok) in enumerate(
+            (
+                ([0, 1, 2, 3], 4, True),  # every CP rank sends
+                ([0], 1, True),  # CP rank 0 alone sends; the others are dummies
+                ([0, 1, 2, 3], 1, False),  # a count that leaves CP ranks out
+            ),
+            start=10,
+        ):
+            with self.subTest(target_cp_ranks=target_cp_ranks, responses=responses):
+                receiver = self.receiver(
+                    room, stages=ranks, policy="prefill_start", cp_size=4
+                )
+                self.assertNotEqual(receiver.conclude_state, KVPoll.Failed)
+                info = self.decode.prefill_info_table[receiver.bootstrap_addr]
+                info.target_cp_ranks = target_cp_ranks
+                info.required_prefill_response_num = responses
+                receiver.conclude_state = None
+                with patch.object(receiver, "_setup_bootstrap_infos") as setup:
+                    CommonKVReceiver.init(receiver, 0)
+                reason = self.decode.failure_records.get(room, "")
+                if ok:
+                    self.assertNotIn("requires", reason)
+                    setup.assert_called_once()
+                else:
+                    self.assertEqual(receiver.conclude_state, KVPoll.Failed)
+                    self.assertIn("requires decode attention TP", reason)
+                    setup.assert_not_called()
+
+    def test_prefill_complete_still_refuses_an_attention_cp_peer(self):
+        receiver = self.receiver()
+        info = self.decode.prefill_info_table[receiver.bootstrap_addr]
+        info.attn_cp_size, info.target_cp_ranks = 4, [0, 1, 2, 3]
+        info.required_prefill_response_num = 4
+        receiver.conclude_state = None
+        with patch.object(receiver, "_setup_bootstrap_infos") as setup:
+            CommonKVReceiver.init(receiver, 0)
+        self.assertEqual(receiver.conclude_state, KVPoll.Failed)
+        self.assertIn("requires peer attention CP1", self.decode.failure_records[1])
+        setup.assert_not_called()
 
 
 PACED_CHUNK = 100

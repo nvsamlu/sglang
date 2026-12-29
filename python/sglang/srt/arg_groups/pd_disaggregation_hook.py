@@ -288,7 +288,12 @@ def _validate_deferred_decode_allocation(server_args: ServerArgs) -> None:
         unsupported.append("aggregated serving")
     if cfg.disaggregation_transfer_backend not in ("mooncake", "nixl"):
         unsupported.append("transfer backends other than Mooncake and NIXL")
-    if cfg.attn_cp_size != 1:
+    # prefill_start under attention CP: every CP rank schedules a request in the
+    # same iteration (bootstrap polls are reduced over the CP x TP group) and
+    # signals readiness then; decode admits on the first readiness and counts
+    # Success per prefill (CP, TP, PP) rank. The other policies pace or signal
+    # in ways not exercised with CP.
+    if cfg.attn_cp_size != 1 and policy != "prefill_start":
         unsupported.append("attention context parallelism")
     # Each prefill attention TP rank would pace readiness on its own. Compared
     # as a product, not divided: the validators that reject non-positive or
