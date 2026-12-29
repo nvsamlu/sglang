@@ -134,6 +134,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     """
 
     _draft_noseed_cuda_graph: bool = False
+    # Set in __init__ (SGLANG_OPT_DRAFT_MOE_PAD_MASK); the default keeps a runner built without it on the stock path.
+    draft_pad_mask = None
 
     def __init__(
         self,

@@ -127,6 +127,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     _runtime_optimization: bool = False
     kv_reuse_guard = None
     _pd_reuse_needs_full_replay: bool = False
+    draft_pad_mask = None  # SGLANG_OPT_DRAFT_MOE_PAD_MASK (set in __init__)
 
     def __init__(
         self,
