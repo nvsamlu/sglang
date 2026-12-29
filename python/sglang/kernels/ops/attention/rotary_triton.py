@@ -121,6 +121,16 @@ def native_bf16_rope(
 
 
 @triton.jit
+def _mrope_store_q(ptr, v, mask, Q_OUT_FP8: tl.constexpr):
+    if Q_OUT_FP8:
+        # pfk-5: an e4m3 q_out gets the bf16-rounded value cast as mla_cast_fp8 casts the bf16 q_pe
+        # (bf16 -> fp32 exact -> e4m3 RNE satfinite), so it equals the bf16 store + that cast bit for bit.
+        tl.store(ptr, v.to(tl.bfloat16).to(tl.float32).to(ptr.dtype.element_ty), mask=mask)
+    else:
+        tl.store(ptr, v, mask=mask)
+
+
+@triton.jit
 def _triton_mrope_forward_fused(
     q_ptr,
     k_ptr,
@@ -150,6 +160,7 @@ def _triton_mrope_forward_fused(
     is_interleaved_glm: tl.constexpr,
     is_neox_style: tl.constexpr,
     axis_map_ptr,
+    Q_OUT_FP8: tl.constexpr,
 ):
     pid = tl.program_id(0)
     q_ptr = q_ptr + pid * q_stride
@@ -209,8 +220,8 @@ def _triton_mrope_forward_fused(
         k1 = tl.load(k_ptr + fhk, mask=fkm, other=0).to(sin_row.dtype)
         q2 = tl.load(q_ptr + fhq + (rd // 2), mask=fqm, other=0).to(sin_row.dtype)
         k2 = tl.load(k_ptr + fhk + (rd // 2), mask=fkm, other=0).to(sin_row.dtype)
-        tl.store(q_out_ptr + out_fhq, q1 * cos_row - q2 * sin_row, mask=fqm)
-        tl.store(q_out_ptr + out_fhq + (rd // 2), q2 * cos_row + q1 * sin_row, mask=fqm)
+        _mrope_store_q(q_out_ptr + out_fhq, q1 * cos_row - q2 * sin_row, fqm, Q_OUT_FP8)
+        _mrope_store_q(q_out_ptr + out_fhq + (rd // 2), q2 * cos_row + q1 * sin_row, fqm, Q_OUT_FP8)
         tl.store(k_out_ptr + out_fhk, k1 * cos_row - k2 * sin_row, mask=fkm)
         tl.store(k_out_ptr + out_fhk + (rd // 2), k2 * cos_row + k1 * sin_row, mask=fkm)
     else:
@@ -227,8 +238,8 @@ def _triton_mrope_forward_fused(
         qo = tl.load(q_ptr + bq + oi, mask=qm, other=0).to(sin_row.dtype)
         ke = tl.load(k_ptr + bk + ei, mask=km, other=0).to(sin_row.dtype)
         ko = tl.load(k_ptr + bk + oi, mask=km, other=0).to(sin_row.dtype)
-        tl.store(q_out_ptr + out_bq + ei, qe * cos_row - qo * sin_row, mask=qm)
-        tl.store(q_out_ptr + out_bq + oi, qo * cos_row + qe * sin_row, mask=qm)
+        _mrope_store_q(q_out_ptr + out_bq + ei, qe * cos_row - qo * sin_row, qm, Q_OUT_FP8)
+        _mrope_store_q(q_out_ptr + out_bq + oi, qo * cos_row + qe * sin_row, qm, Q_OUT_FP8)
         tl.store(k_out_ptr + out_bk + ei, ke * cos_row - ko * sin_row, mask=km)
         tl.store(k_out_ptr + out_bk + oi, ko * cos_row + ke * sin_row, mask=km)
 
@@ -283,6 +294,7 @@ def _launch_mrope(
         mrope_interleaved_glm,
         is_neox_style,
         axis_map,
+        q_out.dtype == torch.float8_e4m3fn,
     )
 
 

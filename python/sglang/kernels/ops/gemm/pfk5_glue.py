@@ -16,8 +16,8 @@ order in fp32 (tcgen05 K steps); any difference vs cuBLAS can only come from acc
 GB300 (real kv_b_proj weights, T 1..4096, eager and CUDA graph): bitwise equal to the stock pairs.
 
 The engine uses the v2 kernels (``*_tma``: persistent, host TMA descriptors, warp-specialized). Engine switch:
-SGLANG_PFK5_GLUE bit mask (1: R1 born-fp8 q on the CP prefill path, 2: R2 W_UV + MXFP8 into o_proj on extend),
-default 0; the set_internal_state key ``pfk5_glue`` changes it at runtime and recaptures the graphs.
+SGLANG_PFK5_GLUE bit mask (1: R1 born-fp8 q on the CP prefill path, 2: R2 W_UV + MXFP8 into o_proj on extend,
+4: multi-row Hadamard launch, 8 (with 1): R1's GEMM as the CuTe DSL 2-CTA GEMM + a rope-cast kernel), default 0; the set_internal_state key ``pfk5_glue`` changes it at runtime and recaptures the graphs.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def glue_mask() -> int:
 
 
 def glue_value() -> int:
-    """The whole value: bits 0-1 R1/R2, bit 2 multi-row Hadamard launch, bits 4-7 free SMs / 8."""
+    """The whole value: bits 0-1 R1/R2, bit 2 multi-row Hadamard launch, bit 3 R1 via CuTe, bits 4-7 free SMs / 8."""
     return _VALUE
 
 
@@ -584,3 +584,141 @@ def wuv_bmm_mxfp8_tma(
         num_warps=num_warps, num_stages=num_stages,
     )
     return out, scales
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# R1 v3 (value bit 3, with bit 0): the W_UK GEMM as a CuTe DSL persistent tcgen05 GEMM (SGLang's vendored CUTLASS
+# PersistentDenseGemmKernel, ungated, 2-CTA MMA 256x256, cluster 2x1, acc_op fp32 -> bf16 -> fp32 before the e4m3
+# cast) over the 64 heads as the L mode, plus a TMA rope-half cast kernel. GB300 T=4096: CuTe GEMM 45.0 us vs the
+# Triton v2 GEMM 60.9 us; bitwise vs stock at T 7..4096, eager and graph (pfk-5 mbc1 / mbc2).
+
+@triton.jit
+def _rope_cast_kernel(r_desc, o_desc, T, BM: tl.constexpr, HB: tl.constexpr, N: tl.constexpr,
+                      TRIGGER: tl.constexpr):
+    if TRIGGER:  # let the PDL-launched GEMM's CTAs start as SMs free up (it still waits for our completion)
+        tl.extra.cuda.gdc_launch_dependents()
+    pid = tl.program_id(0)
+    nm = tl.cdiv(T, BM)
+    hb = pid // nm
+    m = pid - hb * nm
+    x = r_desc.load([m * BM, hb * HB, 0])
+    o_desc.store([m * BM, hb * HB, N], x.to(tl.float32).to(o_desc.dtype))
+
+
+ROPE_CAST_CFG = (128, 1, 4)  # BM rows, HB heads per box, warps
+ROPE_PDL_TRIGGER = True  # mbc3: -1 us at T=4096 (GEMM CTAs launch early, still wait for completion)
+
+
+def rope_cast_fp8(q_rope: torch.Tensor, out: torch.Tensor, cfg=None) -> torch.Tensor:
+    """out[t, h, N:] = e4m3(q_rope[t, h, :]) (fp32 -> e4m3 RNE satfinite, as mla_cast_fp8)."""
+    bm, hb, nw = cfg or ROPE_CAST_CFG
+    t, h, r = q_rope.shape
+    n = out.shape[-1] - r
+    if t == 0:
+        return out
+    hb = hb if h % hb == 0 else 1
+    r_desc = TensorDescriptor(q_rope, [t, h, r], [q_rope.stride(0), q_rope.stride(1), 1], [bm, hb, r])
+    o_desc = TensorDescriptor(out, [t, h, n + r], [out.stride(0), out.stride(1), 1], [bm, hb, r])
+    _rope_cast_kernel[(triton.cdiv(t, bm) * (h // hb),)](r_desc, o_desc, t, BM=bm, HB=hb, N=n,
+                                                         TRIGGER=ROPE_PDL_TRIGGER, num_warps=nw)
+    return out
+
+
+_CUTE_WUK = {}
+CUTE_WUK_CFG = (True, (256, 256), (2, 1))  # use_2cta, mma tiler (M, N), cluster (M, N)
+CUTE_WUK_PDL = True  # the GEMM launches with PDL after the rope-cast kernel (prologue overlap only)
+
+
+def _cute_tensor(x: torch.Tensor, fp8: bool = False):
+    import cutlass
+    from cutlass.cute.runtime import from_dlpack
+
+    if fp8:
+        t = from_dlpack(x.view(torch.uint8), assumed_align=16)
+        t.element_type = cutlass.Float8E4M3FN
+    else:
+        t = from_dlpack(x, assumed_align=16)
+    return t.mark_layout_dynamic(leading_dim=1 if x.dim() == 3 else 0)
+
+
+def cute_wuk_available() -> bool:
+    if "ok" not in _CUTE_WUK:
+        try:
+            import cutlass  # noqa: F401
+            import cutlass.cute  # noqa: F401
+
+            from sglang.kernels.ops.communication import cutlass_all_gather_gemm  # noqa: F401
+
+            _CUTE_WUK["ok"] = torch.cuda.get_device_capability()[0] == 10
+        except Exception:  # noqa: BLE001
+            _CUTE_WUK["ok"] = False
+    return _CUTE_WUK["ok"]
+
+
+def _cute_wuk_fn(a, b, c, pdl=None):
+    """Compile once per device (dynamic layouts: any T, the heads are the L mode)."""
+    pdl = CUTE_WUK_PDL if pdl is None else pdl
+    dev = (a.device.index, CUTE_WUK_CFG, pdl)
+    if dev in _CUTE_WUK:
+        return _CUTE_WUK[dev]
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+
+    from sglang.kernels.ops.communication.cutlass_all_gather_gemm import PersistentDenseGemmKernel
+
+    two, tile, cluster = CUTE_WUK_CFG
+    gemm = PersistentDenseGemmKernel(cutlass.Float32, two, tile, cluster, True, gated_a_load=False,
+                                     acc_op=lambda x: x.to(cutlass.BFloat16).to(cutlass.Float32),
+                                     pdl=pdl)
+    flags = torch.ones(8, dtype=torch.int32, device=a.device)
+    fl = _cute_tensor(flags)
+    cs = cluster[0] * cluster[1]
+    try:
+        maxc = cutlass.utils.HardwareInfo().get_max_active_clusters(cs)
+    except Exception:  # noqa: BLE001
+        maxc = _num_sms(a.device) // cs
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    fn = cute.compile(gemm, _cute_tensor(a), _cute_tensor(b), _cute_tensor(c, True), maxc, stream,
+                      rows_per_rank=cutlass.Int32(1), gate_a_flags=fl)
+    _CUTE_WUK[dev] = (fn, fl, flags, cuda, cutlass)
+    return _CUTE_WUK[dev]
+
+
+def wuk_born_q_fp8_cute(q_nope: torch.Tensor, w_kc: torch.Tensor, q_rope: torch.Tensor,
+                        out: torch.Tensor = None, rope_done: bool = False) -> torch.Tensor:
+    """Same contract and bytes as wuk_born_q_fp8_tma: [T, H, N + R] e4m3 (rope half first, then the CuTe GEMM).
+    rope_done: out[:, :, N:] already holds the e4m3 rope half (the mrope kernel wrote it, see
+    MRotaryEmbedding.forward_single_triton_into_fp8); only the GEMM runs, launched without PDL."""
+    t, h, k = q_nope.shape
+    n = w_kc.shape[-1]
+    r = q_rope.shape[-1]
+    if out is None:
+        out = torch.empty((t, h, n + r), dtype=torch.float8_e4m3fn, device=q_nope.device)
+    if t == 0:
+        return out
+    if not rope_done:
+        rope_cast_fp8(q_rope, out)
+    a = q_nope.permute(0, 2, 1)  # (T, K, H)
+    b = w_kc.transpose(1, 2).permute(1, 2, 0)  # (N, K, H), K-major
+    c = out[:, :, :n].permute(0, 2, 1)  # (T, N, H)
+    fn, fl, _, cuda, cutlass = _cute_wuk_fn(a, b, c, pdl=False if rope_done else None)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    fn(_cute_tensor(a), _cute_tensor(b), _cute_tensor(c, True), stream, rows_per_rank=cutlass.Int32(1),
+       gate_a_flags=fl)
+    return out
+
+
+def merged_q_buffer(q_nope: torch.Tensor, w_kc: torch.Tensor, rope_dim: int) -> torch.Tensor:
+    t, h, _ = q_nope.shape
+    return torch.empty((t, h, w_kc.shape[-1] + rope_dim), dtype=torch.float8_e4m3fn, device=q_nope.device)
+
+
+def wuk_cute_supported(q_nope: torch.Tensor, w_kc: torch.Tensor, q_rope: Optional[torch.Tensor]) -> bool:
+    return (
+        wuk_born_q_supported(q_nope, w_kc, q_rope)
+        and _tma_ok(q_rope)
+        and q_nope.shape[-1] % 64 == 0
+        and w_kc.shape[-1] % 256 == 0
+        and cute_wuk_available()
+    )

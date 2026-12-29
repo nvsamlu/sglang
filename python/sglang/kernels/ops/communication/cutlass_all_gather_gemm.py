@@ -133,6 +133,8 @@ class PersistentDenseGemmKernel:
         cluster_shape_mn: Tuple[int, int],
         use_tma_store: bool,
         gated_a_load: bool,
+        acc_op=None,
+        pdl: bool = False,
     ):
         """Initializes the configuration for a Blackwell dense GEMM kernel.
 
@@ -206,6 +208,12 @@ class PersistentDenseGemmKernel:
         )
         self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
         self.gated_a_load = gated_a_load
+        # pfk-5: optional elementwise op on the fp32 accumulator BEFORE the cast to C (epilogue_op runs after it),
+        # e.g. fp32 -> bf16 -> fp32 so an fp8 C is rounded exactly like a bf16 GEMM output cast to fp8.
+        self.acc_op = acc_op
+        # pfk-5: launch with programmatic dependent launch; every warp waits (griddepcontrol.wait) after the
+        # barrier / TMEM setup, so only the prologue overlaps the previous kernel.
+        self.pdl = pdl
 
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs
@@ -500,6 +508,7 @@ class PersistentDenseGemmKernel:
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
             stream=stream,
+            use_pdl=self.pdl,
         )
         return
 
@@ -725,6 +734,8 @@ class PersistentDenseGemmKernel:
         # Cluster wait before tensor memory alloc
         #
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+        if cutlass.const_expr(self.pdl):
+            cute.arch.griddepcontrol_wait()
 
         #
         # Specialized TMA load warp
@@ -1096,6 +1107,8 @@ class PersistentDenseGemmKernel:
                         # Convert to C type
                         #
                         acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
+                        if cutlass.const_expr(self.acc_op is not None):
+                            acc_vec = self.acc_op(acc_vec)
                         acc_vec = epilogue_op(acc_vec.to(self.c_dtype))
                         tRS_rC.store(acc_vec)
 
@@ -1133,6 +1146,8 @@ class PersistentDenseGemmKernel:
                         # Convert to C type
                         #
                         acc_vec = tTR_rAcc.load()
+                        if cutlass.const_expr(self.acc_op is not None):
+                            acc_vec = self.acc_op(acc_vec)
                         acc_vec = epilogue_op(acc_vec.to(self.c_dtype))
                         tTR_rC.store(acc_vec)
 

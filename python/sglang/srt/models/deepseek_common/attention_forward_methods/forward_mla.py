@@ -476,10 +476,21 @@ def _pfk5_born_q_applies(
     )
 
 
-def _pfk5_finish_born_q(module, q_nope, q_pe, k_nope, k_pe):
+def _pfk5_fold_rope(module, q_nope, q_pe):
+    """pfk-5 R1 v3 (value bit 3): the q rope half goes straight from the mrope kernel into the merged e4m3 query."""
+    return (
+        pfk5_glue.glue_value() & 8
+        and isinstance(module.rotary_emb, MRotaryEmbedding)
+        and pfk5_glue.wuk_cute_supported(q_nope, module.w_kc, q_pe)
+    )
+
+
+def _pfk5_finish_born_q(module, q_nope, q_pe, k_nope, k_pe, prefilled=None, positions=None):
     """Build the merged e4m3 query [T, H, kv_lora_rank + rope] from q_nope (pre-absorb) and the
     rotated q_pe. The backend's merged-query contract wants fp8 K whenever it stores KV; any
-    other K (or a q_pe the kernel cannot take) gets the stock bf16 W_UK output."""
+    other K (or a q_pe the kernel cannot take) gets the stock bf16 W_UK output.
+    prefilled: the merged buffer whose rope half the mrope kernel already wrote (q_pe is then the
+    unrotated input, rotated here only on the stock fallback)."""
     k_fp8 = (
         k_nope is not None
         and k_pe is not None
@@ -491,7 +502,19 @@ def _pfk5_finish_born_q(module, q_nope, q_pe, k_nope, k_pe):
         q_nope, module.w_kc, q_pe
     ):
         pfk5_glue.CALLS["r1_fallback"] += 1
+        if prefilled is not None:
+            # Stock rotation of the unrotated q_pe (the key here is a throwaway copy).
+            q_pe = module.rotary_emb(positions, q_pe, q_pe[:, :1].clone())[0]
         return torch.bmm(q_nope.transpose(0, 1), module.w_kc).transpose(0, 1), q_pe
+    if prefilled is not None:
+        pfk5_glue.CALLS["r1_cute_fold"] += 1
+        return (
+            pfk5_glue.wuk_born_q_fp8_cute(q_nope, module.w_kc, q_pe, out=prefilled, rope_done=True),
+            None,
+        )
+    if pfk5_glue.glue_value() & 8 and pfk5_glue.wuk_cute_supported(q_nope, module.w_kc, q_pe):
+        pfk5_glue.CALLS["r1_cute"] += 1
+        return pfk5_glue.wuk_born_q_fp8_cute(q_nope, module.w_kc, q_pe), None
     pfk5_glue.CALLS["r1"] += 1
     return pfk5_glue.wuk_born_q_fp8_tma(q_nope, module.w_kc, q_pe), None
 
@@ -1587,6 +1610,7 @@ class DeepseekMLAForwardMixin:
         )
         _fused_split_prep = False
         _pfk5_born_q = False
+        _pfk5_q_ready = None
         if q_nope_out_alt is not None:
             q_nope_out = q_nope_out_alt
         elif q_replicate_active:
@@ -1932,14 +1956,33 @@ class DeepseekMLAForwardMixin:
                         rotary_emb=self.rotary_emb,
                         positions=positions,
                     )
-                if q_pe_rotated is None:
-                    q_nope_out, q_pe, k_nope, k_pe = self.prepare_mla_qkv(
-                        positions, q_nope_out, q_pe, k_nope, k_pe, forward_batch
+                if (
+                    q_pe_rotated is None
+                    and _pfk5_born_q
+                    and born_q_backend is None
+                    and _pfk5_fold_rope(self, q_nope, q_pe)
+                    and getattr(self.prepare_mla_qkv, "__func__", None)
+                    is DeepseekMLAForwardMixin.prepare_mla_qkv
+                ):
+                    # pfk-5 R1 v3: the joint q/k mrope writes the rotated q rope half straight into the
+                    # merged e4m3 query; q_pe stays the unrotated input (only the stock fallback in
+                    # _pfk5_finish_born_q reads it).
+                    _pfk5_q_ready = pfk5_glue.merged_q_buffer(q_nope, self.w_kc, q_pe.shape[-1])
+                    _pfk5_k_pe = self.rotary_emb.forward_into_fp8(
+                        positions, q_pe, k_pe, _pfk5_q_ready[:, :, self.kv_lora_rank :]
                     )
-                else:
+                    if _pfk5_k_pe is None:
+                        _pfk5_q_ready = None
+                    else:
+                        k_pe = _pfk5_k_pe
+                if q_pe_rotated is not None:
                     # The KV rows are stored (rotated, e4m3); the backend skips its store.
                     q_pe = q_pe_rotated
                     self._kv_cache_saved_early = True
+                elif _pfk5_q_ready is None:
+                    q_nope_out, q_pe, k_nope, k_pe = self.prepare_mla_qkv(
+                        positions, q_nope_out, q_pe, k_nope, k_pe, forward_batch
+                    )
         if self._deferred_wuk is not None and not self._loop_mrope_deferred:
             self._deferred_wuk.flush()
             self._deferred_wuk = None
@@ -1987,7 +2030,9 @@ class DeepseekMLAForwardMixin:
                 defer_materialization=fuse_rope_for_trtllm_mla,
             )
             if _pfk5_born_q:
-                q_nope_out, q_pe = _pfk5_finish_born_q(self, q_nope, q_pe, k_nope, k_pe)
+                q_nope_out, q_pe = _pfk5_finish_born_q(
+                    self, q_nope, q_pe, k_nope, k_pe, prefilled=_pfk5_q_ready, positions=positions
+                )
         else:
             k_nope, k_pe = prepare_kv_for_attention(
                 self,

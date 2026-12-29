@@ -507,6 +507,61 @@ class MRotaryEmbedding(RotaryEmbedding):
         )
         return x_out
 
+    def forward_into_fp8(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        query_out: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """pfk-5 R1 v3: MLA's joint ``forward(positions, q_pe, k_pe)`` with the rotated query written as e4m3 into
+        ``query_out`` (the rope half of the merged fp8 MLA query): the bf16 rotation cast as mla_cast_fp8 casts it,
+        bit for bit. Returns the rotated key as :meth:`forward_cuda` does (in place when contiguous, else fresh), or
+        None, writing nothing, where forward_cuda would not run the 3-D Triton kernel."""
+        if not (
+            _is_cuda
+            and not getattr(self, "_force_native", False)
+            and self.mrope_section
+            and type(self).forward_cuda is MRotaryEmbedding.forward_cuda
+            and self.rotary_dim == self.head_size
+            and query.dtype == key.dtype == torch.bfloat16
+            and query.shape[0] > 0
+            and query.ndim == key.ndim == query_out.ndim == 3
+            and key.shape[0] == query.shape[0]
+            and query.shape[-1] == key.shape[-1] == self.head_size
+            and query_out.shape == query.shape
+            and query_out.dtype == torch.float8_e4m3fn
+            and {t.stride(-1) for t in (query, key, query_out)} == {1}
+            and (
+                positions.ndim == 2
+                or self._can_use_1d_triton(positions, query.shape[0])
+            )
+        ):
+            return None
+        self._match_cos_sin_cache_dtype(query)
+        if positions.ndim == 1:
+            positions = positions.unsqueeze(0).expand(3, -1)
+        key_out = (
+            key
+            if key.is_contiguous()
+            else torch.empty(key.shape, dtype=key.dtype, device=key.device)
+        )
+        triton_mrope_fused_into(
+            query,
+            key,
+            query_out,
+            key_out,
+            self.cos_sin_cache,
+            positions,
+            self.mrope_section,
+            self.rotary_dim,
+            self.mrope_interleaved,
+            self.mrope_interleaved_glm,
+            self.is_neox_style,
+            self._legacy_axis_map,
+        )
+        return key_out
+
     def forward_npu(
         self,
         positions: torch.Tensor,
