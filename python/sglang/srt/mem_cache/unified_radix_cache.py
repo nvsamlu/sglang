@@ -543,6 +543,27 @@ class UnifiedRadixCache(BasePrefixCache):
             tree_core=self.tree_core,
             enable_session_radix_cache=self.enable_session_radix_cache,
         )
+        # Session-aware demotion (SGLANG_SESSION_DEMOTE, default 0: None, inert).
+        self.session_demoter = None
+        demote_mask = envs.SGLANG_SESSION_DEMOTE.get()
+        if demote_mask and not self.disable:
+            from sglang.srt.mem_cache.session_demotion import SessionDemoter
+
+            if tree_params.eviction_policy.lower() not in ("lru", "priority"):
+                raise ValueError(
+                    "SGLANG_SESSION_DEMOTE ranks eviction by (priority, recency); "
+                    "it needs --radix-eviction-policy lru or priority, got "
+                    f"{tree_params.eviction_policy!r}."
+                )
+            if not hasattr(self.tree_core, "demote_branch"):
+                raise ValueError(
+                    "SGLANG_SESSION_DEMOTE needs the Python TreeCore; "
+                    f"{type(self.tree_core).__name__} cannot demote."
+                )
+            self.session_demoter = SessionDemoter(self.tree_core, demote_mask)
+            logger.info(
+                f"Session demotion on: mask {demote_mask} (1 supersede, 2 children)"
+            )
 
         self.sidecar_pool_specs: list[SidecarPoolSpec] = []
 
@@ -560,6 +581,12 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         self.pp_rank = params.pp_rank
         self.pp_size = params.pp_size
+        if self.session_demoter is not None:
+            # One stats line per tree group (TP rank 0), logging only.
+            self.session_demoter.log_stats = (
+                self.tp_world_size == 1
+                or torch.distributed.get_rank(group=self.tp_group) == 0
+            )
         # Rounds of PP-sync sends to keep un-waited: the PP loop's own run-ahead,
         # since a gloo send only completes once the next rank posts its recv.
         self.pp_sync_window = max(1, params.pp_size + params.pp_async_batch_depth)
@@ -748,6 +775,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self.wait_fenced_writes()
         self.tree_core.reset()
         self.session_refs.reset()
+        if getattr(self, "session_demoter", None) is not None:
+            self.session_demoter.reset()
 
         # Reset Controller.
         self.session.slots.clear()
@@ -2384,8 +2413,23 @@ class UnifiedRadixCache(BasePrefixCache):
             self._storage_swa_gap_end_by_reqid.pop(req.cache_request_handle, None)
         return self.session.try_cache_finished_req(req)
 
+    def on_arrival(self, req: Req) -> None:
+        """A request entered the scheduler (session demotion bookkeeping)."""
+        demoter = getattr(self, "session_demoter", None)
+        if demoter is not None and not self.disable:
+            demoter.on_arrival(req)
+
     @rank_consensus(same_params=["req.rid", "checkpointed"])
     def on_release(self, req: Req, *, checkpointed: bool) -> None:
+        demoter = getattr(self, "session_demoter", None)
+        if demoter is not None and not self.disable:
+            from sglang.srt.managers.req_types import FINISH_ABORT
+
+            demoter.on_release(
+                req,
+                inserted=checkpointed
+                and not isinstance(req.finished_reason, FINISH_ABORT),
+            )
         if checkpointed:
             return
         for comp in self._components_tuple:

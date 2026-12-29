@@ -2740,6 +2740,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 positional_embed_overrides=obj.positional_embed_overrides,
                 decision_layout=obj.decision_layout,
                 session_id=obj.session_id,
+                parent_session_id=obj.parent_session_id,
                 session_params=session_params,
                 custom_logit_processor=obj.custom_logit_processor,
                 bidir_prefix_len=(

@@ -943,6 +943,16 @@ class Envs:
     # - Source builds with a missing or unusable Rust toolchain.
     # This also applies when Rust is explicitly selected.
     SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND = EnvStr("rust")
+    # Session-aware prefix-cache demotion (mem_cache/session_demotion.py), a bit
+    # mask; 0 (default) = off and no code path changes. 1: when a session's new
+    # prompt does not extend its previous one, demote the previous prompt's
+    # branch past the divergence. 2: when a session sends a request, demote its
+    # child sessions (requests that named it parent_session_id) with nothing live
+    # on this server. Demoted KV is evicted before recency-ordered KV, never
+    # dropped early; a later match or insert through it revives it. Nonzero
+    # selects the Python TreeCore and ranks eviction by (priority, recency).
+    # set_internal_state key session_demote switches between 0 and this mask.
+    SGLANG_SESSION_DEMOTE = EnvInt(0)
     # Once decode passes the sliding window, drop the SWA part of the prefill's
     # tree lock; its SWA KV becomes evictable rather than freed.
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBool(False)

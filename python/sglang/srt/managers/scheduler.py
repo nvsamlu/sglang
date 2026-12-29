@@ -4125,6 +4125,7 @@ class Scheduler(
                 token_indices_to_pool=recv_req.token_indices_to_pool,
                 decision_layout=recv_req.decision_layout,
                 filler_seed=recv_req.filler_seed,
+                parent_session_id=recv_req.parent_session_id,
             )
             req.tokenizer = self.tokenizer
 
@@ -4221,6 +4222,9 @@ class Scheduler(
             self.tree_cache.bind_prefetch_ticket(req.rid)
         self._maybe_namespace_elastic_radix_cache(req)
         self._record_kv_event_lora_name(req, recv_req.lora_name)
+        # Session demotion (SGLANG_SESSION_DEMOTE; None by default).
+        if getattr(self.tree_cache, "session_demoter", None) is not None:
+            self.tree_cache.on_arrival(req)
 
         if mm_input_error is not None:
             req.set_finish_with_abort(

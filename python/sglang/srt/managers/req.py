@@ -425,6 +425,7 @@ class Req(ReqDllmMixin):
         filler_seed: Optional[int] = None,
         *,
         bidir_prefix_len: int = -1,
+        parent_session_id: Optional[str] = None,
     ):
         # Input and output info
         self.rid = rid
@@ -452,6 +453,8 @@ class Req(ReqDllmMixin):
         # media added by this turn, excluding the session's borrowed history
         self._session_mm_items: List[MultimodalDataItem] = []
         self.session_id = session_id
+        # The spawning session, read only by session demotion.
+        self.parent_session_id = parent_session_id
         # Used by the session radix cache to reject registration after a close/reopen.
         self.session_generation: Optional[int] = None
         self.input_embeds = input_embeds

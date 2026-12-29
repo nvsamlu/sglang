@@ -509,8 +509,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.mamba_path_cap_counts_host = False
         self.has_swa_host_pool = False
         self.enable_session_radix_cache = params.enable_session_radix_cache
+        eviction_policy = params.eviction_policy.lower()
+        if eviction_policy == "lru" and envs.SGLANG_SESSION_DEMOTE.get():
+            # Session demotion ranks by (priority, recency): LRU while every node
+            # keeps the default priority, demoted nodes first.
+            eviction_policy = "priority"
         self.eviction_strategy = get_eviction_strategy(
-            params.eviction_policy.lower(), params.eviction_policy_config
+            eviction_policy, params.eviction_policy_config
         )
         # The node _tlru_* lens are read only by TLRUStrategy.get_priority;
         # every other policy skips the per-insert bookkeeping entirely.
@@ -633,6 +638,39 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         TODO(Jialin): Make TreeCore-internal after the Unified Radix Cache split.
         """
         return self._node_arena[node_id]
+
+    def demote_branch(
+        self, leaf_id: NodeId, keep_id: Optional[NodeId], priority: int
+    ) -> tuple[int, int]:
+        """Session demotion (mem_cache/session_demotion.py): lower the eviction
+        priority of ``leaf_id`` and its ancestors, stopping before an
+        ancestor-or-self of ``keep_id`` or before a node another branch needs (a
+        start node with children, an ancestor with more than one). Returns
+        (nodes, tokens) demoted. Gone ids demote nothing. A later insert walk
+        raises the priority back."""
+        node = self._node_arena.get(leaf_id)
+        if node is None or node is self.root_node:
+            return 0, 0
+        keep: set[int] = set()
+        if keep_id is not None:
+            k = self._node_arena.get(keep_id)
+            while k is not None:
+                keep.add(k.id)
+                k = k.parent
+        nodes = tokens = 0
+        first = True
+        while (
+            node is not None and node is not self.root_node and node.id not in keep
+        ):
+            if len(node.children) > (0 if first else 1):
+                break
+            if node.priority != priority:
+                node.priority = priority
+                nodes += 1
+                tokens += len(node.key) if node.key is not None else 0
+            first = False
+            node = node.parent
+        return nodes, tokens
 
     @property
     def enable_external_cache_linker(self) -> bool:

@@ -257,6 +257,9 @@ class GenerateReqInput:
     # Stable identity shared by requests in the same session. Unlike
     # session_params, this does not alter or reconstruct the prompt.
     session_id: Optional[str] = field(default=None, kw_only=True)
+    # The session that spawned this one (an agent's subagent), when the
+    # client sends it. Read only by session demotion (SGLANG_SESSION_DEMOTE).
+    parent_session_id: Optional[str] = field(default=None, kw_only=True)
     # The input prompt. It can be a single prompt or a batch of prompts.
     text: Optional[Union[List[str], str]] = None
     # The token ids for text.
@@ -1187,6 +1190,7 @@ class GenerateReqInput:
         sub = GenerateReqInput(
             rid=self.rid[i],
             session_id=self.session_id,
+            parent_session_id=self.parent_session_id,
             text=self.text[i] if self.text is not None else None,
             input_ids=self.input_ids[i] if self.input_ids is not None else None,
             input_embeds=(
@@ -1436,6 +1440,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Internal (PD decode late DP placement): set by the DP controller when it
     # places a handed-back request; its KVReceiver skips BOOTSTRAP.
     decode_late_placed: bool = False
+    # See GenerateReqInput.parent_session_id. Last: array_like wire order (the
+    # Rust server's mirror omits it and decodes to the default).
+    parent_session_id: Optional[str] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)

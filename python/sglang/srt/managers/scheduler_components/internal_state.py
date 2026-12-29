@@ -71,12 +71,18 @@ class SchedulerInternalStateController:
             self._add_chain_topp,
             self._add_pfk5_glue,
             self._add_pfk8_ag,
+            self._add_session_demote,
         ):
             contribute(state)
         # A bound signal handler is not msgpack-serializable, and no reader
         # consumes it.
         state.pop("custom_sigquit_handler", None)
         return GetInternalStateReqOutput(internal_state=msgspec_to_builtins(state))
+
+    def _add_session_demote(self, state: Dict[str, Any]) -> None:
+        demoter = getattr(self.scheduler.tree_cache, "session_demoter", None)
+        if demoter is not None:
+            state["session_demote"] = demoter.summary()
 
     def _add_pfk5_glue(self, state: Dict[str, Any]) -> None:
         from sglang.kernels.ops.gemm import pfk5_glue
@@ -356,7 +362,41 @@ class SchedulerInternalStateController:
                 self._validate_dg_mega_moe_wide_tile,
                 self._apply_dg_mega_moe_wide_tile,
             ),
+            "session_demote": _UpdateHandler(
+                self._validate_session_demote, self._apply_session_demote
+            ),
         }
+
+    def _validate_session_demote(self, key: str, value: Any) -> None:
+        """Measurement switch for same-server A/Bs of session demotion: sets the
+        live mask to 0 (plain recency) or a subset of the SGLANG_SESSION_DEMOTE
+        startup mask. Only on a fully idle scheduler, so every rank's tree
+        replica switches between the same two requests; the switch resets the
+        demoter's session state and counters (flush the cache with it)."""
+        demoter = getattr(self.scheduler.tree_cache, "session_demoter", None)
+        if demoter is None:
+            raise UpdateRejected(
+                f"{key} needs a server started with SGLANG_SESSION_DEMOTE != 0."
+            )
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise UpdateRejected(f"{key} must be an integer, got {value!r}.")
+        if value & ~demoter.startup_mask:
+            raise UpdateRejected(
+                f"{key}={value} is not a subset of the startup mask "
+                f"{demoter.startup_mask}."
+            )
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_session_demote(self, key: str, value: Any) -> None:
+        demoter = self.scheduler.tree_cache.session_demoter
+        before = demoter.mask
+        demoter.set_mask(value)
+        logger.info(f"{key}: {before} -> {value}")
+        return None
 
     _PREFILL_SHARE_ENVS = {
         "prefill_share_small_tokens": "SGLANG_PREFILL_SHARE_SMALL_TOKENS",
