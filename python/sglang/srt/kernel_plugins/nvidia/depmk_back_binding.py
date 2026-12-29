@@ -118,7 +118,7 @@ def _runner(device):
 def run(module, attn_output: torch.Tensor, forward_batch) -> Optional[torch.Tensor]:
     """The o_proj output [rows, 6144] bf16 of W_UV + MXFP8 + o_proj, or None (stock)."""
     global engaged_calls
-    if mode() != 1 or _broken[0]:
+    if mode() not in (1, 2) or _broken[0]:
         return None
     why = _ineligible(module, attn_output, forward_batch)
     if why is not None:
