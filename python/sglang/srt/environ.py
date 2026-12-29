@@ -2996,6 +2996,11 @@ class Envs:
     # longest sequence is at least this long, the dense logits + top-k below (0: 393216 with
     # DeepGEMM MX logits, 196608 with fp32 logits).
     SGLANG_DSA_EXACT_FUSED_TOPK_MIN_SEQ_LEN = EnvInt(0)
+    # Draft extend (DRAFT_EXTEND_V2, every request extends by next_n): score the paged MQA
+    # logits as one request of next_n rows (q = [bs, next_n, H, D]) through DeepGEMM's native
+    # next_n kernel, as target verify does, instead of one request per row (which rereads the
+    # index-K pages next_n times). From sglang #53566 (6d45acd0d6). SM100 family, DeepGEMM path.
+    SGLANG_OPT_DSA_DRAFT_EXTEND_NATIVE_MQA_LOGITS = EnvBool(False)
     # Build the exact fused top-k JIT modules at model init (prefill and aggregated
     # servers) instead of inside the first forward that reaches the length above.
     SGLANG_DSA_PREWARM_EXACT_FUSED_TOPK = EnvBool(True)

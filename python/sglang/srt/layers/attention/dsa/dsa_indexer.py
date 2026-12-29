@@ -2178,10 +2178,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 num_heads=self.n_heads,
             )
         ctx_2d = getattr(metadata, "paged_mqa_ctx_lens_2d", None)
+        # SGLANG_OPT_DSA_DRAFT_EXTEND_NATIVE_MQA_LOGITS: draft extend v2 takes the native
+        # [B, next_n] layout too; the backend builds the matching (B, next_n) ctx lens.
+        native_draft_extend = (
+            forward_batch.forward_mode.is_draft_extend_v2()
+            and envs.SGLANG_OPT_DSA_DRAFT_EXTEND_NATIVE_MQA_LOGITS.get()
+        )
         use_dg_native = (
             not use_cute_dsl
             and _is_cuda
-            and forward_batch.forward_mode.is_target_verify()
+            and (forward_batch.forward_mode.is_target_verify() or native_draft_extend)
             and next_n >= 2
             and ctx_2d is not None
             and ctx_2d.shape == (B, next_n)
