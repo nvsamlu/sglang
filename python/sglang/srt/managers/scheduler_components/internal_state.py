@@ -305,6 +305,9 @@ class SchedulerInternalStateController:
             "dspark_clear_info_records": _UpdateHandler(
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
             ),
+            "mtpk2_air_fused": _UpdateHandler(
+                self._validate_mtpk2_air_fused, self._apply_mtpk2_air_fused
+            ),
             "simulate_acc_len": _UpdateHandler(
                 self._validate_simulate_acc_len, self._apply_simulate_acc_len
             ),
@@ -1280,6 +1283,30 @@ class SchedulerInternalStateController:
             f"(frozen objects {n_frozen})"
         )
         return self._h64fb_dsa_found
+
+    def _validate_mtpk2_air_fused(self, key: str, value: Any) -> None:
+        """mtpk-2 (M4 F1b) measurement switch for same-server A/Bs: sets SGLANG_MTPK2_AIR_FUSED
+        (0 = stock FlashInfer 4-launch search; 8 or 16 = the bitwise cluster search with that
+        many CTAs per row), read at every eager verify call. Idle only. Refused while the EAGLE
+        post-verify CUDA graphs are on (they keep whichever search was captured)."""
+        if isinstance(value, bool) or not isinstance(value, int) or value not in (0, 8, 16):
+            raise UpdateRejected(f"{key} must be 0, 8 or 16, got {value!r}.")
+        if envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get():
+            raise UpdateRejected(
+                f"{key}: SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH is on; restart instead."
+            )
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_mtpk2_air_fused(self, key: str, value: Any) -> None:
+        before = envs.SGLANG_MTPK2_AIR_FUSED.get()
+        self.scheduler.wait_for_launched_forward()
+        envs.SGLANG_MTPK2_AIR_FUSED.set(int(value))
+        logger.info(f"{key}: {before} -> {int(value)} (AIR top-p search: 0 stock, else cluster CTAs per row)")
+        return None
 
     def _validate_h64fb(self, key: str, value: Any) -> None:
         if isinstance(value, bool) or value not in self._H64FB_VALUES:

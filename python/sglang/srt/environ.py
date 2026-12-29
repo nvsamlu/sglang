@@ -2538,6 +2538,14 @@ class Envs:
     SGLANG_ENABLE_METADATA_GLUE_GRAPH = EnvBool(False)
     # Experimental: capture the EAGLE verify's sampling, acceptance and state commit
     # in CUDA graphs (speculative/eagle_post_verify_graphs.py).
+    # mtpk-2 (campaign, M4 F1b): N = 8 or 16 runs the deterministic AIR top-p threshold search
+    # of the multi-CTA top-p renorm (sampled verify) as one N-CTA thread-block cluster per row
+    # (kernels/jit/csrc/sampling/air_top_p_fused.cuh cluster_search_kernel; no init launch), bit
+    # for bit with FlashInfer's init + 3-pass search; the stock search when a cluster cannot run.
+    # 6 x 154880 on GB300: search 19.2 vs 34.6 us, renorm 26.4 vs 39.7 us. Read at every call by
+    # kernels/ops/sampling/top_p_renorm_multi_cta.py (os.environ); set_internal_state key
+    # mtpk2_air_fused. 0 = stock. Suggested value 16.
+    SGLANG_MTPK2_AIR_FUSED = EnvInt(0)
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(_nv_mega_default)
     # Let an unchanged top-k-1 EAGLE round read the previous round's top-1 and hidden
     # rows where the draft-extend graph left them instead of relaying copies.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import TYPE_CHECKING, Union
 
 import torch
@@ -85,6 +86,50 @@ def _jit_module(vec_size: int, deterministic: bool) -> Module:
     )
 
 
+# mtpk-2 (campaign, M4 F1b): SGLANG_MTPK2_AIR_FUSED=N (8 or 16, deterministic only) runs the threshold search in one
+# launch on one N-CTA thread-block cluster per row (air_top_p_fused.cuh cluster_search_kernel, bit for bit, no init
+# launch; the stock 4-launch search when a cluster cannot run). SGLANG_MTPK2_AIR_FUSED_FLAG=1 (microbenchmarks only)
+# selects the F1 flag-barrier search on N co-resident CTAs instead. Read at every call (eager verify; a
+# set_internal_state flip takes effect at the next call).
+_FUSED_ENV = "SGLANG_MTPK2_AIR_FUSED"
+
+
+def _fused_ctas() -> int:
+    v = os.environ.get(_FUSED_ENV, "")
+    try:
+        return int(v) if v else 0
+    except ValueError:
+        return 0
+
+
+@cache_once
+def _jit_fused_module(vec_size: int, radix_ctas: int) -> Module:
+    return load_jit(
+        "air_top_p_renorm_fused_mtpk2_v2",
+        vec_size,
+        _SUM_CTAS,
+        _WRITE_CTAS,
+        radix_ctas,
+        cuda_files=["sampling/air_top_p_fused.cuh"],
+        cuda_wrappers=[
+            (
+                "renorm",
+                f"air_top_p_renorm_fused<{vec_size}, {_SUM_CTAS}, {_WRITE_CTAS}, {radix_ctas}>",
+            ),
+            (
+                "renorm_dbg",
+                f"air_top_p_renorm_fused_dbg<{vec_size}, {_SUM_CTAS}, {_WRITE_CTAS}, {radix_ctas}>",
+            ),
+            (
+                "renorm_flag",
+                f"air_top_p_renorm_fused_flag<{vec_size}, {_SUM_CTAS}, {_WRITE_CTAS}, {radix_ctas}>",
+            ),
+        ],
+        extra_dependencies=["flashinfer"],
+        extra_cuda_cflags=["--use_fast_math"],
+    )
+
+
 @debug_kernel_api
 def air_top_p_renorm_multi_cta(
     probs: torch.Tensor,
@@ -102,6 +147,17 @@ def air_top_p_renorm_multi_cta(
         )
     vec_size = _vec_size(probs)
     renorm_probs = torch.empty_like(probs)
+    ctas = _fused_ctas() if deterministic else 0
+    if ctas > 0 and (
+        (vec_size, "fused", ctas) in _built or not torch.cuda.is_current_stream_capturing()
+    ):
+        m = _jit_fused_module(vec_size, ctas)
+        if os.environ.get("SGLANG_MTPK2_AIR_FUSED_FLAG", "") == "1":
+            m.renorm_flag(probs, renorm_probs, top_p.float())
+        else:
+            m.renorm(probs, renorm_probs, top_p.float())
+        _built.add((vec_size, "fused", ctas))
+        return renorm_probs
     _jit_module(vec_size, deterministic).renorm(probs, renorm_probs, top_p.float())
     _built.add((vec_size, deterministic))
     return renorm_probs
