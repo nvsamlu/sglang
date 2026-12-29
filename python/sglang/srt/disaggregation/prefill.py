@@ -104,6 +104,7 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
     stream_then_release,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.mem_cache import mla_host_dedup_pull as _mla_dedup_pull
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestOutcome,
     window_sub_pool_of,
@@ -1756,6 +1757,10 @@ class SchedulerDisaggregationPrefillMixin:
 
         if copy_done is not None:
             copy_done.synchronize()
+        if _mla_dedup_pull.LIVE:
+            # A load-back pull that timed out (owner never released a layer) left invalid KV: abort before it
+            # reaches the decode side.
+            _mla_dedup_pull.raise_if_failed()
         auxiliary_output_starts = (
             self.batch_result_processor.snapshot_auxiliary_output_starts(batch, result)
         )

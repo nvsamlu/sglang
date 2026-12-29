@@ -37,6 +37,9 @@ struct Params {
   Desc d[kMaxDescs];
   uint32_t n;
   uint32_t epoch;
+  uint64_t timeout_ns;  // 0: wait forever
+  uint32_t* status;     // host-mapped [failed tag, epoch, waited ms, owner flag value] (written on timeout only)
+  uint32_t tag;         // 1 + transfer layer id
 };
 
 SGL_DEVICE uint32_t ld_acquire_sys(const uint32_t* p) {
@@ -49,16 +52,45 @@ SGL_DEVICE void st_release_sys(uint32_t* p, uint32_t v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
 
+SGL_DEVICE uint64_t global_timer_ns() {
+  uint64_t t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+
+SGL_DEVICE void st_relaxed_sys(uint32_t* p, uint32_t v) {
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
 __global__ void __launch_bounds__(kThreads) pull_kernel(const __grid_constant__ Params p) {
+  __shared__ uint32_t s_abort;
   if (threadIdx.x == 0) {
-    for (uint32_t k = 0; k < p.n; ++k) {
+    uint32_t abort = 0;
+    const uint64_t t0 = p.timeout_ns ? global_timer_ns() : 0;
+    for (uint32_t k = 0; k < p.n && !abort; ++k) {
       // Wrap-safe ">= epoch": an owner already on a later load still holds this load's rows.
-      while (static_cast<int32_t>(ld_acquire_sys(p.d[k].flag) - p.epoch) < 0) {
-        __nanosleep(200);
+      uint32_t v;
+      while (static_cast<int32_t>((v = ld_acquire_sys(p.d[k].flag)) - p.epoch) < 0) {
+        if (p.timeout_ns && global_timer_ns() - t0 > p.timeout_ns) {
+          // Watchdog: the owner never released this layer. Copy nothing (the host aborts before this load's KV
+          // is used for any output) and report it through host-mapped memory instead of hanging the stream.
+          if (p.status != nullptr) {
+            st_relaxed_sys(p.status + 1, p.epoch);
+            st_relaxed_sys(p.status + 2, static_cast<uint32_t>((global_timer_ns() - t0) / 1000000ull));
+            st_relaxed_sys(p.status + 3, v);
+            __threadfence_system();
+            st_relaxed_sys(p.status, p.tag);
+          }
+          abort = 1;
+          break;
+        }
+        __nanosleep(256);
       }
     }
+    s_abort = abort;
   }
   __syncthreads();
+  if (s_abort) return;
   const uint32_t lane = threadIdx.x & 31u;
   const uint64_t warp = (static_cast<uint64_t>(blockIdx.x) * kThreads + threadIdx.x) >> 5;
   const uint64_t nwarps = (static_cast<uint64_t>(gridDim.x) * kThreads) >> 5;
@@ -108,6 +140,9 @@ struct MlaDedupPull {
       int64_t n,
       int64_t epoch,
       int64_t num_blocks,
+      int64_t timeout_ns,
+      int64_t status_ptr,
+      int64_t tag,
       int64_t dst0, int64_t src0, int64_t sidx0, int64_t didx0, int64_t flag0, int64_t rows0, int64_t rb0,
       int64_t dst1, int64_t src1, int64_t sidx1, int64_t didx1, int64_t flag1, int64_t rows1, int64_t rb1,
       int64_t dst2, int64_t src2, int64_t sidx2, int64_t didx2, int64_t flag2, int64_t rows2, int64_t rb2) {
@@ -135,6 +170,9 @@ struct MlaDedupPull {
     params.d[2] = mk(dst2, src2, sidx2, didx2, flag2, rows2, rb2);
     params.n = static_cast<uint32_t>(n);
     params.epoch = static_cast<uint32_t>(epoch);
+    params.timeout_ns = static_cast<uint64_t>(timeout_ns);
+    params.status = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(status_ptr));
+    params.tag = static_cast<uint32_t>(tag);
     LaunchKernel(static_cast<uint32_t>(num_blocks), d::kThreads, device.unwrap())(d::pull_kernel, params);
   }
 

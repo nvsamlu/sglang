@@ -25,6 +25,14 @@ logger = logging.getLogger(__name__)
 
 RING = 4
 
+# Built pullers of this process; the scheduler polls them (raise_if_failed) before a forward's KV is used.
+LIVE: list = []
+
+
+def raise_if_failed() -> None:
+    for p in LIVE:
+        p.raise_if_failed()
+
 
 def _cu_wait_value32():
     """cuStreamWaitValue32 (GEQ, wrap-safe) from libcuda, or None."""
@@ -90,7 +98,20 @@ class MlaDedupPull:
         self._opened: dict[bytes, int] = {}
         self._mod = None
         self._cur = (None, None)
-        self._wait = _cu_wait_value32() if envs.SGLANG_MLA_DEDUP_PULL_STREAM_WAIT.get() else None
+        self.timeout_ms = max(0, envs.SGLANG_MLA_DEDUP_PULL_TIMEOUT_MS.get())
+        # The front-end wait cannot be bounded: only without the watchdog.
+        self._wait = (
+            _cu_wait_value32()
+            if envs.SGLANG_MLA_DEDUP_PULL_STREAM_WAIT.get() and self.timeout_ms == 0
+            else None
+        )
+        # Host-mapped (UVA) status the pull kernels write on a watchdog timeout: [tag, epoch, waited ms, flag].
+        self.status = torch.zeros(4, dtype=torch.int32, pin_memory=True)
+        self._fault = None
+        fault = envs.SGLANG_MLA_DEDUP_PULL_FAULT.get()
+        if fault:
+            fl, fe = (int(x) for x in fault.split(":"))
+            self._fault = (fl, fe)
         self.check_enabled = envs.SGLANG_MLA_DEDUP_PULL_CHECK.get()
         self.bufs: dict = {}
 
@@ -198,14 +219,31 @@ class MlaDedupPull:
             return None
         logger.info(
             "MLA dedup pull ready: rank %d/%d, %d pool buffers mapped from %d peer allocations, %d CTAs/pull, "
-            "stream wait-value %s",
+            "stream wait-value %s, watchdog %d ms",
             dedup_rank, dedup_size, len(self.row_bytes), len(self._opened), self.ctas, self._wait is not None,
+            self.timeout_ms,
         )
+        LIVE.append(self)
         return self
+
+    def raise_if_failed(self) -> None:
+        """Abort with a clear error if a pull of this rank timed out waiting for its owner (watchdog)."""
+        tag = int(self.status[0])
+        if tag == 0:
+            return
+        epoch, waited, flag = (int(x) for x in self.status[1:])
+        layer = tag - 1
+        raise RuntimeError(
+            f"MLA dedup pull watchdog: rank {self.rank}/{self.size} waited {waited} ms "
+            f"(SGLANG_MLA_DEDUP_PULL_TIMEOUT_MS={self.timeout_ms}) for the owner of transfer layer {layer} "
+            f"(owner flag {flag}, load epoch {epoch}); the owner never released it, so this load's KV is invalid. "
+            "Aborting instead of using it. Set SGLANG_MLA_DEDUP_PULL=0 to use the P2P CE chain."
+        )
 
     # ------------------------------------------------------------------ per load
     def begin(self, prepared, stream) -> int:
         """Publish this rank's row indices for the load on ``stream`` (before any flag); return the epoch."""
+        self.raise_if_failed()
         self.epoch += 1
         slot = self.epoch % RING
         indices, page_idx = prepared
@@ -229,6 +267,12 @@ class MlaDedupPull:
         """On the h2d stream, after this rank's H2D of ``transfer_layer_id``."""
         if transfer_layer_id >= _FLAGS:
             raise RuntimeError(f"MLA dedup pull: transfer layer {transfer_layer_id} >= {_FLAGS} flags")
+        if self._fault is not None and self._fault == (transfer_layer_id, self.epoch):
+            logger.warning(
+                "MLA dedup pull FAULT INJECTION: rank %d skips the release of transfer layer %d on load epoch %d",
+                self.rank, transfer_layer_id, self.epoch,
+            )
+            return
         self._mod.signal(self.flags, self.flags.data_ptr() + 4 * transfer_layer_id, epoch)
 
     def pull_layer(
@@ -305,7 +349,10 @@ class MlaDedupPull:
             flat.extend([0] * (7 * (3 - len(batch))))
             rows = max(d[5] for d in batch)
             blocks = max(1, min(self.ctas, (rows + 15) // 16))
-            self._mod.pull(self.flags, len(batch), epoch, blocks, *flat)
+            self._mod.pull(
+                self.flags, len(batch), epoch, blocks, self.timeout_ms * 1000000, self.status.data_ptr(),
+                transfer_layer_id + 1, *flat,
+            )
 
     def check(self, stream) -> None:
         """Debug (SGLANG_MLA_DEDUP_PULL_CHECK=1), after a whole load: log an order-sensitive digest of this rank's pool
@@ -339,6 +386,8 @@ class MlaDedupPull:
         )
 
     def destroy(self) -> None:
+        if self in LIVE:
+            LIVE.remove(self)
         for base in self._opened.values():
             try:
                 self.rt.cudaIpcCloseMemHandle(ctypes.c_void_p(base))

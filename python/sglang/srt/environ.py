@@ -1102,9 +1102,16 @@ class Envs:
     # load is enqueued in a few ms and overlaps the forward. 0 keeps the P2P CE chain.
     SGLANG_MLA_DEDUP_PULL = EnvBool(False)
     SGLANG_MLA_DEDUP_PULL_CTAS = EnvInt(32)
-    # Wait for the owner's flag in the stream front end (cuStreamWaitValue32) instead of spinning SMs.
+    # Watchdog: a pull whose owner has not released the layer within this many ms copies nothing, reports through
+    # host-mapped memory, and the scheduler aborts with a clear error before that load's KV is used (no hang).
+    # 0 = wait forever (then SGLANG_MLA_DEDUP_PULL_STREAM_WAIT may move the wait into the stream front end).
+    SGLANG_MLA_DEDUP_PULL_TIMEOUT_MS = EnvInt(10000)
+    # Wait for the owner's flag in the stream front end (cuStreamWaitValue32) instead of spinning SMs. Unbounded,
+    # so it is used only with SGLANG_MLA_DEDUP_PULL_TIMEOUT_MS=0.
     SGLANG_MLA_DEDUP_PULL_STREAM_WAIT = EnvBool(True)
     SGLANG_MLA_DEDUP_PULL_CHECK = EnvBool(False)
+    # Test only: "L:E" = the owner of transfer layer L skips its release on load epoch E (exercises the watchdog).
+    SGLANG_MLA_DEDUP_PULL_FAULT = EnvStr("")
     # Fail fast instead of falling back to NCCL if SGLANG_MLA_DEDUP_P2P_CE=1
     # cannot initialize the P2P Copy Engine transport.
     SGLANG_MLA_DEDUP_P2P_CE_STRICT = EnvBool(False)
