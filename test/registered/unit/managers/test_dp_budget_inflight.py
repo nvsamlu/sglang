@@ -61,9 +61,14 @@ class TestInflight(CustomTestCase):
         # rank 0 received it and runs it: running 1 + (dispatched 1 - received 1) = 1
         budget.update_budget([_load(0, 1, 1, 2.0), _load(1, 0, 0, 2.0)])
         self.assertEqual(budget.total_requests, [1, 0])
-        # not yet received: running 0 + in flight 1 = 1
-        budget.update_budget([_load(0, 0, 0, 3.0), _load(1, 0, 0, 3.0)])
-        self.assertEqual(budget.total_requests, [1, 0])
+        # the next request goes to rank 1; a snapshot taken before rank 1 received it (its received count is cumulative
+        # and still 0) keeps it as in flight: running 0 + (dispatched 1 - received 0) = 1
+        self.assertEqual(_send(budget), 1)
+        budget.update_budget([_load(0, 1, 1, 3.0), _load(1, 0, 0, 3.0)])
+        self.assertEqual(budget.total_requests, [1, 1])
+        # rank 1 received it and runs it: still 1, not 2
+        budget.update_budget([_load(0, 1, 1, 4.0), _load(1, 1, 1, 4.0)])
+        self.assertEqual(budget.total_requests, [1, 1])
 
     def test_restarted_rank_resets_its_inflight(self):
         budget = _budget(True, 2)
