@@ -81,6 +81,7 @@ class SchedulerInternalStateController:
         from sglang.kernels.ops.gemm import pfk5_glue
 
         state["pfk5_glue"] = {
+            "value": pfk5_glue.glue_value(),
             "mask": pfk5_glue.glue_mask(),
             "sm_margin": pfk5_glue.sm_margin(),
             "calls": dict(pfk5_glue.CALLS),
@@ -709,13 +710,13 @@ class SchedulerInternalStateController:
 
     def _validate_pfk5_glue(self, key: str, value: Any) -> None:
         """pfk-5 measurement switch for paired same-server A/Bs: sets the SGLANG_PFK5_GLUE value
-        (bit 0: R1 born-fp8 CP prefill query, bit 1: R2 W_UV + MXFP8 o_proj input, bits 4-7: SMs
-        the persistent kernels leave free, / 8), then releases and recaptures the target's prefill
-        CUDA graphs, where the gates decide. Idle only."""
+        (bit 0: R1 born-fp8 CP prefill query, bit 1: R2 W_UV + MXFP8 o_proj input, bit 2: the
+        multi-row Hadamard launch, bits 4-7: SMs the persistent kernels leave free, / 8), then
+        releases and recaptures the target's prefill CUDA graphs, where the gates decide. Idle only."""
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 256:
             raise UpdateRejected(
-                f"{key} must be an integer in [0, 256) (bits 0-1: R1/R2, bits 4-7: free SMs / 8), "
-                f"got {value!r}."
+                f"{key} must be an integer in [0, 256) (bits 0-1: R1/R2, bit 2: multi-row "
+                f"Hadamard, bits 4-7: free SMs / 8), got {value!r}."
             )
         if not self.scheduler.is_fully_idle():
             raise UpdateRejected(

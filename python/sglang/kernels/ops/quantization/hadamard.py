@@ -60,6 +60,7 @@ def _pfk5_rows_module(dtype: torch.dtype, dim: int, multiple: int, pad_multiple:
     log_n = (padded_dim - 1).bit_length()
     if not 3 <= log_n <= 8:
         return None
+    pfk5_glue.CALLS["had_rows"] += 1
     return _jit_hadamard_module(dtype, 1, log_n, _PFK5_HADAMARD_ROWS)
 
 
