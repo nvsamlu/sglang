@@ -22,6 +22,8 @@ skips the call together); the gated, quantized and Kimi K3 ops need rows.
 
 from __future__ import annotations
 
+import os
+import re
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -43,8 +45,36 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.communication.all_reduce import Communicator
 
 
-@cache_once
+# engine-4 (campaign) engagement counter for SGLANG_PUSH_AR_EARLY_TAIL, which the C++ launcher reads with getenv at
+# every host launch (launch.cuh push_ar_early_tail): host launches of any push op made while the env is on, i.e. the
+# launches whose PushParams carried early_tail = 1 (the 1-shot kernels act on it; 2-shot ignores it). A CUDA graph
+# keeps the value of its capture, so the push_ar_early_tail set_internal_state key resets this, sets the env and
+# recaptures, and logs the count. Python-side only: no kernel source changes.
+early_tail_launches = 0
+
+
+def _c_env_on(name: str) -> bool:
+    """The C++ test ``s != nullptr && *s != '\\0' && strtol(s, nullptr, 10) != 0``."""
+    s = os.environ.get(name)
+    if not s:
+        return False
+    m = re.match(r"\s*[+-]?\d+", s)
+    return m is not None and int(m.group()) != 0
+
+
 def _module(
+    pattern: str, fn: str, world_size: int, hidden_size: int, cluster_size: int, *args
+) -> Module:
+    """The cached :func:`_load_module`; every op calls this right before its launch (``.run``), so it also counts
+    the launches that carry the early tail (:data:`early_tail_launches`)."""
+    if _c_env_on("SGLANG_PUSH_AR_EARLY_TAIL"):
+        global early_tail_launches
+        early_tail_launches += 1
+    return _load_module(pattern, fn, world_size, hidden_size, cluster_size, *args)
+
+
+@cache_once
+def _load_module(
     pattern: str, fn: str, world_size: int, hidden_size: int, cluster_size: int, *args
 ) -> Module:
     """``fn<world_size, hidden_size, cluster_size, pdl, *args>`` of ``fused_all_reduce/push/<pattern>.cuh`` exported

@@ -1902,7 +1902,16 @@ class Envs:
     # pass per warp instead of two at 9..16 rows), exchanging expert bits over DSMEM; both CTAs build the same
     # tables. Bit-exact (same per-token arithmetic, same OR-ed words). Not with CM (the kernel ignores the bit
     # there). Only with SGLANG_MK2_K2B; rows <= 8 keep the stock launch and instance. Read at capture. Default off.
+    # The moemk_pair_route set_internal_state key sets it and recaptures the draft and target decode graphs.
     SGLANG_MOEMK_PAIR_ROUTE = EnvInt(0)
+    # hop-1 (campaign) push AR early tail and K2b router aux split. The C++ launchers read these with getenv at
+    # every host launch (launch.cuh push_ar_early_tail, router_k2b.cuh k2b_aux_split; nonzero = on), so a CUDA
+    # graph keeps the value of its capture. Declared here so the push_ar_early_tail / k2b_aux_split
+    # set_internal_state keys can set them (os.environ = putenv, seen by getenv in the same process) on every TP
+    # rank and recapture the draft and target decode graphs. Both bitwise (hop-1 fzx4 / rr2). Default off.
+    # Engagement: push.early_tail_launches / fp8_block_decode_moe.k2b_aux_split_launches (logged by the keys).
+    SGLANG_PUSH_AR_EARLY_TAIL = EnvInt(0)
+    SGLANG_K2B_AUX_SPLIT = EnvInt(0)
     # Prefill chunk sharing by size class (any schedule policy; length-blind: uncached
     # prefill sizes only). While a prompt is prefilled in chunks, waiting requests with at
     # most this many uncached tokens join each pass ahead of the chunk's next part, in

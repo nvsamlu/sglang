@@ -12,6 +12,8 @@ Kernel source: ``kernels/jit/csrc/moe/fp8_block_decode/moe_fp8_block.cuh``.
 
 from __future__ import annotations
 
+import os
+import re
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -789,6 +791,21 @@ def localize_fp8_block_experts(
 
 
 # ---- mk2 K2b: router (+ counter reset + MXFP8 quant of x in extra CTAs) -> MoE routing in its prologue ----
+# engine-4 (campaign) engagement counter for SGLANG_K2B_AUX_SPLIT, which the C++ launcher reads with getenv at every
+# host launch (router_k2b.cuh k2b_aux_split): K2b launches made while the env is on. A CUDA graph keeps the value of
+# its capture, so the k2b_aux_split set_internal_state key resets this, sets the env, recaptures and logs the count.
+k2b_aux_split_launches = 0
+
+
+def _c_env_on(name: str) -> bool:
+    """The C++ test ``s != nullptr && *s != '\\0' && strtol(s, nullptr, 10) != 0``."""
+    s = os.environ.get(name)
+    if not s:
+        return False
+    m = re.match(r"\s*[+-]?\d+", s)
+    return m is not None and int(m.group()) != 0
+
+
 @cache_once
 def _jit_k2b_module(
     num_experts: int,
@@ -874,6 +891,9 @@ def fp8_block_decode_moe_router_k2b(
     expanded_idx = torch.empty(num_tokens * top_k, dtype=torch.int32, device=device)
     topk_weights = torch.empty(num_tokens, top_k, dtype=torch.float32, device=device)
     workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
+    if _c_env_on("SGLANG_K2B_AUX_SPLIT"):
+        global k2b_aux_split_launches
+        k2b_aux_split_launches += 1
     module.run_k2b(
         x,
         gate_w,

@@ -331,6 +331,22 @@ class SchedulerInternalStateController:
             "absorb_under_indexer": _UpdateHandler(
                 self._validate_absorb_under_indexer, self._apply_absorb_under_indexer
             ),
+            # engine-4 (v7.6k) runtime keys for boot-time envs, so A/Bs stop restarting servers.
+            "moemk_pair_route": _UpdateHandler(
+                self._validate_recapture_flag, self._apply_moemk_pair_route
+            ),
+            "push_ar_early_tail": _UpdateHandler(
+                self._validate_recapture_flag, self._apply_push_ar_early_tail
+            ),
+            "k2b_aux_split": _UpdateHandler(
+                self._validate_recapture_flag, self._apply_k2b_aux_split
+            ),
+            "hicache_storage_hit_loss_requeries": _UpdateHandler(
+                self._validate_hit_loss_requeries, self._apply_hit_loss_requeries
+            ),
+            "hicache_exclusive_l3_forget_on_reload": _UpdateHandler(
+                self._validate_forget_on_reload, self._apply_forget_on_reload
+            ),
             "prefill_share_small_tokens": _UpdateHandler(
                 self._validate_prefill_share, self._apply_prefill_share
             ),
@@ -977,6 +993,156 @@ class SchedulerInternalStateController:
             f"{time.perf_counter() - t0:.1f} s; indexer layers with the absorb on alt_stream while "
             f"capturing: {forward_mla.absorb_under_indexer_engaged_calls} (alt also after the logits: "
             f"{forward_mla.absorb_under_indexer_after_logits_calls})"
+        )
+        return None
+
+    # ---- engine-4 (v7.6k) runtime keys for boot-time envs (same-server A/Bs; a recipe sets the env instead) ----
+
+    def _validate_recapture_flag(self, key: str, value: Any) -> None:
+        """moemk_pair_route / push_ar_early_tail / k2b_aux_split: 0 or 1, idle only, control requests broadcast
+        over the TP group (the switch recaptures graphs, which runs collectives on every rank)."""
+        if isinstance(value, bool) or value not in (0, 1):
+            raise UpdateRejected(f"{key} must be the integer 0 or 1, got {value!r}.")
+        from sglang.srt.runtime_context import is_control_broadcast_local
+
+        if is_control_broadcast_local():
+            raise UpdateRejected(
+                f"Updating {key} needs control requests broadcast over the TP group; "
+                "start without --enable-dp-attention-local-control-broadcast."
+            )
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _recapture_draft_and_target(self):
+        """Recapture the draft decode / draft-extend graphs (as EagleDraftWorker.init_cuda_graphs and the dftd
+        switch), then the target's decode / verify graphs, so every captured launch reads the current env, as a
+        boot with that env would. Returns (draft recaptured, draft seconds, target seconds)."""
+        import time
+
+        t0 = time.perf_counter()
+        spec = getattr(self.scheduler, "draft_worker", None)
+        dw = getattr(spec, "_draft_worker", None)
+        draft_done = False
+        if dw is not None and hasattr(dw, "_capture_cuda_graphs"):
+            from sglang.srt.configs.model_execution import draft_model_scope
+            from sglang.srt.speculative.spec_utils import (
+                draft_pp_context,
+                draft_tp_context,
+            )
+
+            with (
+                draft_pp_context(),
+                draft_tp_context(dw.parallel_layout),
+                draft_model_scope(),
+            ):
+                dw._capture_cuda_graphs()
+            draft_done = True
+        t1 = time.perf_counter()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        return draft_done, t1 - t0, time.perf_counter() - t1
+
+    def _apply_moemk_pair_route(self, key: str, value: Any) -> None:
+        """moemk-1 b (SGLANG_MOEMK_PAIR_ROUTE, read per K2b call at capture): sets the env, recaptures the
+        draft and target decode graphs and logs the K2b calls that took the CTA-pair route (rows > 8, not CM).
+        Bit-exact. Only acts with SGLANG_MK2_K2B=1."""
+        from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
+
+        before = envs.SGLANG_MOEMK_PAIR_ROUTE.get()
+        envs.SGLANG_MOEMK_PAIR_ROUTE.set(int(value))
+        self.scheduler.wait_for_launched_forward()
+        flashinfer_trtllm.mk2_k2b_engaged_calls = 0
+        flashinfer_trtllm.moemk_pair_engaged_calls = 0
+        draft_done, td, tt = self._recapture_draft_and_target()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} in {td:.1f} s, "
+            f"target decode/verify graphs in {tt:.1f} s; K2b calls while capturing: "
+            f"{flashinfer_trtllm.mk2_k2b_engaged_calls}, of which pair route: "
+            f"{flashinfer_trtllm.moemk_pair_engaged_calls}"
+        )
+        return None
+
+    def _apply_push_ar_early_tail(self, key: str, value: Any) -> None:
+        """hop-1 push AR early tail (SGLANG_PUSH_AR_EARLY_TAIL, read by the C++ launcher at every host launch):
+        sets the env in this rank's process (every TP rank takes the request), recaptures the draft and target
+        decode graphs and logs the push launches that carried it while capturing. Eager launches follow the env
+        at once; captured prefill graphs (if any hold push launches) keep their boot value. Bitwise."""
+        from sglang.kernels.ops.communication.fused_all_reduce import push
+
+        before = envs.SGLANG_PUSH_AR_EARLY_TAIL.get()
+        envs.SGLANG_PUSH_AR_EARLY_TAIL.set(int(value))
+        self.scheduler.wait_for_launched_forward()
+        push.early_tail_launches = 0
+        draft_done, td, tt = self._recapture_draft_and_target()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} in {td:.1f} s, "
+            f"target decode/verify graphs in {tt:.1f} s; push AR launches with the early tail while "
+            f"capturing: {push.early_tail_launches}"
+        )
+        return None
+
+    def _apply_k2b_aux_split(self, key: str, value: Any) -> None:
+        """hop-1 K2b router aux split (SGLANG_K2B_AUX_SPLIT, read by the C++ launcher at every host launch): sets
+        the env in this rank's process, recaptures the draft and target decode graphs and logs the K2b launches
+        that carried it while capturing. Bitwise. Only acts with SGLANG_MK2_K2B=1."""
+        from sglang.kernels.ops.moe import fp8_block_decode_moe
+
+        before = envs.SGLANG_K2B_AUX_SPLIT.get()
+        envs.SGLANG_K2B_AUX_SPLIT.set(int(value))
+        self.scheduler.wait_for_launched_forward()
+        fp8_block_decode_moe.k2b_aux_split_launches = 0
+        draft_done, td, tt = self._recapture_draft_and_target()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} in {td:.1f} s, "
+            f"target decode/verify graphs in {tt:.1f} s; K2b launches with the aux split while capturing: "
+            f"{fp8_block_decode_moe.k2b_aux_split_launches}"
+        )
+        return None
+
+    def _validate_hit_loss_requeries(self, key: str, value: Any) -> None:
+        """l3fix-1 SGLANG_HICACHE_STORAGE_HIT_LOSS_REQUERIES (read on every call, scheduler
+        _prefetch_after_device_hit_loss): an integer budget in [0, 64]; 0 = off. Idle only, so every rank of the
+        tree group switches between the same two requests."""
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 64:
+            raise UpdateRejected(f"{key} must be an integer in [0, 64], got {value!r}.")
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_hit_loss_requeries(self, key: str, value: Any) -> None:
+        before = envs.SGLANG_HICACHE_STORAGE_HIT_LOSS_REQUERIES.get()
+        envs.SGLANG_HICACHE_STORAGE_HIT_LOSS_REQUERIES.set(int(value))
+        logger.info(f"{key}: {before} -> {int(value)} (read per re-query decision)")
+        return None
+
+    def _validate_forget_on_reload(self, key: str, value: Any) -> None:
+        """l3fix-1 SGLANG_HICACHE_EXCLUSIVE_L3_FORGET_ON_RELOAD, read once at the exclusive-L3 tracker's start:
+        0 or 1 sets tracker.forget_on_reload on this rank's tree. Needs an active exclusive L3 tracker
+        (--enable-hicache-exclusive-l3). Idle only."""
+        if isinstance(value, bool) or value not in (0, 1):
+            raise UpdateRejected(f"{key} must be the integer 0 or 1, got {value!r}.")
+        if getattr(self.scheduler.tree_cache, "_exclusive_l3", None) is None:
+            raise UpdateRejected(
+                f"{key} needs an active exclusive L3 tracker (--enable-hicache-exclusive-l3)."
+            )
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_forget_on_reload(self, key: str, value: Any) -> None:
+        tracker = self.scheduler.tree_cache._exclusive_l3
+        before = int(tracker.forget_on_reload)
+        tracker.forget_on_reload = bool(value)
+        envs.SGLANG_HICACHE_EXCLUSIVE_L3_FORGET_ON_RELOAD.set(bool(value))
+        logger.info(
+            f"{key}: {before} -> {int(value)}; reload_forgotten_tokens so far "
+            f"{tracker.counters.reload_forgotten_tokens}"
         )
         return None
 
