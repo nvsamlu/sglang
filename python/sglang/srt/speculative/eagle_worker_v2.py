@@ -987,6 +987,26 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         ):
             fold = None
         forward_batch.draft_step_fold = fold
+        # mtpk-1 fused draft tail: the LogitsProcessor may hand back the LM-head input row instead of logits
+        # (logits_output.mtpk_tail) on a greedy topk-1 chain built in place, without logprobs; mtpk-2: or on a
+        # probabilistic topk-1 chain (Gumbel-max draw per step + one q build after the loop).
+        mtpk_prob = None
+        if needs_draft_probs and self.topk == 1 and self.hot_token_id is None:
+            from sglang.srt.kernel_plugins.nvidia import mtpk_draft_tail_binding
+
+            lp_tail = mtpk_draft_tail_binding.bound
+            if lp_tail is not None and lp_tail.prob_eligible(forward_batch.sampling_info):
+                mtpk_prob = lp_tail
+        from sglang.srt.kernel_plugins.nvidia import mtpk_draft_tail_binding as _mtpk_dtb
+
+        _mtpk_dtb.draft_tail_ok = (
+            fold is None
+            and (draft_tokens_topk1 is not None or mtpk_prob is not None)
+            and not forward_batch.return_logprob
+            and forward_batch.mm_input_embeds is None
+        )
+        mtpk_prob_steps = 0
+        mtpk_prob_seeded = False
         mrope = None
         mrope_commit = None
         if self.draft_runner.model_config.model_is_mrope:
@@ -1059,7 +1079,32 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     else None
                 )
                 mrope_updated = False
-                if needs_draft_probs:
+                mtpk_tail = getattr(logits_output, "mtpk_tail", None)
+                if mtpk_tail is not None and needs_draft_probs:
+                    # mtpk-2: probabilistic step on the fused tail; q is built after the loop (in order)
+                    assert mtpk_prob_steps == i, "mtpk draft tail: probabilistic steps out of order"
+                    if not mtpk_prob_seeded:
+                        mtpk_tail.new_draft_seed(forward_batch.sampling_info)
+                        mtpk_prob_seeded = True
+                    topk_p, topk_index = mtpk_tail.step_prob(
+                        logits_output.next_token_logits,
+                        forward_batch.positions,
+                        forward_batch.sampling_info,
+                        i,
+                        mrope_commit,
+                    )
+                    mtpk_prob_steps += 1
+                    mrope_updated = mrope_commit is not None
+                elif mtpk_tail is not None:
+                    topk_p, topk_index = mtpk_tail.step(
+                        logits_output.next_token_logits,
+                        forward_batch.positions,
+                        draft_tokens_topk1,
+                        i + 1,
+                        mrope_commit,
+                    )
+                    mrope_updated = mrope_commit is not None
+                elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -1128,6 +1173,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 oob_vocab_size = (
                     vocab_shard.vocab_size
                     if vocab_shard is not None
+                    else mtpk_tail.vocab_size
+                    if mtpk_tail is not None
                     else logits_output.next_token_logits.shape[-1]
                 )
                 maybe_detect_oob(
@@ -1140,6 +1187,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     topk_index = self.hot_token_id[topk_index]
                 hidden_states = logits_output.hidden_states
         forward_batch.draft_step_fold = captured_fold
+        _mtpk_dtb.draft_tail_ok = False
+        if mtpk_prob_steps:
+            # mtpk-2: every probabilistic step ran on the fused tail (the binding is all-or-nothing per draft: the
+            # LogitsProcessor's eligibility is static per chain), so q of steps 0..n-1 comes in one build
+            assert len(draft_probs_list) == 1, "mtpk draft tail: mixed stock / fused probabilistic steps"
+            q_all = mtpk_prob.build_q(mtpk_prob_steps, forward_batch.sampling_info.temperatures)
+            draft_probs_list.extend(q_all[j : j + 1] for j in range(mtpk_prob_steps))
 
         # Organize the results
         if topk1_chain_fits:
@@ -1892,6 +1946,20 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     and self._draft_worker.hot_token_id is None
                     and not get_spec().speculative_use_rejection_sampling
                 ),
+            )
+            from sglang.srt.kernel_plugins.nvidia.mtpk_draft_tail_binding import (
+                bind_mtpk_draft_tail,
+            )
+
+            bind_mtpk_draft_tail(
+                self._draft_worker.draft_runner,
+                supported=(
+                    self.topk == 1
+                    and self._draft_worker.hot_token_id is None
+                    and not get_parallel().attn_dp_enabled
+                ),
+                prob=bool(get_spec().speculative_use_rejection_sampling),
+                max_steps=max(0, self.speculative_num_steps - 1),
             )
         # not in __init__, which the standalone and frozen-KV workers do not run
         if (

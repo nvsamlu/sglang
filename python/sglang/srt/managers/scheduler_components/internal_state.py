@@ -305,6 +305,9 @@ class SchedulerInternalStateController:
             "dspark_clear_info_records": _UpdateHandler(
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
             ),
+            "mtpk2_draft_tail": _UpdateHandler(
+                self._validate_mtpk2_draft_tail, self._apply_mtpk2_draft_tail
+            ),
             "mtpk2_air_fused": _UpdateHandler(
                 self._validate_mtpk2_air_fused, self._apply_mtpk2_air_fused
             ),
@@ -1235,6 +1238,60 @@ class SchedulerInternalStateController:
         logger.info(
             f"{key}: {before} -> {int(value)}; reload_forgotten_tokens so far "
             f"{tracker.counters.reload_forgotten_tokens}"
+        )
+        return None
+
+    def _validate_mtpk2_draft_tail(self, key: str, value: Any) -> None:
+        """mtpk-2 (M4 B) measurement switch for same-server A/Bs, never in a recipe: sets
+        SGLANG_MTPK_DRAFT_TAIL (0 = stock draft tail, 1 = the fused b1 tail: argmax chain steps and, under
+        --speculative-use-rejection-sampling, probabilistic Gumbel steps + one q build), then recaptures the draft
+        graphs. The binding exists only when the env was present at boot. Idle only."""
+        if isinstance(value, bool) or not isinstance(value, int) or value not in (0, 1):
+            raise UpdateRejected(f"{key} must be 0 or 1, got {value!r}.")
+        from sglang.srt.kernel_plugins.nvidia import mtpk_draft_tail_binding
+
+        if mtpk_draft_tail_binding.bound is None:
+            raise UpdateRejected(
+                f"{key}: no draft tail binding (boot with SGLANG_MTPK_DRAFT_TAIL=0 present; see the bind log)."
+            )
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_mtpk2_draft_tail(self, key: str, value: Any) -> None:
+        import os
+        import time
+
+        from sglang.srt.kernel_plugins.nvidia import mtpk_draft_tail_binding as dtb
+
+        before = os.environ.get(dtb.ENV)
+        os.environ[dtb.ENV] = str(int(value))
+        self.scheduler.wait_for_launched_forward()
+        calls0, prob0 = dtb.engaged_calls, dtb.engaged_prob_calls
+        t0 = time.perf_counter()
+        spec = self.scheduler.draft_worker
+        dw = getattr(spec, "_draft_worker", None)
+        draft_done = False
+        if dw is not None and hasattr(dw, "_capture_cuda_graphs"):
+            from sglang.srt.configs.model_execution import draft_model_scope
+            from sglang.srt.speculative.spec_utils import (
+                draft_pp_context,
+                draft_tp_context,
+            )
+
+            with (
+                draft_pp_context(),
+                draft_tp_context(dw.parallel_layout),
+                draft_model_scope(),
+            ):
+                dw._capture_cuda_graphs()
+            draft_done = True
+        logger.info(
+            f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} in "
+            f"{time.perf_counter() - t0:.1f} s; fused tail steps built while capturing: "
+            f"{dtb.engaged_calls - calls0} (probabilistic {dtb.engaged_prob_calls - prob0})"
         )
         return None
 
