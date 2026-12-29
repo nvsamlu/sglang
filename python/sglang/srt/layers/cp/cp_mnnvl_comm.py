@@ -21,6 +21,7 @@ collectives.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Optional
 
 import torch
@@ -33,6 +34,8 @@ from sglang.kernels.ops.communication.cp_mnnvl_all_gather import (
     can_use_cp_mnnvl_interleave_geometry,
     cp_mnnvl_all_gather_interleave,
     cp_mnnvl_all_gather_rank_major,
+    cp_oneshot_all_gather_interleave,
+    cp_oneshot_all_gather_rank_major,
 )
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     SymmetricBuffer,
@@ -53,6 +56,11 @@ _CHANNEL_SLOT_BYTES = (
     16 * 1024 * 1024,  # CHANNEL_INDEXER: 16 MiB (indexer_k FP8 4.33 MB / BF16 8.39 MB)
 )
 _MIN_MULTICAST_SM_MAJOR = 9
+# pfk-4 L1 (default off): one-shot AllGather (unicast peer stores into double-buffered symmetric staging + one
+# system-scope release/acquire flag per (block, peer); no multicast barriers, no proxy-alias fences). Read when the
+# CP comm state is built (collective; every rank must agree). Extra symmetric memory: 2 x sum(slot) + flags (~128 MiB).
+_ONESHOT_ENV = "SGLANG_PFK4_CP_AG_ONESHOT"
+_FLAG_ALIGN = 128
 _OWNER_ATTR = "_cp_mnnvl_comm"
 
 
@@ -67,6 +75,9 @@ class _MnnvlChannelView:
         "staging_mc_ptr",
         "sem_buf",
         "sem_mc_ptr",
+        "os_ptr_table",
+        "os_epoch",
+        "os_half_bytes",
     )
 
     def __init__(
@@ -87,6 +98,10 @@ class _MnnvlChannelView:
         self.staging_mc_ptr = staging_mc_ptr
         self.sem_buf = sem_buf
         self.sem_mc_ptr = sem_mc_ptr
+        # pfk-4 L1 one-shot path (None = stock multicast path)
+        self.os_ptr_table: Optional[torch.Tensor] = None
+        self.os_epoch: Optional[torch.Tensor] = None
+        self.os_half_bytes: int = 0
 
 
 class _CpMnnvlCommState:
@@ -97,6 +112,7 @@ class _CpMnnvlCommState:
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.supported: bool = False
         self._buf: Optional[SymmetricBuffer] = None
+        self._os_buf: Optional[SymmetricBuffer] = None
         self._channels: tuple[_MnnvlChannelView, ...] = ()
         self._num_blocks: int = 0
 
@@ -165,10 +181,58 @@ class _CpMnnvlCommState:
                 self._num_blocks,
                 tuple(b // (1024 * 1024) for b in _CHANNEL_SLOT_BYTES),
             )
+        if os.environ.get(_ONESHOT_ENV, "0") == "1":
+            self._init_oneshot()
+
+    def _init_oneshot(self) -> None:
+        """pfk-4 L1: per channel, two staging halves of slot_bytes + [_MAX_BLOCKS][world] u32 flags in one more
+        SymmetricBuffer (zero-filled: flags start at epoch 0), a per-channel int64 table of every rank's staging and
+        flag bases as mapped on this rank, and a rank-local per-block epoch counter. Collective; any failure on any
+        rank leaves every rank on the stock path."""
+        flag_bytes = -(-(_MAX_BLOCKS * self.world_size * 4) // _FLAG_ALIGN) * _FLAG_ALIGN
+        total = sum(2 * slot + flag_bytes for slot in _CHANNEL_SLOT_BYTES)
+        ok = 1
+        buf = None
+        try:
+            buf = SymmetricBuffer(self.cpu_group, self.device, total)
+            bases = [int(buf.slabs[q].data_ptr()) for q in range(self.world_size)]
+            ok = 1 if len(bases) == self.world_size and all(bases) else 0
+        except Exception as e:  # noqa: BLE001
+            logger.warning("CP one-shot AllGather allocation failed on rank %d: %r", self.rank, e)
+            ok = 0
+        vote = torch.tensor([ok], dtype=torch.int32)
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.cpu_group)
+        if int(vote.item()) == 0:
+            if buf is not None:
+                buf.close()
+            return
+        self._os_buf = buf
+        offset = 0
+        for ch, slot_bytes in zip(self._channels, _CHANNEL_SLOT_BYTES):
+            st_off = offset
+            fl_off = st_off + 2 * slot_bytes
+            offset = fl_off + flag_bytes
+            table = [b + st_off for b in bases] + [b + fl_off for b in bases]
+            ch.os_ptr_table = torch.tensor(table, dtype=torch.int64, device=self.device)
+            ch.os_epoch = torch.zeros(_MAX_BLOCKS, dtype=torch.int32, device=self.device)
+            ch.os_half_bytes = slot_bytes
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.cpu_group)
+        if self.rank == 0:
+            logger.info(
+                "CP one-shot AllGather enabled (%s=1): unicast peer stores, double-buffered staging, "
+                "%.0f MiB extra symmetric memory per rank.",
+                _ONESHOT_ENV,
+                total / (1024 * 1024),
+            )
 
     def close(self) -> None:
         self.supported = False
         self._channels = ()
+        if self._os_buf is not None:
+            os_buf = self._os_buf
+            self._os_buf = None
+            os_buf.close()
         if self._buf is not None:
             buf = self._buf
             self._buf = None
@@ -298,6 +362,20 @@ def try_cp_mnnvl_all_gather_rank_major(
     needs_dst_stage = (not dst.is_contiguous()) or ((dst.data_ptr() % 16) != 0)
     run_dst = dst.new_empty(dst.shape) if needs_dst_stage else dst
 
+    if ch.os_ptr_table is not None:
+        cp_oneshot_all_gather_rank_major(
+            src_c,
+            run_dst,
+            ptr_table=ch.os_ptr_table,
+            epoch=ch.os_epoch,
+            half_bytes=ch.os_half_bytes,
+            rank=ch.rank,
+            world_size=ch.world_size,
+            num_blocks=state.num_blocks,
+        )
+        if needs_dst_stage:
+            dst.copy_(run_dst)
+        return True
     cp_mnnvl_all_gather_rank_major(
         src_c,
         run_dst,
@@ -359,6 +437,20 @@ def try_cp_mnnvl_all_gather_interleave(
 
     src_c = _ensure_aligned_16b_contiguous_src(src)
     out = src_c.new_empty((local_rows * ch.world_size, *src_c.shape[1:]))
+    if ch.os_ptr_table is not None:
+        cp_oneshot_all_gather_interleave(
+            src_c,
+            out,
+            ptr_table=ch.os_ptr_table,
+            epoch=ch.os_epoch,
+            half_bytes=ch.os_half_bytes,
+            rank=ch.rank,
+            world_size=ch.world_size,
+            local_rows=local_rows,
+            row_bytes=row_bytes,
+            num_blocks=state.num_blocks,
+        )
+        return out
     cp_mnnvl_all_gather_interleave(
         src_c,
         out,
