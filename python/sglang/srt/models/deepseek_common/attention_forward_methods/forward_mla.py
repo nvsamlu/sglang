@@ -1522,7 +1522,10 @@ class DeepseekMLAForwardMixin:
                     cp_overlap.start_kv_gather(k_nope, k_pe_early)
                     cp_early_kv = True
 
-                if self._absorb_under_indexer_applies(
+                # called through the mixin (not self.) so the default-off path, which returns before touching any
+                # attribute, also holds for duck-typed modules (unit tests' SimpleNamespace stand-ins)
+                if DeepseekMLAForwardMixin._absorb_under_indexer_applies(
+                    self,
                     forward_batch,
                     q_lora,
                     prev_topk_indices,
