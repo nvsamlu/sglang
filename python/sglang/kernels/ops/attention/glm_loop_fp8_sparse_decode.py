@@ -88,8 +88,29 @@ def _q_spread(heads_per_group: int) -> bool:
     return True
 
 
-def _cpp_args(heads_per_group: int, cluster: int, mode: int, skip_pad: bool, q_spread: bool):
+# Campaign l3cmb-1 gather4 (opt-in: SGLANG_L3CMB1_G4; set_internal_state key l3cmb1_attn bit 2 recaptures): the
+# 8-head kernel loads KV rows by TMA gather4, four rows per instruction from lanes 0..3 of each warp, instead of one
+# lane-serialized bulk copy per row (kG4; per-bank tensor maps built and cached by the launcher). Bitwise. Read at
+# every call (as PADpush); g4_calls counts engagements.
+g4_calls = 0
+
+
+def _g4(heads_per_group: int) -> bool:
+    global g4_calls
+    if heads_per_group != 8:
+        return False
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_L3CMB1_G4.get():
+        return False
+    g4_calls += 1
+    return True
+
+
+def _cpp_args(heads_per_group: int, cluster: int, mode: int, skip_pad: bool, q_spread: bool, g4: bool = False):
     """Template arguments; the stock instance keeps its own (and its JIT cache key)."""
+    if g4:
+        return make_cpp_args(heads_per_group, cluster, mode, skip_pad, q_spread, True)
     if q_spread:
         return make_cpp_args(heads_per_group, cluster, mode, skip_pad, True)
     if skip_pad:
@@ -99,7 +120,7 @@ def _cpp_args(heads_per_group: int, cluster: int, mode: int, skip_pad: bool, q_s
 
 @cache_once
 def _jit_fp8_sparse_decode_module(
-    heads_per_group: int, cluster: int, skip_pad: bool = False, q_spread: bool = False
+    heads_per_group: int, cluster: int, skip_pad: bool = False, q_spread: bool = False, g4: bool = False
 ) -> Module:
     if not _toolchain_supported():
         raise RuntimeError(
@@ -111,7 +132,7 @@ def _jit_fp8_sparse_decode_module(
             f"{heads_per_group} and {cluster}"
         )
     # The stock module keeps its template arguments (and JIT cache key); PADpush / QSpread are a 4th / 5th one.
-    args = _cpp_args(heads_per_group, cluster, 0, skip_pad, q_spread)
+    args = _cpp_args(heads_per_group, cluster, 0, skip_pad, q_spread, g4)
     return load_jit(
         "glm_loop_fp8_sparse_decode",
         *args,
@@ -123,7 +144,7 @@ def _jit_fp8_sparse_decode_module(
 
 @cache_once
 def _jit_fp8_sparse_decode_lamport_module(
-    cluster: int, mode: int = 1, cuda_file: str = "", skip_pad: bool = False, q_spread: bool = False
+    cluster: int, mode: int = 1, cuda_file: str = "", skip_pad: bool = False, q_spread: bool = False, g4: bool = False
 ) -> Module:
     """The 8-head kernel whose output goes to a Lamport double buffer (campaign a1-lite); mode 2 adds the per-CTA
     store delay of the deadlock fuzz. ``cuda_file`` (absolute path) overrides the in-tree source (benches)."""
@@ -133,7 +154,7 @@ def _jit_fp8_sparse_decode_lamport_module(
         )
     if cluster not in (4, 8, 16) or mode not in (1, 2):
         raise RuntimeError(f"Lamport output: cluster 4, 8 or 16 and mode 1 or 2, got {cluster}, {mode}")
-    args = _cpp_args(8, cluster, mode, skip_pad, q_spread)
+    args = _cpp_args(8, cluster, mode, skip_pad, q_spread, g4)
     return load_jit(
         "glm_loop_fp8_sparse_decode_lamport",
         *args,
@@ -218,7 +239,11 @@ def sparse_mla_decode_fp8(
         )
     heads_per_group, cluster = _launch_config(rows=rows, num_heads=num_heads)
     module = _jit_fp8_sparse_decode_module(
-        heads_per_group, cluster, _skip_pad(num_heads, heads_per_group), _q_spread(heads_per_group)
+        heads_per_group,
+        cluster,
+        _skip_pad(num_heads, heads_per_group),
+        _q_spread(heads_per_group),
+        _g4(heads_per_group),
     )
     module.run(
         q[:, :num_heads, :_D_LATENT],
@@ -271,7 +296,7 @@ def sparse_mla_decode_fp8_lamport(
     if hpg != 8:
         raise ValueError(f"Lamport output needs the 8-head kernel, launch config {(hpg, cluster)}")
     module = _jit_fp8_sparse_decode_lamport_module(
-        cluster, 1 if skew_ns is None else 2, cuda_file, _skip_pad(num_heads, hpg), _q_spread(hpg)
+        cluster, 1 if skew_ns is None else 2, cuda_file, _skip_pad(num_heads, hpg), _q_spread(hpg), _g4(hpg)
     )
     module.run_lamport(
         q[:, :num_heads, :_D_LATENT],

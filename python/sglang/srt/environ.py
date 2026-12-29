@@ -1921,6 +1921,10 @@ class Envs:
     # (lane-serialized bulk-copy issue delayed warp 0's KV rows). Any 8-head launch (TP8 and TP16). Bitwise. Read per
     # call at capture (set_internal_state key l3cmb1_attn bit 1 recaptures). Off = stock.
     SGLANG_L3CMB1_QSPREAD = EnvBool(False)
+    # l3cmb-1 gather4 (campaign): the same kernel's KV rows by TMA gather4 (4 rows per instruction, per-bank tensor
+    # maps cached by the launcher) instead of one lane-serialized bulk copy per row. Any 8-head launch. Bitwise. Read
+    # per call at capture (set_internal_state key l3cmb1_attn bit 2 recaptures). Off = stock.
+    SGLANG_L3CMB1_G4 = EnvBool(False)
     # hop-1 (campaign) push AR early tail and K2b router aux split. The C++ launchers read these with getenv at
     # every host launch (launch.cuh push_ar_early_tail, router_k2b.cuh k2b_aux_split; nonzero = on), so a CUDA
     # graph keeps the value of its capture. Declared here so the push_ar_early_tail / k2b_aux_split

@@ -1088,29 +1088,37 @@ class SchedulerInternalStateController:
         return None
 
     def _validate_l3cmb1_attn(self, key: str, value: Any) -> None:
-        """l3cmb1_attn: bitmask 0..3 (1 = PADpush, 2 = QSpread), otherwise as the recapture flags (idle only,
-        control requests broadcast)."""
-        if isinstance(value, bool) or value not in (0, 1, 2, 3):
-            raise UpdateRejected(f"{key} must be an integer 0..3 (1 = padpush, 2 = qspread), got {value!r}.")
+        """l3cmb1_attn: bitmask 0..7 (1 = PADpush, 2 = QSpread, 4 = gather4), otherwise as the recapture flags (idle
+        only, control requests broadcast)."""
+        if isinstance(value, bool) or value not in range(8):
+            raise UpdateRejected(
+                f"{key} must be an integer 0..7 (1 = padpush, 2 = qspread, 4 = gather4), got {value!r}."
+            )
         self._validate_recapture_flag(key, 0)
 
     def _apply_l3cmb1_attn(self, key: str, value: Any) -> None:
-        """l3cmb-1 attention prologue/merge items, one recapture for both: SGLANG_L3CMB1_PADPUSH = bit 0,
-        SGLANG_L3CMB1_QSPREAD = bit 1 (both read per GLM LoopLM fp8 sparse decode call at capture); logs the calls
-        that took each while capturing. Bitwise."""
+        """l3cmb-1 attention prologue/merge items, one recapture for all: SGLANG_L3CMB1_PADPUSH = bit 0,
+        SGLANG_L3CMB1_QSPREAD = bit 1, SGLANG_L3CMB1_G4 = bit 2 (all read per GLM LoopLM fp8 sparse decode call at
+        capture); logs the calls that took each while capturing. Bitwise."""
         from sglang.kernels.ops.attention import glm_loop_fp8_sparse_decode as fp8_decode
 
-        before = int(envs.SGLANG_L3CMB1_PADPUSH.get()) | (int(envs.SGLANG_L3CMB1_QSPREAD.get()) << 1)
+        before = (
+            int(envs.SGLANG_L3CMB1_PADPUSH.get())
+            | (int(envs.SGLANG_L3CMB1_QSPREAD.get()) << 1)
+            | (int(envs.SGLANG_L3CMB1_G4.get()) << 2)
+        )
         envs.SGLANG_L3CMB1_PADPUSH.set(bool(value & 1))
         envs.SGLANG_L3CMB1_QSPREAD.set(bool(value & 2))
+        envs.SGLANG_L3CMB1_G4.set(bool(value & 4))
         self.scheduler.wait_for_launched_forward()
         fp8_decode.padpush_calls = 0
         fp8_decode.qspread_calls = 0
+        fp8_decode.g4_calls = 0
         draft_done, td, tt = self._recapture_draft_and_target()
         logger.info(
             f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} in {td:.1f} s, "
             f"target decode/verify graphs in {tt:.1f} s; l3cmb1 attention calls while capturing: padpush "
-            f"{fp8_decode.padpush_calls}, qspread {fp8_decode.qspread_calls}"
+            f"{fp8_decode.padpush_calls}, qspread {fp8_decode.qspread_calls}, g4 {fp8_decode.g4_calls}"
         )
         return None
 

@@ -109,7 +109,9 @@
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
 
+#include <array>
 #include <cstdint>
+#include <type_traits>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -300,6 +302,23 @@ SGL_DEVICE void mbar_wait(uint64_t* bar, uint32_t parity) {
       : "memory");
 }
 
+// kG4: four rows of a 2-D tensor map (one box each) into consecutive shared memory, completing tx bytes on `bar`.
+SGL_DEVICE void tma_gather4(uint32_t dst, const void* map, int32_t r0, int32_t r1, int32_t r2, int32_t r3,
+                            uint32_t bar) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, "
+      "%5, %6}], [%7];" ::"r"(dst),
+      "l"(map), "r"(0), "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(bar)
+      : "memory");
+}
+
+// kG4: adds `bytes` to the current phase's expected tx count, then `count` arrivals.
+SGL_DEVICE void mbar_expect_tx_arrive_n(uint32_t bar, uint32_t bytes, uint32_t count) {
+  asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(bytes) : "memory");
+  asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0], %1;\n}" ::"r"(bar), "r"(count)
+               : "memory");
+}
+
 }  // namespace ptx
 
 // The low / high fp8 pair of a 32-bit word as an MMA operand (bf16x2 on CUDA 13.2+, f16x2 on CUDA 13.0-13.1).
@@ -314,7 +333,8 @@ SGL_DEVICE uint32_t fp8_hi(uint32_t w) {
 // One key per tile row, contiguous (one bulk copy per row), addressed in 16-byte chunks. Rows
 // are padded by 16 bytes, an odd number of 16-byte units, so P.V's 32-bit column reads across
 // consecutive rows are bank-conflict free.
-struct KvLayout {
+template <bool kG4 = false>
+struct KvLayoutT {
   static constexpr int kRowBytes = kDkv;
   static constexpr int kRowStride = kRowBytes + 16;
   static constexpr int kChunksPerRow = kRowBytes / 16;
@@ -322,7 +342,39 @@ struct KvLayout {
     return row * kRowStride + 16 * chunk;
   }
 };
+// kG4 (8-head kernel; campaign l3cmb-1 gather4): KV rows arrive by TMA tile::gather4, four rows per instruction into
+// consecutive shared memory, from a 128-byte aligned destination. Rows are 608 bytes apart (38 16-byte units: groups
+// of 4 rows are 19 x 128 B) at a permutation inside each 16-row slice: row x = 8h + 4b2 + 2b1 + b0 sits at
+// 8h + 4b0 + 2b2 + b1, so the gather group (h, b0) = rows a, a+2, a+4, a+6 (a = 8h + b0) is contiguous. Q.K's rows
+// (r, r+4) then sit 1216 B apart (64 mod 128) and P.V's rows (a, a+2, a+4, a+6) at 32-byte offsets 0, 96, 64, 32
+// mod 128: bank-conflict free as at the 592-byte stride (checked by simulating every Q.K phase and P.V load).
+template <>
+struct KvLayoutT<true> {
+  static constexpr int kRowBytes = kDkv;
+  static constexpr int kRowStride = kRowBytes + 32;
+  static constexpr int kChunksPerRow = kRowBytes / 16;
+  SGL_DEVICE static int perm_row(int row) {
+    const int x = row & 15;
+    return (row & ~15) | (x & 8) | ((x & 1) << 2) | ((x >> 1) & 2) | ((x >> 1) & 1);
+  }
+  SGL_DEVICE static int offset(int row, int chunk) {
+    return perm_row(row) * kRowStride + 16 * chunk;
+  }
+};
+using KvLayout = KvLayoutT<false>;
 static_assert(KvLayout::kRowBytes % 16 == 0, "bulk copies move 16-byte units");
+static_assert((4 * KvLayoutT<true>::kRowStride) % 128 == 0, "gather4 groups start 128-byte aligned");
+
+// kG4's tensor maps: [slots, 144] u32 views of the KV banks, box [1, 152] (the last 8 words of a 608-byte shared
+// memory row are out of bounds and zero-filled), passed as their own __grid_constant__ kernel parameter; other
+// builds pass the empty NoKvMaps.
+struct KvMaps {
+  CUtensorMap a;
+  CUtensorMap b;
+};
+struct NoKvMaps {};
+template <bool kG4>
+using KvMapsArg = std::conditional_t<kG4, KvMaps, NoKvMaps>;
 
 // P.V (8 heads): warp w owns chunks 4w .. 4w + 3 as pairs (4w + 2j, 4w + 2j + 1), j = 0, 1;
 // lanes with lane_group < 4 read the first chunk of a pair, the others the second.
@@ -330,14 +382,14 @@ SGL_DEVICE int pv_chunk(int warp, int pair) {
   return 4 * warp + 2 * pair;
 }
 
-template <int kHeads, uint32_t kCluster>
+template <int kHeads, uint32_t kCluster, bool kG4 = false>
 struct SharedStorage {
   static_assert(kHeads == 8 || kHeads == 16);
   static constexpr int kSliceDims = kDv / kCluster;       // output dims each rank merges and stores
   static constexpr int kKvBuffers = kHeads == 8 ? 2 : 1;  // the 16-head layout has room for one
   // KV tiles; in the 16-head kernel kv_tile[0] holds this CTA's fp32 partial O [16][512] after the
   // last tile.
-  uint8_t kv_tile[kKvBuffers][kTileRows * KvLayout::kRowStride];
+  uint8_t kv_tile[kKvBuffers][kTileRows * KvLayoutT<kG4>::kRowStride];
   float recv_out[kCluster][kHeads][kSliceDims];  // every rank's partial O for this rank's dim slice
   float recv_max_sum[kCluster][kHeads][2];       // every rank's (max, sum) per head
   uint16_t probs[kHeads][kProbStride];           // P in bf16, [head][tile row]
@@ -360,14 +412,19 @@ static_assert(
 // and the cluster merge. kMode: 0 stock (plain output stores), 1 Lamport output half, 2 = 1 + fuzz skew.
 // kSkipPadHeads (8-head kernel; campaign l3cmb-1 PADpush): the cluster merge moves only the heads that exist
 // (TP16: 4 of the group's 8), see pushed_heads().
-template <int kHeads, uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false>
+// kG4 (8-head kernel; campaign l3cmb-1 gather4): KV rows by TMA gather4 (KvLayoutT<true>), see issue_tile().
+template <int kHeads, uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false, bool kG4 = false>
 struct CtaContext {
-  using Storage = SharedStorage<kHeads, kCluster>;
+  using Storage = SharedStorage<kHeads, kCluster, kG4>;
+  using KvLayout = KvLayoutT<kG4>;
   static constexpr int kSliceDims = Storage::kSliceDims;
   static constexpr uint32_t kRecvBytes = kCluster * (kHeads * kSliceDims * 4 + kHeads * 2 * 4);
   static_assert(!kSkipPadHeads || kHeads == 8, "kSkipPadHeads: 8-head kernel only");
+  static_assert(!kG4 || kHeads == 8, "kG4: 8-head kernel only");
 
   const Params& params;
+  const void* kv_map_a = nullptr;  // kG4: generic addresses of the kernel's tensor-map parameter
+  const void* kv_map_b = nullptr;
   Storage& smem;
   int rank;        // cluster rank: which share of each bank's keys
   int row;         // query row
@@ -488,6 +545,37 @@ struct CtaContext {
     const bool has_key = slot >= 0;
     const int buffer = tile % Storage::kKvBuffers;
     uint8_t* dst = smem.kv_tile[buffer] + KvLayout::offset(r, 0);
+    if constexpr (kG4) {
+      // Lane g < 4 gathers group g = rows a, a+2, a+4, a+6 of the warp's 16 (a = 8 (g >> 1) + (g & 1); row x's slot
+      // is in lanes 2x and 2x + 1) into permuted rows 4g .. 4g + 3. A bulk copy or gather takes uniform operands, so
+      // per-lane copies issue one lane at a time: 4 gathers per warp instead of 16 row copies. Lane 0 posts the
+      // warp's tx bytes and its 16 row arrivals before any copy. Masked slots (-1) are out-of-bounds rows, which the
+      // TMA zero-fills; a group with no key is not gathered, and its rows are zeroed below when the warp has a key.
+      if ((tid & 1) == 0) smem.row_valid[buffer][r] = has_key;
+      const int g = lane & 3;
+      const int a = ((g >> 1) << 3) | (g & 1);
+      const int s0 = __shfl_sync(0xffffffffu, slot, 2 * a);
+      const int s1 = __shfl_sync(0xffffffffu, slot, 2 * a + 4);
+      const int s2 = __shfl_sync(0xffffffffu, slot, 2 * a + 8);
+      const int s3 = __shfl_sync(0xffffffffu, slot, 2 * a + 12);
+      const bool group_has_key = (s0 >= 0) || (s1 >= 0) || (s2 >= 0) || (s3 >= 0);
+      const uint32_t groups = __ballot_sync(0xffffffffu, lane < 4 && group_has_key);
+      const uint32_t bar = device::ptx::to_shared(&smem.kv_bar[buffer]);
+      if (lane == 0)
+        ptx::mbar_expect_tx_arrive_n(bar, static_cast<uint32_t>(__popc(groups)) * 4u * KvLayout::kRowStride, 16u);
+      __syncwarp();
+      if (lane < 4 && group_has_key)
+        ptx::tma_gather4(
+            device::ptx::to_shared(smem.kv_tile[buffer] + (16 * warp + 4 * g) * KvLayout::kRowStride),
+            is_bank_a ? kv_map_a : kv_map_b, s0, s1, s2, s3, bar);
+      const int x = r & 15;
+      if (groups != 0u && !((groups >> (((x >> 3) << 1) | (x & 1))) & 1u)) {
+#pragma unroll
+        for (int j = 0; j < KvLayout::kChunksPerRow / 2; ++j)
+          *reinterpret_cast<uint4*>(dst + 16 * ((tid & 1) + 2 * j)) = make_uint4(0, 0, 0, 0);
+      }
+      return;
+    }
     if ((tid & 1) == 0) {
       smem.row_valid[buffer][r] = has_key;
       if (has_key) {
@@ -605,14 +693,24 @@ struct CtaContext {
 // lanes 0..15 of warp 0. A bulk copy takes uniform operands, so per-lane copies issue one lane at a time (~60 ns each
 // on GB300): warp 0's 16 query copies held back its own 16 KV-row copies by ~1 us, and tile 0's barrier waits for
 // every row. Bitwise (the same bytes land in the same shared memory).
-template <uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false, bool kQSpread = false>
-__global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __grid_constant__ Params params) {
+// kG4 (campaign l3cmb-1 gather4, opt-in): KV rows by TMA gather4 (CtaContext::issue_tile), the tensor maps in `maps`.
+// Bitwise (the same bytes, at other shared-memory rows). Its Lamport phase word is read after the KV copies are issued:
+// with the phase read right after the PDL wait, ptxas placed its `& 1` before PREEXIT in this build, and every warp
+// stalled ~0.3-0.4 us on the load (other builds keep the early read, which they schedule without the stall).
+template <uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false, bool kQSpread = false, bool kG4 = false>
+__global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __grid_constant__ Params params,
+                                                                        const __grid_constant__ KvMapsArg<kG4> maps) {
   constexpr int kHeads = 8;
-  using Context = CtaContext<kHeads, kCluster, kMode, kSkipPadHeads>;
+  using Context = CtaContext<kHeads, kCluster, kMode, kSkipPadHeads, kG4>;
   using Storage = typename Context::Storage;
+  using KvLayout = typename Context::KvLayout;
   extern __shared__ __align__(128) uint8_t smem_raw[];
   Storage& smem = *reinterpret_cast<Storage*>(smem_raw);
   Context cta(params, smem);
+  if constexpr (kG4) {
+    cta.kv_map_a = &maps.a;
+    cta.kv_map_b = &maps.b;
+  }
   const int tid = cta.tid, warp = cta.warp, lane = cta.lane;
   const int lane_group = cta.lane_group, lane_in_group = cta.lane_in_group;
 
@@ -620,7 +718,7 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
   // then wait before touching global memory.
   cta.init_barriers();
   device::PDLWaitPrimary<true>();
-  if constexpr (kMode != 0) {
+  if constexpr (kMode != 0 && !kG4) {
     // The consumer flips the phase only after it has read every CTA's output, so this read (after the
     // wait: the previous consumer is complete) sees this call's half; the value is used only by the stores.
     const uint32_t phase = ptx::ld_relaxed_gpu_u32(params.lamport_phase) & 1u;
@@ -665,6 +763,11 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
   }
   if (cta.num_tiles > 0) cta.issue_tile(0, slot0);
   if (cta.num_tiles > 1) cta.issue_tile(1, slot1);
+  if constexpr (kMode != 0 && kG4) {
+    // As above, read after the copies are issued (still after the PDL wait); a stall here overlaps the q / KV waits.
+    const uint32_t phase = ptx::ld_relaxed_gpu_u32(params.lamport_phase) & 1u;
+    cta.lamport_out = params.out + static_cast<int64_t>(phase) * params.lamport_half;
+  }
 
   // ---- Q^T fragments (B operand), held in registers ----
   // k-step 4J + i covers dims D = 64J + 16 lane_in_group + 4i + {0..3}; k slots (2t, 2t+1) hold
@@ -1120,26 +1223,66 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
  *         bitwise, the padding heads are never stored). Campaign l3cmb-1 PADpush, opt-in.
  * \tparam kQSpread       8 heads per group only: the query bulk copies are spread over warps 1..8 (bitwise).
  *         Campaign l3cmb-1 QW, opt-in.
+ * \tparam kG4            8 heads per group only: KV rows by TMA gather4 from per-bank tensor maps (bitwise; rows
+ *         608 B apart in shared memory, +4.6 KB). Campaign l3cmb-1 gather4, opt-in.
  */
-template <uint32_t kHeadsPerGroup, uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false, bool kQSpread = false>
+template <
+    uint32_t kHeadsPerGroup,
+    uint32_t kCluster,
+    int kMode = 0,
+    bool kSkipPadHeads = false,
+    bool kQSpread = false,
+    bool kG4 = false>
 struct GlmLoopFp8SparseDecode {
   static_assert(kHeadsPerGroup == 8 || kHeadsPerGroup == 16);
   static_assert(kCluster == 4 || kCluster == 8 || kCluster == 16);
   static_assert(kMode == 0 || (kHeadsPerGroup == 8 && (kMode == 1 || kMode == 2)), "Lamport output: 8-head kernel");
   static_assert(!kSkipPadHeads || kHeadsPerGroup == 8, "kSkipPadHeads: 8-head kernel only");
   static_assert(!kQSpread || kHeadsPerGroup == 8, "kQSpread: 8-head kernel only");
+  static_assert(!kG4 || kHeadsPerGroup == 8, "kG4: 8-head kernel only");
   // if constexpr, not ?:, so a module instantiates (and compiles) only its own kernel.
   static constexpr auto pick_kernel() {
     if constexpr (kHeadsPerGroup == 8) {
-      return device::glm_loop_fp8_decode::fp8_sparse_decode_h8_kernel<kCluster, kMode, kSkipPadHeads, kQSpread>;
+      return device::glm_loop_fp8_decode::fp8_sparse_decode_h8_kernel<kCluster, kMode, kSkipPadHeads, kQSpread, kG4>;
     } else {
       return device::glm_loop_fp8_decode::fp8_sparse_decode_h16_kernel<kCluster>;
     }
   }
   static constexpr auto kKernel = pick_kernel();
   static constexpr std::size_t kSmemBytes =
-      sizeof(device::glm_loop_fp8_decode::SharedStorage<kHeadsPerGroup, kCluster>);
+      sizeof(device::glm_loop_fp8_decode::SharedStorage<kHeadsPerGroup, kCluster, kG4>);
   static_assert(kSmemBytes <= 232448, "over the 227 KB shared-memory limit");
+
+  // kG4: the [slots, 144] u32 tensor map of a KV bank (box [1, 152]), cached per (base, slots, row stride): a map
+  // depends on nothing else, so a reused address with the same shape gets the same map. Graph capture bakes the map
+  // into the launch; eager calls hit the cache.
+  static CUtensorMap kv_map(const void* base, int64_t slots, int64_t row_stride) {
+    struct Entry {
+      const void* base = nullptr;
+      int64_t slots = -1, row_stride = -1;
+      CUtensorMap map{};
+    };
+    static thread_local std::array<Entry, 4> cache{};
+    static thread_local int next = 0;
+    for (const auto& e : cache)
+      if (e.base == base && e.slots == slots && e.row_stride == row_stride) return e.map;
+    CHECK_HOST(row_stride % 16 == 0 && reinterpret_cast<uintptr_t>(base) % 16 == 0 && slots < (int64_t{1} << 31))
+        << "glm_loop_fp8_sparse_decode gather4: kv base / row stride " << row_stride << " / slots " << slots;
+    namespace d = device::glm_loop_fp8_decode;
+    auto& e = cache[next];
+    next = (next + 1) % static_cast<int>(cache.size());
+    e.base = base;
+    e.slots = slots;
+    e.row_stride = row_stride;
+    e.map = host::tma::make_map(
+        base,
+        CU_TENSOR_MAP_DATA_TYPE_UINT32,
+        {static_cast<cuuint64_t>(d::kDkv / 4), static_cast<cuuint64_t>(slots)},
+        {static_cast<cuuint64_t>(row_stride)},
+        {static_cast<cuuint32_t>(d::KvLayoutT<true>::kRowStride / 4), 1},
+        {.l2_promotion = CU_TENSOR_MAP_L2_PROMOTION_NONE});
+    return e.map;
+  }
 
   /**
    * \param q          [rows, H, 512] bf16 latent query, last dim contiguous
@@ -1345,8 +1488,19 @@ struct GlmLoopFp8SparseDecode {
             reinterpret_cast<const void*>(kKernel), cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
       });
     }
-    LaunchKernel(dim3{kCluster, 1, static_cast<uint32_t>(z)}, d::kThreads, device, kSmemBytes)
-        .config({.use_pdl = true, .cluster_dim = dim3{kCluster}})(kKernel, params);
+    if constexpr (kHeadsPerGroup == 8) {
+      d::KvMapsArg<kG4> maps{};
+      if constexpr (kG4) {
+        maps.a = kv_map(kv_a.data_ptr(), kv_a.size(0), kv_a.stride(0));
+        maps.b = kv_b.has_value() ? kv_map(kv_b.value().data_ptr(), kv_b.value().size(0), kv_b.value().stride(0))
+                                  : maps.a;
+      }
+      LaunchKernel(dim3{kCluster, 1, static_cast<uint32_t>(z)}, d::kThreads, device, kSmemBytes)
+          .config({.use_pdl = true, .cluster_dim = dim3{kCluster}})(kKernel, params, maps);
+    } else {
+      LaunchKernel(dim3{kCluster, 1, static_cast<uint32_t>(z)}, d::kThreads, device, kSmemBytes)
+          .config({.use_pdl = true, .cluster_dim = dim3{kCluster}})(kKernel, params);
+    }
   }
 };
 
