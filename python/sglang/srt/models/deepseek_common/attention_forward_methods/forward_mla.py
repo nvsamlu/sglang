@@ -416,6 +416,27 @@ def _mega_back_fold_request(module, forward_batch, attention_output_gate) -> boo
     return True
 
 
+def _plmk2_back_claims(module, forward_batch, q_nope_out, attention_output_gate) -> bool:
+    """SGLANG_PLMK2_BACK=1: whether plmk-2's fused back pair will take this call's W_UV + o_proj (then the
+    mega back unit is not offered the W_UV fold)."""
+    if envs.SGLANG_PLMK2_BACK.get() != 1:
+        return False
+    from sglang.srt.kernel_plugins.nvidia import plmk2_back_binding
+
+    return plmk2_back_binding.claims(
+        module, forward_batch, int(q_nope_out.shape[0]), attention_output_gate
+    )
+
+
+def _absorb_output_tail(module, output, topk_indices):
+    """_finish_absorb_output's return for an o_proj output produced elsewhere."""
+    if module.loop_return_topk:
+        return output, topk_indices
+    if module.next_skip_topk is None:
+        return output
+    return output, topk_indices if module.next_skip_topk else None
+
+
 def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_indices):
     if attention_output_gate is not None:
         attn_bmm_output = _apply_attention_output_gate(
@@ -2028,7 +2049,9 @@ class DeepseekMLAForwardMixin:
                     ),
                 )
             else:
-                fold_offered = _mega_back_fold_request(
+                fold_offered = not _plmk2_back_claims(
+                    self, forward_batch, q_nope_out, attention_output_gate
+                ) and _mega_back_fold_request(
                     self, forward_batch, attention_output_gate
                 )
                 attn_output = self.attn_mqa(
@@ -2203,6 +2226,14 @@ class DeepseekMLAForwardMixin:
             )
             from sglang.srt.model_executor.runner import get_is_capture_mode
 
+            if envs.SGLANG_PLMK2_BACK.get() == 1:
+                from sglang.srt.kernel_plugins.nvidia import plmk2_back_binding
+
+                fused_out = plmk2_back_binding.run(
+                    self, attn_output, forward_batch, attention_output_gate
+                )
+                if fused_out is not None:
+                    return _absorb_output_tail(self, fused_out, topk_indices)
             if (
                 get_is_capture_mode()
                 and not is_batch_invariant_mode_enabled()

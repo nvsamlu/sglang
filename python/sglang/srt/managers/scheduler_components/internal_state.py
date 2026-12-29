@@ -265,6 +265,9 @@ class SchedulerInternalStateController:
                 self._validate_glm54_mega, self._apply_glm54_mega
             ),
             "mk2_k2b": _UpdateHandler(self._validate_mk2_k2b, self._apply_mk2_k2b),
+            "plmk2_back": _UpdateHandler(
+                self._validate_plmk2_back, self._apply_plmk2_back
+            ),
             "prefill_share_small_tokens": _UpdateHandler(
                 self._validate_prefill_share, self._apply_prefill_share
             ),
@@ -541,6 +544,36 @@ class SchedulerInternalStateController:
             f"{key}: {before} -> {int(value)}; target decode/verify graphs recaptured in "
             f"{time.perf_counter() - t0:.1f} s; K2b calls while capturing: "
             f"{flashinfer_trtllm.mk2_k2b_engaged_calls}"
+        )
+        return None
+
+    def _validate_plmk2_back(self, key: str, value: Any) -> None:
+        """plmk-2 measurement switch for paired same-server A/Bs: sets SGLANG_PLMK2_BACK (0/1), then
+        recaptures the target's decode / verify CUDA graphs, where the fused back pair (W_UV + MXFP8 +
+        o_proj + push) engages or not. Idle only."""
+        if isinstance(value, bool) or value not in (0, 1):
+            raise UpdateRejected(f"{key} must be the integer 0 or 1, got {value!r}.")
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_plmk2_back(self, key: str, value: Any) -> None:
+        import time
+
+        from sglang.srt.kernel_plugins.nvidia import plmk2_back_binding
+
+        before = envs.SGLANG_PLMK2_BACK.get()
+        envs.SGLANG_PLMK2_BACK.set(int(value))
+        self.scheduler.wait_for_launched_forward()
+        plmk2_back_binding.engaged_calls = 0
+        t0 = time.perf_counter()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; target decode/verify graphs recaptured in "
+            f"{time.perf_counter() - t0:.1f} s; fused back calls while capturing: "
+            f"{plmk2_back_binding.engaged_calls}"
         )
         return None
 

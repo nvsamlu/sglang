@@ -1771,6 +1771,12 @@ class Envs:
     # Default 2 (campaign: TP8 K5 C1 -0.105 ms/verify step paired, -0.16 fresh servers); needs
     # sgl-nvidia-mega with glm5_4 (the engine bundle's MEGA install), else a warning and stock.
     SGLANG_GLM54_MEGA_BACK = EnvInt(2)
+    # plmk-2 (campaign) S3: GLM-5.4 captured decode / verify at 8 heads per rank (TP8), 1-16 rows, where the
+    # o_proj push into the one-shot TP plane is armed: one kernel runs W_UV + MXFP8 + o_proj + the push
+    # (sgl-nvidia-mega persist/back_tc) in place of bf16_bmm_small_m_mxfp8 -> o_proj push; bit-identical. Such a
+    # slot withholds W_UV from the mega back unit (SGLANG_GLM54_MEGA_BACK=2 still runs its attention).
+    # 0: stock. kernel_plugins/nvidia/plmk2_back_binding.py; the plmk2_back set_internal_state key recaptures.
+    SGLANG_PLMK2_BACK = EnvInt(0)
     # GLM-5.4 captured decode / verify at 8 or 16 heads per rank, <= 8 rows, on the slots
     # whose indexer does not run: sgl-nvidia-mega's front unit (1) runs qkv_a, the q_a /
     # kv_a norms, q_b, the W_UK absorb, MRoPE and the e4m3 KV row write in one launch.

@@ -285,6 +285,12 @@ class CustomAllReduceFusion:
             self._oproj_pushed = (out.data_ptr(), tuple(out.shape), keep_alive)
             return out
 
+        def _plmk2_register(out: torch.Tensor, keep_alive: tuple) -> None:
+            # plmk-2 fused back pair: its kernel pushed this layer's o_proj partial itself.
+            assert self._oproj_pushed is None
+            self._oproj_pushed = (out.data_ptr(), tuple(out.shape), tuple(keep_alive))
+
+        _push.plmk2_register = _plmk2_register
         attn.o_proj_push = _push
         try:
             yield
