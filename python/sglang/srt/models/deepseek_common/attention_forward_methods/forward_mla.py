@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 import torch
 
 from sglang.kernels.ops.attention.mla_qk_prep import absorbed_bmm_concat_cast_q_fp8
+from sglang.kernels.ops.gemm import pfk5_glue
 from sglang.kernels.ops.gemm.bf16_bmm_small_m import (
     bf16_bmm_small_m,
     bf16_bmm_small_m_mxfp8,
@@ -435,6 +436,64 @@ def _absorb_output_tail(module, output, topk_indices):
     if module.next_skip_topk is None:
         return output
     return output, topk_indices if module.next_skip_topk else None
+
+
+def _pfk5_born_q_applies(
+    module,
+    forward_batch,
+    *,
+    q_nope,
+    q_pe,
+    cp_overlap,
+    kv_b_lora,
+    llama_4_scaling,
+    fuse_rope_for_trtllm_mla,
+) -> bool:
+    """pfk-5 R1 (SGLANG_PFK5_GLUE & 1): the CP interleave prefill's plain W_UK bmm path, whose
+    backend (raw-fp8 DSA KV: trtllm / prims_ts) takes a merged e4m3 query when q_rope is None."""
+    return bool(
+        pfk5_glue.glue_mask() & 1
+        and cp_overlap is not None
+        and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        and module.use_dsa
+        and module.rotary_emb is not None
+        and not fuse_rope_for_trtllm_mla
+        and not module.needs_unfused_mla_qkv
+        and not module._kv_cache_saved_early
+        and not module._q8kv8_qprep_overlap_pending
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and kv_b_lora is None
+        and llama_4_scaling is None
+        and module.dcp_size == 1
+        and not module.use_deep_gemm_bmm
+        and module.kv_lora_rank + module.qk_rope_head_dim == 576
+        and getattr(get_attn_backend(), "kv_cache_dtype", None) == torch.float8_e4m3fn
+        and uses_raw_fp8_dsa_kv_layout(
+            getattr(get_attn_backend(), "dsa_prefill_impl", None)
+        )
+        and not is_batch_invariant_mode_enabled()
+        and pfk5_glue.wuk_born_q_supported(q_nope, module.w_kc, q_pe)
+    )
+
+
+def _pfk5_finish_born_q(module, q_nope, q_pe, k_nope, k_pe):
+    """Build the merged e4m3 query [T, H, kv_lora_rank + rope] from q_nope (pre-absorb) and the
+    rotated q_pe. The backend's merged-query contract wants fp8 K whenever it stores KV; any
+    other K (or a q_pe the kernel cannot take) gets the stock bf16 W_UK output."""
+    k_fp8 = (
+        k_nope is not None
+        and k_pe is not None
+        and k_nope.dtype == torch.float8_e4m3fn
+        and k_pe.dtype == torch.float8_e4m3fn
+    )
+    stores_kv = module.save_kv_cache and not module._kv_cache_saved_early
+    if (stores_kv and not k_fp8) or not pfk5_glue.wuk_born_q_supported(
+        q_nope, module.w_kc, q_pe
+    ):
+        pfk5_glue.CALLS["r1_fallback"] += 1
+        return torch.bmm(q_nope.transpose(0, 1), module.w_kc).transpose(0, 1), q_pe
+    pfk5_glue.CALLS["r1"] += 1
+    return pfk5_glue.wuk_born_q_fp8_tma(q_nope, module.w_kc, q_pe), None
 
 
 def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_indices):
@@ -1527,6 +1586,7 @@ class DeepseekMLAForwardMixin:
             llama_4_scaling=llama_4_scaling,
         )
         _fused_split_prep = False
+        _pfk5_born_q = False
         if q_nope_out_alt is not None:
             q_nope_out = q_nope_out_alt
         elif q_replicate_active:
@@ -1753,9 +1813,24 @@ class DeepseekMLAForwardMixin:
                     q_nope_out = bf16_bmm_small_m(q_nope, self.w_kc).transpose(0, 1)
             else:
                 _fused_split_prep = False
-                q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
+                _pfk5_born_q = _pfk5_born_q_applies(
+                    self,
+                    forward_batch,
+                    q_nope=q_nope,
+                    q_pe=q_pe,
+                    cp_overlap=cp_overlap,
+                    kv_b_lora=kv_b_lora,
+                    llama_4_scaling=llama_4_scaling,
+                    fuse_rope_for_trtllm_mla=fuse_rope_for_trtllm_mla,
+                )
+                if _pfk5_born_q:
+                    # pfk-5 R1: W_UK runs in the born-fp8 q kernel once q_pe is rotated.
+                    q_nope_out = None
+                else:
+                    q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
 
-            q_nope_out = q_nope_out.transpose(0, 1)
+            if q_nope_out is not None:
+                q_nope_out = q_nope_out.transpose(0, 1)
             if _SGLANG_EXPERIMENTAL_LORA_OPTI:
                 from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
                     kv_b_lora_q_apply,
@@ -1911,6 +1986,8 @@ class DeepseekMLAForwardMixin:
                 topk_indices,
                 defer_materialization=fuse_rope_for_trtllm_mla,
             )
+            if _pfk5_born_q:
+                q_nope_out, q_pe = _pfk5_finish_born_q(self, q_nope, q_pe, k_nope, k_pe)
         else:
             k_nope, k_pe = prepare_kv_for_attention(
                 self,
@@ -2248,6 +2325,22 @@ class DeepseekMLAForwardMixin:
             ):
                 attn_bmm_output = Mxfp8SwizzledInput(
                     *bf16_bmm_small_m_mxfp8(attn_output, self.w_vc)
+                )
+                return _finish_absorb_output(
+                    self, attn_bmm_output, attention_output_gate, topk_indices
+                )
+            if (
+                pfk5_glue.glue_mask() & 2
+                and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+                and not is_batch_invariant_mode_enabled()
+                and accepts_mxfp8_swizzled_input(self.o_proj)
+                and pfk5_glue.wuv_supported(attn_output, self.w_vc)
+            ):
+                # pfk-5 R2: W_UV with the o_proj MXFP8 quantization in its epilogue (bitwise vs
+                # project_mla_values + mxfp8_quantize_swizzled).
+                pfk5_glue.CALLS["r2"] += 1
+                attn_bmm_output = Mxfp8SwizzledInput(
+                    *pfk5_glue.wuv_bmm_mxfp8_tma(attn_output, self.w_vc)
                 )
                 return _finish_absorb_output(
                     self, attn_bmm_output, attention_output_gate, topk_indices

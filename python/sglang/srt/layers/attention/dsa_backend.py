@@ -243,9 +243,10 @@ def _check_loop_padded_query(
     """
     if not layer.loop_padded_query or q_rope is not None:
         return False
-    if q.dtype == torch.float8_e4m3fn and dsa_impl == "trtllm":
+    if q.dtype == torch.float8_e4m3fn and uses_raw_fp8_dsa_kv_layout(dsa_impl):
         # depk-3: a merged e4m3 query (the GLM-5.4 DEP front's) for the trtllm
-        # route, which the bf16 padded buffer never is.
+        # route, which the bf16 padded buffer never is; pfk-5 R1's born-fp8 CP
+        # prefill query takes the same contract on prims_ts.
         return False
     if dsa_impl != "flashmla_sparse" or attn_sink is not None:
         raise RuntimeError(

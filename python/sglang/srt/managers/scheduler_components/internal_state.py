@@ -69,12 +69,18 @@ class SchedulerInternalStateController:
             self._add_rust_server,
             self._add_env_vars,
             self._add_chain_topp,
+            self._add_pfk5_glue,
         ):
             contribute(state)
         # A bound signal handler is not msgpack-serializable, and no reader
         # consumes it.
         state.pop("custom_sigquit_handler", None)
         return GetInternalStateReqOutput(internal_state=msgspec_to_builtins(state))
+
+    def _add_pfk5_glue(self, state: Dict[str, Any]) -> None:
+        from sglang.kernels.ops.gemm import pfk5_glue
+
+        state["pfk5_glue"] = {"mask": pfk5_glue.glue_mask(), "calls": dict(pfk5_glue.CALLS)}
 
     def _add_topology(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
@@ -272,6 +278,9 @@ class SchedulerInternalStateController:
             "moek2_t1": _UpdateHandler(self._validate_moek_c1, self._apply_moek2_t1),
             "depmk_back": _UpdateHandler(
                 self._validate_depmk_back, self._apply_depmk_back
+            ),
+            "pfk5_glue": _UpdateHandler(
+                self._validate_pfk5_glue, self._apply_pfk5_glue
             ),
             "prefill_share_small_tokens": _UpdateHandler(
                 self._validate_prefill_share, self._apply_prefill_share
@@ -673,6 +682,56 @@ class SchedulerInternalStateController:
             f"{key}: {before} -> {int(value)}; target decode/verify graphs recaptured in "
             f"{time.perf_counter() - t0:.1f} s; DEP back calls while capturing: "
             f"{depmk_back_binding.engaged_calls}"
+        )
+        return None
+
+    def _validate_pfk5_glue(self, key: str, value: Any) -> None:
+        """pfk-5 measurement switch for paired same-server A/Bs: sets the SGLANG_PFK5_GLUE mask
+        (0..3; 1: R1 born-fp8 CP prefill query, 2: R2 W_UV + MXFP8 o_proj input), then releases
+        and recaptures the target's prefill CUDA graphs, where the gates decide. Idle only."""
+        if isinstance(value, bool) or value not in (0, 1, 2, 3):
+            raise UpdateRejected(f"{key} must be the integer 0, 1, 2 or 3, got {value!r}.")
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_pfk5_glue(self, key: str, value: Any) -> None:
+        import gc
+        import time
+
+        import torch
+
+        from sglang.kernels.ops.gemm import pfk5_glue
+
+        before = pfk5_glue.set_glue_mask(int(value))
+        self.scheduler.wait_for_launched_forward()
+        runner = self.scheduler.tp_worker.model_runner
+        old = runner.prefill_cuda_graph_runner
+        if old is None or old is runner.eager_runner:
+            logger.info(f"{key}: {before} -> {int(value)}; eager prefill, nothing to recapture")
+            return None
+        pfk5_glue.CALLS.clear()
+        t0 = time.perf_counter()
+        torch.cuda.synchronize()
+        old.backend.cleanup()
+        runner.prefill_cuda_graph_runner = None
+        del old
+        torch.cuda.synchronize()
+        frozen = gc.get_freeze_count() > 0
+        gc.unfreeze()
+        try:
+            gc.collect()
+            runner.init_prefill_cuda_graph()
+            torch.cuda.synchronize()
+        finally:
+            if frozen:
+                gc.freeze()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; target prefill graphs recaptured in "
+            f"{time.perf_counter() - t0:.1f} s; fused calls while capturing: "
+            f"{dict(pfk5_glue.CALLS)}"
         )
         return None
 
