@@ -17,6 +17,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <unordered_set>
 
 namespace sglang::host::distributed::push {
@@ -46,6 +47,8 @@ inline void push_ar_apply_smem_carveout(K kernel) {
   const auto key = reinterpret_cast<const void*>(kernel);
   if (!done.insert(key).second) return;
   CHECK_CUDA(::cudaFuncSetAttribute(key, cudaFuncAttributePreferredSharedMemoryCarveout, value));
+  // engine-3 (campaign): one line per kernel instantiation so server logs prove the carveout engaged.
+  std::fprintf(stderr, "[push AR] SGLANG_PUSH_AR_SMEM_CARVEOUT=%d set on push kernel #%zu\n", value, done.size());
 }
 
 // How an entry compiles its 1-shot kernel: bit flags, or-ed into the `kFlags` template argument.
