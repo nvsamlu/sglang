@@ -31,6 +31,10 @@ struct PushParams {
   typename EpilogueT::Params epilogue;
   PushWorkSpace<kWorldSize> ws;
   uint32_t rank;
+  // Early tail (SGLANG_PUSH_AR_EARLY_TAIL, default 0; 1-shot only): the slot reset runs right after the poll, before
+  // the epilogue, and the epoch commit right after the push (in the post-push window) or, with kPrePushed, right after
+  // the poll (after this rank's producer has read the phase). The grid then ends at the epilogue's stores.
+  uint32_t early_tail;
 };
 
 #define AR_PUSH                                   \
@@ -81,6 +85,15 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
   }
 
   if constexpr (kTriggerAfterPush) PDLTriggerSecondary<kUsePDL>();
+  // early tail, not pre-pushed: every thread read the phase at entry, so the CTA counts itself in now, in the window
+  // where the poll would only wait for the peers' partials (the phase flips once every CTA has committed)
+  const bool early_tail = p.early_tail != 0;  // block-uniform (kernel parameter)
+  if constexpr (!kPrePushed) {
+    if (early_tail) {
+      __syncthreads();
+      epoch.commit(blockIdx.x * kClusterSize + blockIdx.y, gridDim.x * kClusterSize);
+    }
+  }
   const auto epilogue = EpilogueT{p.epilogue, row, col, vid};
 
   // poll: every rank's partial, summed in rank order and rounded to bf16
@@ -93,18 +106,33 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
     }
   }();
 
+  const auto reset_slots = [&] {
+    if constexpr (kSkipSelfSlot) {
+      poll.reset_except(p.rank, vid);
+    } else {
+      poll.reset(vid);
+    }
+  };
+  if (early_tail) {
+    // the partials are in registers: restore this phase's empty markers now (peers write this phase again only after
+    // this grid ends), so the stores drain under the epilogue's cluster exchange
+    reset_slots();
+    if constexpr (kPrePushed) {
+      __syncthreads();
+      epoch.commit(blockIdx.x * kClusterSize + blockIdx.y, gridDim.x * kClusterSize);
+    }
+  }
+
   epilogue.store(x, smem);
 
   if constexpr (!kTriggerAfterPush) PDLTriggerSecondary<kUsePDL>();
 
-  // restore the empty markers; every thread has read the epoch before the CTA counts itself in
-  if constexpr (kSkipSelfSlot) {
-    poll.reset_except(p.rank, vid);
-  } else {
-    poll.reset(vid);
+  if (!early_tail) {
+    // restore the empty markers; every thread has read the epoch before the CTA counts itself in
+    reset_slots();
+    __syncthreads();
+    epoch.commit(blockIdx.x * kClusterSize + blockIdx.y, gridDim.x * kClusterSize);
   }
-  __syncthreads();
-  epoch.commit(blockIdx.x * kClusterSize + blockIdx.y, gridDim.x * kClusterSize);
 }
 
 // The 2-shot kernel: grid and parameters as the 1-shot kernel's, the dependent grid released after the epilogue.

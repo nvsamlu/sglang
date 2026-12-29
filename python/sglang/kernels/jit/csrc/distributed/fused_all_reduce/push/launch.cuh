@@ -51,6 +51,14 @@ inline void push_ar_apply_smem_carveout(K kernel) {
   std::fprintf(stderr, "[push AR] SGLANG_PUSH_AR_SMEM_CARVEOUT=%d set on push kernel #%zu\n", value, done.size());
 }
 
+// Early tail of the 1-shot kernels (see PushParams::early_tail): SGLANG_PUSH_AR_EARLY_TAIL, default 0. Read at every
+// host launch (as tested in-server: a toggle takes effect at the next (re)capture). Bit-identical outputs (only the
+// slot reset and the epoch commit move).
+inline uint32_t push_ar_early_tail() {
+  const char* s = std::getenv("SGLANG_PUSH_AR_EARLY_TAIL");
+  return (s != nullptr && *s != '\0' && std::strtol(s, nullptr, 10) != 0) ? 1u : 0u;
+}
+
 // How an entry compiles its 1-shot kernel: bit flags, or-ed into the `kFlags` template argument.
 enum LaunchFlags : uint32_t {
   EMPTY_FLAG = 0,
@@ -98,6 +106,7 @@ struct PushLauncher {
         .epilogue = epilogue,
         .ws = plane.get_workspace<kWorldSize>(nbytes),
         .rank = plane.rank,
+        .early_tail = push_ar_early_tail(),
     };
     const auto grid = dim3(static_cast<uint32_t>(num_tokens), kClusterSize);
     const auto device = shape.get_device();
