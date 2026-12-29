@@ -27,14 +27,15 @@ template <
     uint32_t kWorldSize,
     bool kMulticast,
     uint32_t kMinBlocks,
-    bool kTwoShot = false>
+    bool kTwoShot = false,
+    bool kPushReduce = true>
 __global__ void __launch_bounds__(base::kThreads, kMinBlocks) mxfp8_small_m_gemm_push_kernel(
     const __grid_constant__ CUtensorMap w_map,
     const __grid_constant__ CUtensorMap x_map,
     const __grid_constant__ Params<kWorldSize> p) {
   constexpr uint32_t kOutStage = (kSplitK > 1) ? ((kTok == 64u) ? 2u : 1u) : 0u;
   static_assert(kStages > kOutStage, "kStages must leave a non-overlapping smem.w slot for s_out");
-  base::run_mainloop<kTok, kStages, kSplitK, kUsePDL, /*kCheckNBounds=*/false>(
+  base::run_mainloop<kTok, kStages, kSplitK, kUsePDL, /*kCheckNBounds=*/false, kPushReduce>(
       &w_map,
       &x_map,
       p,
@@ -85,7 +86,8 @@ template <
     bool kUsePDL,
     uint32_t kWorldSize,
     uint32_t kMinBlocks = 1,
-    bool kTwoShot = false>
+    bool kTwoShot = false,
+    bool kPushReduce = true>
 void mxfp8_small_m_gemm_push(
     host::distributed::CommunicatorRef ref,
     tvm::ffi::TensorView out,
@@ -146,8 +148,9 @@ void mxfp8_small_m_gemm_push(
           kStages,
           kSplitK,
           kUsePDL,
-          mxfp8_small_m_gemm_push_kernel<kTok, kStages, kSplitK, kUsePDL, kWorldSize, true, kMinBlocks, false>>(
-          dev, num_n_tiles, maps.w_map, maps.x_map, params);
+          mxfp8_small_m_gemm_push_kernel<kTok, kStages, kSplitK, kUsePDL, kWorldSize, true, kMinBlocks, false, kPushReduce>,
+          Params<kWorldSize>,
+          kPushReduce>(dev, num_n_tiles, maps.w_map, maps.x_map, params);
       return;
     }
   }
@@ -156,8 +159,9 @@ void mxfp8_small_m_gemm_push(
       kStages,
       kSplitK,
       kUsePDL,
-      mxfp8_small_m_gemm_push_kernel<kTok, kStages, kSplitK, kUsePDL, kWorldSize, false, kMinBlocks, kTwoShot>>(
-      dev, num_n_tiles, maps.w_map, maps.x_map, params);
+      mxfp8_small_m_gemm_push_kernel<kTok, kStages, kSplitK, kUsePDL, kWorldSize, false, kMinBlocks, kTwoShot, kPushReduce>,
+      Params<kWorldSize>,
+      kPushReduce>(dev, num_n_tiles, maps.w_map, maps.x_map, params);
 }
 
 }  // namespace sglang

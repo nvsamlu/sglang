@@ -17,6 +17,7 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <atomic>
+#include <type_traits>
 #include <cuda.h>
 
 namespace sglang {
@@ -108,13 +109,44 @@ struct Smem {
   uint32_t tmem_base;
 };
 
-template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL, bool kCheckNBounds, typename Epilogue>
+// Split-K reduce by push: every peer CTA st.asyncs its fp32 partial into the leader's receive slot recv[sk - 1],
+// completing on the leader's red_full; the leader sums r = 1, 2, .. in the pull reduce's order (bit-identical). No
+// cluster barrier after the MMAs. Otherwise the pull reduce: peers stage their partial in smem.w[0], cluster barrier,
+// the leader reads them over DSM (one request per 16 B lane, ~90 ns each in series), cluster barrier.
+// Push for split-K 3..4 at kTok <= 16 and split-K 2 at kTok 16 (GB300, GLM-5.4 qkv_a / o_proj in a PDL chain: the
+// epilogue 1.5 -> 0.7 us at (8, *, 4), 2.2 -> 1.1 at (16, *, 4); qkv_a -0.2..-0.9 us, o_proj (16, 8, 2) -1.0). Not
+// (8, *, 2): there the o_proj chain measured +0.16..+0.21 us (its +4 KB of smem, unexplained) -> the pull reduce.
+template <uint32_t kTok, uint32_t kSplitK, bool kPush>
+inline constexpr bool kUsePushReduce =
+    kPush && kSplitK > 1 && kSplitK <= 4 && (kTok == 16 || (kTok == 8 && kSplitK > 2));
+
+template <uint32_t kTok, uint32_t kStages, uint32_t kRecv>
+struct SmemRecv : Smem<kTok, kStages> {
+  alignas(16) float4 recv[kRecv][kTok / 4][kWRows];  // float4 c of tile row i at [c][i]: a warp's stores contiguous
+  alignas(8) uint64_t red_full;
+};
+
+template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kPush>
+using SmemFor = std::conditional_t<
+    kUsePushReduce<kTok, kSplitK, kPush>,
+    SmemRecv<kTok, kStages, (kSplitK > 1 ? kSplitK - 1 : 1)>,
+    Smem<kTok, kStages>>;
+
+template <
+    uint32_t kTok,
+    uint32_t kStages,
+    uint32_t kSplitK,
+    bool kUsePDL,
+    bool kCheckNBounds,
+    bool kPush = true,
+    typename Epilogue>
 SGL_DEVICE void
 run_mainloop(const CUtensorMap* w_map, const CUtensorMap* x_map, const BaseParams& p, Epilogue&& epilogue) {
   static_assert(kTok == 8 || kTok == 16 || kTok == 32 || kTok == 64);
   static_assert(kStages >= 2 && kSplitK >= 1);
   static_assert(kSplitK == 1 || kStages * kWRows * kBlock >= kWRows * kTok * sizeof(float));
-  using S = Smem<kTok, kStages>;
+  constexpr bool kPushR = kUsePushReduce<kTok, kSplitK, kPush>;
+  using S = SmemFor<kTok, kStages, kSplitK, kPush>;
   constexpr uint32_t kSfBase = kTok > 16u ? kTok : 16u;
   constexpr uint32_t kTmemCols = get_tmem_cols(kSfBase + 8 * kStages);
   constexpr uint32_t kStageTx = kWRows * kBlock + kTok * kBlock + 2 * kAtomBytes;
@@ -145,6 +177,10 @@ run_mainloop(const CUtensorMap* w_map, const CUtensorMap* x_map, const BaseParam
       if (need_empty) ptx::mbar_init(&smem.empty[s], 1);
     }
     ptx::mbar_init(&smem.tmem_done, 1);
+    if constexpr (kPushR) {
+      ptx::mbar_init(&smem.red_full, 1);
+      if (sk == 0) ptx::mbar_arrive_expect_tx(&smem.red_full, (kSplitK - 1u) * kTok * kWRows * 4u);
+    }
     ptx::fence_barrier_init();
     ptx::prefetch_tensormap(w_map);
     ptx::prefetch_tensormap(x_map);
@@ -158,6 +194,8 @@ run_mainloop(const CUtensorMap* w_map, const CUtensorMap* x_map, const BaseParam
   __syncthreads();
   tcgen05::fence_after_thread_sync();
   const uint32_t tmem_base = smem.tmem_base;
+  // push reduce: peers st.async into the leader only after this cluster phase (its red_full initialized)
+  if constexpr (kPushR) barrier_cluster_arrive_relaxed();
 
   if (warp_id == WARP_TMA) {
     PDLWaitPrimary<kUsePDL>();
@@ -234,6 +272,36 @@ run_mainloop(const CUtensorMap* w_map, const CUtensorMap* x_map, const BaseParam
       } else {
         epilogue(smem, acc, row_in_tile, w_tile, n);
       }
+    } else if constexpr (kPushR) {
+      barrier_cluster_wait_acquire();
+      if (sk != 0) {
+        const uint32_t bar = mapa_shared(ptx::to_shared(&smem.red_full), 0u);
+#pragma unroll
+        for (uint32_t c = 0; c < kTok / 4u; ++c) {
+          ptx::st_async_16B(
+              mapa_shared(ptx::to_shared(&smem.recv[sk - 1u][c][row_in_tile]), 0u),
+              make_float4(acc[4 * c], acc[4 * c + 1], acc[4 * c + 2], acc[4 * c + 3]),
+              bar);
+        }
+      } else {
+        ptx::mbar_wait_parity_cluster(&smem.red_full, 0);
+#pragma unroll
+        for (uint32_t r = 1; r < kSplitK; ++r) {
+#pragma unroll
+          for (uint32_t c = 0; c < kTok / 4u; ++c) {
+            const float4 v = smem.recv[r - 1u][c][row_in_tile];
+            acc[4 * c + 0] += v.x;
+            acc[4 * c + 1] += v.y;
+            acc[4 * c + 2] += v.z;
+            acc[4 * c + 3] += v.w;
+          }
+        }
+        if constexpr (kCheckNBounds) {
+          if (n < p.num_out) epilogue(smem, acc, row_in_tile, w_tile, n);
+        } else {
+          epilogue(smem, acc, row_in_tile, w_tile, n);
+        }
+      }
     } else {
       // Reuse smem.w[0..] (16 KB for kTok<=32, 32 KB / 2 stages for kTok==64) for cluster DSM reduction after all MMAs
       // finished.
@@ -274,7 +342,9 @@ run_mainloop(const CUtensorMap* w_map, const CUtensorMap* x_map, const BaseParam
     }
   }
 
-  if constexpr (kSplitK > 1) {
+  if constexpr (kPushR) {
+    if (warp_id >= WARP_TMA) barrier_cluster_wait_acquire();
+  } else if constexpr (kSplitK > 1) {
     if (warp_id >= WARP_TMA) {
       barrier_cluster_arrive_release();
       barrier_cluster_wait_acquire();
@@ -290,10 +360,10 @@ run_mainloop(const CUtensorMap* w_map, const CUtensorMap* x_map, const BaseParam
   }
 }
 
-template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL>
+template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL, bool kPush>
 __global__ void __launch_bounds__(kThreads, 1) mxfp8_small_m_gemm_kernel(
     const __grid_constant__ CUtensorMap w_map, const __grid_constant__ CUtensorMap x_map, const Params p) {
-  run_mainloop<kTok, kStages, kSplitK, kUsePDL, /*kCheckNBounds=*/true>(
+  run_mainloop<kTok, kStages, kSplitK, kUsePDL, /*kCheckNBounds=*/true, kPush>(
       &w_map, &x_map, p, [&](Smem<kTok, kStages>&, const float (&acc)[kTok], uint32_t, uint32_t, uint32_t n) {
 #pragma unroll
         for (uint32_t j = 0; j < kTok; ++j) {
@@ -321,11 +391,18 @@ inline TmaMaps make_tma_maps(const void* w_ptr, const void* x_ptr, int64_t m, in
   return {w_map, x_map};
 }
 
-template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL, auto kKernel, typename ParamsT>
+template <
+    uint32_t kTok,
+    uint32_t kStages,
+    uint32_t kSplitK,
+    bool kUsePDL,
+    auto kKernel,
+    typename ParamsT,
+    bool kPush = true>
 inline void launch_kernel(
     DLDevice dev, uint32_t num_n_tiles, const CUtensorMap& w_map, const CUtensorMap& x_map, const ParamsT& params) {
   using namespace host;
-  constexpr uint32_t kSmem = sizeof(Smem<kTok, kStages>) + 1024;
+  constexpr uint32_t kSmem = sizeof(SmemFor<kTok, kStages, kSplitK, kPush>) + 1024;
   runtime::set_max_dynamic_smem_per_device<kKernel>(dev, kSmem);
   if constexpr (kSplitK > 1) {
     if constexpr (kSplitK > 8) {
@@ -347,7 +424,7 @@ inline void launch_kernel(
 
 }  // namespace device::mxfp8_small_m_gemm
 
-template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL>
+template <uint32_t kTok, uint32_t kStages, uint32_t kSplitK, bool kUsePDL, bool kPush = true>
 void mxfp8_small_m_gemm(
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView x,
@@ -391,8 +468,14 @@ void mxfp8_small_m_gemm(
       static_cast<uint32_t>(ld_out.unwrap()),
   };
 
-  launch_kernel<kTok, kStages, kSplitK, kUsePDL, mxfp8_small_m_gemm_kernel<kTok, kStages, kSplitK, kUsePDL>>(
-      dev, num_n_tiles, maps.w_map, maps.x_map, params);
+  launch_kernel<
+      kTok,
+      kStages,
+      kSplitK,
+      kUsePDL,
+      mxfp8_small_m_gemm_kernel<kTok, kStages, kSplitK, kUsePDL, kPush>,
+      Params,
+      kPush>(dev, num_n_tiles, maps.w_map, maps.x_map, params);
 }
 
 }  // namespace sglang

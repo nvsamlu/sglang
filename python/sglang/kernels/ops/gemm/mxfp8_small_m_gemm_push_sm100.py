@@ -69,10 +69,12 @@ def _jit_push_module(
     world_size: int,
     min_blocks: int,
     two_shot: bool = False,
+    push_reduce: bool = True,
 ) -> Module:
     if not is_supported_arch():
         raise RuntimeError("mxfp8_small_m_gemm_push_sm100 requires SM100 or SM103")
-    extra = (True,) if two_shot else ()
+    # trailing template defaults (two_shot false, push_reduce true) are left out of the module key
+    extra = (two_shot, False) if not push_reduce else ((True,) if two_shot else ())
     args = make_cpp_args(
         tok, stages, split_k, is_arch_support_pdl(), world_size, min_blocks, *extra
     )
@@ -98,12 +100,17 @@ def mxfp8_small_m_gemm_push_sm100(
     split_k: int = 2,
     min_blocks: int = 1,
     two_shot: bool = False,
+    push_reduce: Optional[bool] = None,
 ) -> torch.Tensor:
+    if push_reduce is None:
+        from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_sm100 import default_push_reduce
+
+        push_reduce = default_push_reduce()
     m = x.shape[0]
     n = w.shape[0]
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
-    _jit_push_module(tok, stages, split_k, world_size, min_blocks, two_shot).run(
+    _jit_push_module(tok, stages, split_k, world_size, min_blocks, two_shot, push_reduce).run(
         comm,
         out,
         x,

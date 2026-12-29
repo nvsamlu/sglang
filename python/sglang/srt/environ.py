@@ -1802,6 +1802,9 @@ class Envs:
     # GEMM at K=1024 take the same kernels as 8 heads per rank instead of nvjet + separate
     # MRoPE / quant / KV-store kernels and a dense o_proj. 0 restores the stock fallbacks.
     SGLANG_GLM_LOOP_H4_COVERAGE = EnvBool(True)
+    # Small-M MXFP8 GEMMs (qkv_a, o_proj push AR): split-K reduce by st.async push into the leader CTA instead of
+    # two cluster barriers + DSM pulls (bit-identical; tpmk). 0 restores the pull reduce.
+    SGLANG_MXFP8_SMALL_M_PUSH_REDUCE = EnvBool(True)
     SGLANG_PUSH_AR_MULTINODE_TWO_SHOT_MIN_TOKENS = EnvInt(None)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,

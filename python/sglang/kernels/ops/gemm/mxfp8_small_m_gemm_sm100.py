@@ -29,6 +29,14 @@ _SM100_SMALL_M_CONFIGS_LE16: dict[tuple[int, int], tuple[int, int, int]] = {
 }
 
 
+def default_push_reduce() -> bool:
+    """SGLANG_MXFP8_SMALL_M_PUSH_REDUCE (default on): the split-K st.async push reduce of the small-M kernels
+    (mxfp8_small_m_gemm, mxfp8_small_m_gemm_push); 0 = the cluster-barrier pull reduce. Bit-identical outputs."""
+    from sglang.srt.environ import envs
+
+    return bool(envs.SGLANG_MXFP8_SMALL_M_PUSH_REDUCE.get())
+
+
 def is_supported_arch() -> bool:
     arch = current_arch()
     return arch.is_sm(10, 0) or arch.is_sm(10, 3)
@@ -93,10 +101,10 @@ def can_use_mxfp8_small_m_gemm_sm100(
 
 
 @cache_once
-def _jit_module(tok: int, stages: int, split_k: int) -> Module:
+def _jit_module(tok: int, stages: int, split_k: int, push_reduce: bool = True) -> Module:
     if not is_supported_arch():
         raise RuntimeError("mxfp8_small_m_gemm_sm100 requires SM100 or SM103")
-    args = make_cpp_args(tok, stages, split_k, is_arch_support_pdl())
+    args = make_cpp_args(tok, stages, split_k, is_arch_support_pdl(), push_reduce)
     return load_jit(
         "mxfp8_small_m_gemm_sm100",
         *args,
@@ -115,12 +123,17 @@ def mxfp8_small_m_gemm_sm100(
     tok: int = 8,
     stages: int = 6,
     split_k: int = 6,
+    push_reduce: Optional[bool] = None,
 ) -> torch.Tensor:
+    """push_reduce (None: SGLANG_MXFP8_SMALL_M_PUSH_REDUCE): split-K reduce by st.async push into the leader CTA
+    where it pays (see kUsePushReduce), else the cluster-barrier pull reduce; the outputs are bit-identical."""
+    if push_reduce is None:
+        push_reduce = default_push_reduce()
     m = x.shape[0]
     n = w.shape[0]
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
-    _jit_module(tok, stages, split_k).run(
+    _jit_module(tok, stages, split_k, push_reduce).run(
         out,
         x,
         x_scale.view(torch.uint8).reshape(-1),
