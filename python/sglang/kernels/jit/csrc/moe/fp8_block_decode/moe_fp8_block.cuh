@@ -1277,7 +1277,8 @@ SGL_DEVICE bool mbar_test_parity(const uint64_t* bar, uint32_t parity) {
 }
 
 // kFc1Prefetch / kFc2Prefetch: items a CTA may hold per phase (see the MXFP4 decode MoE kernel). kFc2Prefetch bit 8
-// (| 256, default off) selects the FC2 run-ahead (moek C1, see the producer).
+// (| 256, default off) selects the FC2 run-ahead (moek C1, see the producer); bit 15 (| 32768, default off) the
+// n_tok-guarded MXFP8 FC1 epilogue (moek-2 T1, see the FC1 epilogue).
 // kDomains > 1: the weights are homed per locality domain, each domain has its own FC1 and FC2 claim queue, and a CTA
 // drains its SM's domain first, then the others. kTileDomains: domain d holds the channel tiles [d I / D, (d + 1) I /
 // D) of both W13 halves and the W2 rows [d H / D, (d + 1) H / D) of every expert (DeepGEMM's `localize_rows` of the [E,
@@ -1325,6 +1326,11 @@ SGL_DEVICE void moe_kernel_impl(
   constexpr bool kFc2RunAhead = (kFc2Prefetch & 256u) != 0;
   constexpr uint32_t kFc2Pf = kFc2Prefetch & 255u;
   static_assert(!kFc2RunAhead || (kMx && !kEP), "FC2 run-ahead: MXFP8 producer, no EP");
+  // moek-2 T1 (kFc2Prefetch | 32768): the MXFP8 FC1 epilogue's SwiGLU + |act| max loop stops at the item's n_tok
+  // token columns instead of running all kBlockN. n_tok is warp-uniform (smem info) and columns >= n_tok are never
+  // read (the act8 stores, smem.xch and the scale bytes are all guarded by n < n_tok): bit-exact.
+  constexpr bool kFc1NtokGuard = (kFc2Prefetch & 32768u) != 0;
+  static_assert(!kFc1NtokGuard || kMx, "FC1 n_tok guard: the MXFP8 FC1 epilogue");
   static_assert(kDomains >= 1 && kDomains <= Sh::kMaxDomains);
   static_assert(!kEP || kMx, "the EP chain feeds the MXFP8 core (its x rows are re-armed by the route grid)");
   static_assert(!kCkpt || (kMx && kEP && kDomains == 1), "checkpoint-layout experts: EP, no localization");
@@ -2153,6 +2159,10 @@ SGL_DEVICE void moe_kernel_impl(
             kCkpt ? 64 * tile + 16 * q + (lane_id >> 1) : 64 * tile + 16 * q + 2 * (lane_id & 7u) + (lane_id >> 4);
 #pragma unroll
         for (uint32_t n = 0; n < kBlockN; ++n) {
+          if constexpr (kFc1NtokGuard) {
+            // moek-2 T1: only the item's n_tok token columns (uniform; columns >= n_tok are never read below)
+            if (n >= n_tok) break;
+          }
           const float other = __shfl_xor_sync(warp::kFullMask, d[0][n], kCkpt ? 1 : 8);
           // kAct(gate, up): [up; gate] rows hold up first, [gate; up] gate first
           d[1][n] = first ? (kCkpt ? kAct(d[0][n], other) : kAct(other, d[0][n])) : 0.0f;

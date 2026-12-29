@@ -1818,6 +1818,12 @@ class Envs:
     # 0). Only with SGLANG_MK2_K2B. Read at capture; the moek_c1 set_internal_state key flips it and
     # recaptures. Default off.
     SGLANG_MOEK_C1 = EnvInt(0)
+    # moek-2 (campaign) T1, n_tok guard on the K2b MoE's MXFP8 FC1 epilogue (fc2_prefetch | 32768): the
+    # SwiGLU + |act| max loop runs only over the item's token columns, not all 16 (bit-exact: the skipped
+    # columns are never read). Kernel -2.3 us/slot at TP16 R6 E22, -0.31 at TP8 R4. Only with
+    # SGLANG_MK2_K2B; combines with SGLANG_MOEK_C1. Read at capture; the moek2_t1 set_internal_state key
+    # flips it and recaptures. Default off.
+    SGLANG_MOEK2_T1 = EnvInt(0)
     # Prefill chunk sharing by size class (any schedule policy; length-blind: uncached
     # prefill sizes only). While a prompt is prefilled in chunks, waiting requests with at
     # most this many uncached tokens join each pass ahead of the chunk's next part, in

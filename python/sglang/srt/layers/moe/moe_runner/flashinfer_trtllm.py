@@ -1555,14 +1555,30 @@ mk2_k2b_engaged_calls = 0
 # moek-1 C1 (SGLANG_MOEK_C1): K2b's fc2_prefetch, 4 (served) or 4 | 256 (FC2 run-ahead, bit-exact). Read per call,
 # i.e. at capture; moek_c1_engaged_calls counts the K2b calls that took the run-ahead.
 moek_c1_engaged_calls = 0
+# moek-2 T1 (SGLANG_MOEK2_T1): | 32768, the n_tok-guarded MXFP8 FC1 epilogue (bit-exact); same counting.
+moek2_t1_engaged_calls = 0
+_moek_fc2_prefetch_logged = set()
 
 
 def _moek_c1_fc2_prefetch() -> int:
-    global moek_c1_engaged_calls
+    global moek_c1_engaged_calls, moek2_t1_engaged_calls
+    pf = 4
     if envs.SGLANG_MOEK_C1.get():
         moek_c1_engaged_calls += 1
-        return 4 | 256
-    return 4
+        pf |= 256
+    if envs.SGLANG_MOEK2_T1.get():
+        moek2_t1_engaged_calls += 1
+        pf |= 32768
+    if pf != 4 and pf not in _moek_fc2_prefetch_logged:
+        # Server-log evidence that an env set at start reached the K2b kernel (logged once per value).
+        _moek_fc2_prefetch_logged.add(pf)
+        logger.info(
+            "moek K2b fc2_prefetch %d: C1 run-ahead %s, T1 FC1 n_tok guard %s",
+            pf,
+            "on" if pf & 256 else "off",
+            "on" if pf & 32768 else "off",
+        )
+    return pf
 
 
 def _mk2_k2b_fill_pending(router_logits) -> None:
