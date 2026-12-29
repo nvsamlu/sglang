@@ -635,12 +635,46 @@ def _plain_row_write(
     return None
 
 
+class DeferredWuk:
+    """forward_mla's W_UK absorb ``out[M, H, 512] = x[M, H, 192] @ w[H, 192, 512]`` left
+    for ``FusedH64Prep`` to fuse into its query cast (``loop_mrope[2]``). Any consumer
+    that does not fuse it calls ``flush`` before reading ``out``."""
+
+    __slots__ = ("x", "w", "out", "done")
+
+    def __init__(self, x: torch.Tensor, w: torch.Tensor, out: torch.Tensor):
+        self.x, self.w, self.out, self.done = x, w, out, False
+
+    def flush(self) -> None:
+        if self.done:
+            return
+        self.done = True
+        from sglang.kernels.ops.gemm.bf16_bmm_small_m import (
+            bf16_bmm_small_m,
+            can_use_bf16_bmm_small_m,
+        )
+
+        if can_use_bf16_bmm_small_m(self.x, self.w):
+            bf16_bmm_small_m(self.x, self.w, out=self.out)
+        else:
+            self.out.copy_(torch.bmm(self.x.transpose(0, 1), self.w).transpose(0, 1))
+
+
+def _deferred_wuk(loop_mrope) -> Optional[DeferredWuk]:
+    if loop_mrope is None or len(loop_mrope) < 3:
+        return None
+    return loop_mrope[2]
+
+
 def rotate_deferred_mrope(loop_mrope, q_rope, k_rope):
     """``(q_rope, k_rope)`` rotated by the MRoPE forward_mla deferred, on a call that
-    does not run ``FusedH64Prep``."""
+    does not run ``FusedH64Prep`` (which also runs a deferred W_UK first)."""
     if loop_mrope is None:
         return q_rope, k_rope
-    rotary_emb, positions = loop_mrope
+    wuk = _deferred_wuk(loop_mrope)
+    if wuk is not None:
+        wuk.flush()
+    rotary_emb, positions = loop_mrope[0], loop_mrope[1]
     return rotary_emb.forward_triton(positions, q_rope, k_rope)
 
 
@@ -648,7 +682,11 @@ class FusedH64Prep:
     """A decode call's query and latent KV with their MRoPE still to apply: one kernel
     rotates both, casts them to e4m3 and stores the KV rows at the ids the layer's
     store_mla resolves, launched by ``forward_fused_h64_decode`` right before the
-    decode so the decode can overlap it (PDL). ``q`` is that kernel's e4m3 output."""
+    decode so the decode can overlap it (PDL). ``q`` is that kernel's e4m3 output.
+    With ``wuk`` (a ``DeferredWuk`` from ``loop_mrope[2]``) the same kernel also runs
+    W_UK and casts its result straight into ``q`` (no bf16 ``q_nope``)."""
+
+    wuk: Optional[DeferredWuk] = None
 
     def __init__(
         self,
@@ -666,7 +704,10 @@ class FusedH64Prep:
         rows, heads, nope_dim = q_nope.shape
         rope_dim = q_pe.shape[-1]
         self.q_nope, self.q_pe, self.k_nope, self.k_pe = q_nope, q_pe, k_nope, k_pe
-        self.mrope = loop_mrope
+        wuk = _deferred_wuk(loop_mrope)
+        if wuk is not None:
+            wuk.flush()
+        self.mrope = None if loop_mrope is None else tuple(loop_mrope[:2])
         self.q = torch.empty(
             (rows, heads, nope_dim + rope_dim), dtype=fp8, device=q_nope.device
         )
@@ -727,16 +768,43 @@ class FusedH64Prep:
             return None
         prep = cls.__new__(cls)
         prep.q_nope, prep.q_pe, prep.k_nope, prep.k_pe = q_nope, q_pe, k_nope, k_pe
-        prep.mrope = loop_mrope
+        prep.mrope = tuple(loop_mrope[:2])
         prep.q = torch.empty(
             (rows, q_nope.shape[1], nope_dim + rope_dim),
             dtype=torch.float8_e4m3fn,
             device=q_nope.device,
         )
         prep.write = w
+        wuk = _deferred_wuk(loop_mrope)
+        if wuk is not None and not wuk.done:
+            if _fused_wuk_covered(prep, wuk):
+                wuk.done = True
+                prep.wuk = wuk
+            else:
+                wuk.flush()
         return prep
 
     def run(self) -> None:
+        if self.wuk is not None:
+            from sglang.kernels.ops.gemm.bf16_bmm_small_m import (
+                bf16_bmm_small_m_concat_q_fp8,
+            )
+
+            rotary_emb, positions = self.mrope
+            bf16_bmm_small_m_concat_q_fp8(
+                self.wuk.x,
+                self.wuk.w,
+                q_out=self.q,
+                kv_buffer=self.write.kv_buffer,
+                loc=self.write.loc,
+                k_nope=self.k_nope,
+                k_rope=self.k_pe,
+                q_rope=self.q_pe,
+                rotary_emb=rotary_emb,
+                positions=positions,
+                skip_loc=self.write.reserved_skip_index,
+            )
+            return
         from sglang.kernels.ops.attention.set_mla_kv_concat_q import (
             set_mla_kv_concat_q_fp8,
         )
@@ -753,6 +821,31 @@ class FusedH64Prep:
             q_out=self.q,
             trigger_first=True,
         )
+
+
+def _fused_wuk_covered(prep: FusedH64Prep, wuk: DeferredWuk) -> bool:
+    """Whether ``bf16_bmm_small_m_concat_q_fp8`` takes this prep's tensors as they are."""
+    from sglang.kernels.ops.gemm.bf16_bmm_small_m import (
+        can_use_bf16_bmm_small_m_concat_q_fp8,
+    )
+
+    rows = prep.q.shape[0]
+    _, positions = prep.mrope
+    loc = prep.write.loc
+    return (
+        can_use_bf16_bmm_small_m_concat_q_fp8(wuk.x, wuk.w, prep.q)
+        and loc.dim() == 1
+        and loc.shape[0] == rows
+        and loc.is_contiguous()
+        and loc.dtype in (torch.int32, torch.int64)
+        and positions.dim() == 2
+        and positions.shape == (3, rows)
+        and positions.stride(1) == 1
+        and positions.dtype in (torch.int32, torch.int64)
+        and prep.k_nope.dim() == 2
+        and prep.k_pe.dim() == 2
+        and prep.q_pe.shape == (rows, prep.q.shape[1], 64)
+    )
 
 
 def forward_fused_h64_decode(

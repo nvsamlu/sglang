@@ -22,7 +22,9 @@
 
 #include "../attention/glm_loop_decode_prep.cuh"
 #include <cstdint>
+#include <cstdlib>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 namespace sglang {
 
@@ -1031,6 +1033,379 @@ struct Bf16BmmSmallMMxfp8 {
         num_n_groups,
         n_groups,
         n_col_blocks);
+  }
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// H=64 W_UK (attention-TP1 / DEP decode): out[m, h, n] = sum_k x[m, h, k] * w_t[h, n, k] for K = 192, N = 512,
+// 1 <= M <= 64. One warp per 16 output columns of one head over the whole K (no cross-warp reduction); kWarps warps
+// per CTA, 512 / (16 kWarps) CTAs per head. Each lane's 192 B of weights (16 x 192 bf16 per warp) are requested with
+// non-allocating loads before the PDL wait; the head's activations are staged once per CTA in shared memory; the
+// epilogue goes from the accumulators through a per-warp stage to 16-byte row stores.
+// kFused: e4m3 epilogue (fp32 -> bf16 round to nearest -> e4m3 saturating, as set_mla_kv_concat_q_fp8 casts the
+// bf16 W_UK result) straight into the query q_out[m, h, 0:512], and the fused 64-head decode prep in the same CTAs:
+// each (token, head) query RoPE part MRoPE-rotated to e4m3 into q_out[m, h, 512:576], and token t's latent KV row
+// [k_nope | MRoPE(k_rope)] as e4m3 at loc[t] (unless loc[t] == skip_loc) by one warp of head t's last CTA.
+// Otherwise a bf16 out[m, h, 0:512]. Every CTA waits on the primary, then triggers the dependent.
+namespace bmm_h64 {
+
+inline constexpr uint32_t kK = 192;
+inline constexpr uint32_t kN = 512;
+inline constexpr uint32_t kHeads = 64;
+inline constexpr uint32_t kChunks = kK / bf16_bmm_small_m::kChunkK;  // 6
+inline constexpr uint32_t kXStride = 224;  // bf16 per staged activation row: 448 B, conflict-free 16 B reads
+
+// kLateTrigger (SGLANG_BMM_SMALL_M_H64_LATE_TRIGGER=1): trigger the dependent after this CTA's stores instead of
+// right after the wait, so a smem-heavy dependent (the h64 attention) cannot take SMs from this grid's later CTAs.
+template <uint32_t kM, uint32_t kWarps, bool kUsePDL, bool kFused, typename TLoc, typename TPos, bool kLateTrigger = false>
+__global__ void __launch_bounds__(kWarps * 32, 2) bf16_bmm_h64_kernel(
+    void* __restrict__ out,
+    const int64_t out_s0,
+    const int64_t out_s1,
+    const bf16_t* __restrict__ x,
+    const int64_t x_s0,
+    const int64_t x_s1,
+    const bf16_t* __restrict__ w_t,
+    const int64_t w_head_stride,
+    const __grid_constant__ glm_loop_prep::Params prep) {
+  using namespace bf16_bmm_small_m;
+  constexpr uint32_t kMTiles = (kM + kMmaN - 1) / kMmaN;
+  constexpr uint32_t kRows = kMTiles * kMmaN;
+  constexpr uint32_t kGroups = kN / (kTileN * kWarps);
+  constexpr uint32_t kOutBytes = kFused ? 1 : 2;
+  constexpr uint32_t kThreads = kWarps * 32;
+  static_assert(kM >= 1 && kM <= kHeads, "1..64 rows");
+  static_assert(kN % (kTileN * kWarps) == 0, "whole CTAs per head");
+
+  __shared__ alignas(16) bf16_t s_x[kRows][kXStride];
+  __shared__ alignas(16) uint8_t s_stage[kWarps][kRows][kTileN * kOutBytes];
+
+  const uint32_t warp = threadIdx.x / 32;
+  const uint32_t lane = threadIdx.x % 32;
+  const uint32_t group = lane / 4;
+  const uint32_t quad = lane % 4;
+  const uint32_t head = blockIdx.x / kGroups;
+  const uint32_t ngroup = blockIdx.x % kGroups;
+  const uint32_t n0 = (ngroup * kWarps + warp) * kTileN;
+
+  // All of this warp's weights, before the dependency wait (they depend on nothing upstream).
+  uint4 w_lo[kChunks];
+  uint4 w_hi[kChunks];
+  {
+    const bf16_t* p_lo = w_t + static_cast<size_t>(head) * w_head_stride + static_cast<size_t>(n0 + group) * kK + quad * 8;
+    const bf16_t* p_hi = p_lo + static_cast<size_t>(8) * kK;
+#pragma unroll
+    for (uint32_t c = 0; c < kChunks; ++c) {
+      w_lo[c] = load_weight_16b(p_lo + c * kChunkK);
+      w_hi[c] = load_weight_16b(p_hi + c * kChunkK);
+    }
+  }
+
+  device::PDLWaitPrimary<kUsePDL>();
+  if constexpr (!kLateTrigger) device::PDLTriggerSecondary<kUsePDL>();
+
+  // The head's activations -> shared memory (rows >= kM are zero).
+  {
+    constexpr uint32_t kVecPerRow = kK / 8;
+    constexpr uint32_t kVecs = kRows * kVecPerRow;
+    constexpr uint32_t kIters = (kVecs + kThreads - 1) / kThreads;
+    uint4 v[kIters];
+#pragma unroll
+    for (uint32_t i = 0; i < kIters; ++i) {
+      const uint32_t e = threadIdx.x + i * kThreads;
+      const uint32_t m = e / kVecPerRow, k8 = e % kVecPerRow;
+      v[i] = make_uint4(0, 0, 0, 0);
+      if (e < kVecs && m < kM) {
+        v[i] = *reinterpret_cast<const uint4*>(
+            x + static_cast<int64_t>(m) * x_s0 + static_cast<int64_t>(head) * x_s1 + k8 * 8);
+      }
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < kIters; ++i) {
+      const uint32_t e = threadIdx.x + i * kThreads;
+      if (e < kVecs) {
+        *reinterpret_cast<uint4*>(&s_x[e / kVecPerRow][(e % kVecPerRow) * 8]) = v[i];
+      }
+    }
+  }
+
+  if constexpr (kFused) {
+    using namespace glm_loop_prep;
+    uint8_t* q_out = static_cast<uint8_t*>(out);
+    // Query RoPE parts of this head: token gw, gw + 32 over the head's 32 warps.
+    const uint32_t gw = ngroup * kWarps + warp;
+    for (uint32_t token = gw; token < kM; token += kGroups * kWarps) {
+      const uint16_t r = to_fp8x2(
+          rotate_pair<TPos>(prep, prep.q_rope + token * prep.qr_stride_0 + head * prep.qr_stride_1, token, lane));
+      reinterpret_cast<uint16_t*>(q_out + token * out_s0 + head * out_s1 + kNope)[lane] = r;
+    }
+    // Token `head`'s latent KV row.
+    if (ngroup == kGroups - 1 && warp == kWarps - 1 && head < kM) {
+      const uint32_t t = head;
+      const int64_t loc = static_cast<int64_t>(static_cast<const TLoc*>(prep.loc)[t]);
+      if (loc != prep.skip_loc) {
+        const uint16_t rope = to_fp8x2(rotate_pair<TPos>(prep, prep.k_rope + t * prep.stride_rope, t, lane));
+        const int4* src = reinterpret_cast<const int4*>(prep.k_nope + t * prep.stride_nope) + lane * 2;
+        uint32_t wv[4];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int4 v = src[h];
+          const bf16x2_t* b = reinterpret_cast<const bf16x2_t*>(&v);
+          wv[2 * h] = static_cast<uint32_t>(to_fp8x2(b[0])) | (static_cast<uint32_t>(to_fp8x2(b[1])) << 16);
+          wv[2 * h + 1] = static_cast<uint32_t>(to_fp8x2(b[2])) | (static_cast<uint32_t>(to_fp8x2(b[3])) << 16);
+        }
+        uint8_t* row = prep.kv_buffer + loc * prep.stride_buffer;
+        reinterpret_cast<int4*>(row)[lane] = make_int4(wv[0], wv[1], wv[2], wv[3]);
+        reinterpret_cast<uint16_t*>(row + kNope)[lane] = rope;
+      }
+    }
+  }
+  __syncthreads();
+
+  float acc[kMTiles][4];
+#pragma unroll
+  for (uint32_t mt = 0; mt < kMTiles; ++mt) {
+    acc[mt][0] = acc[mt][1] = acc[mt][2] = acc[mt][3] = 0.0f;
+  }
+#pragma unroll
+  for (uint32_t c = 0; c < kChunks; ++c) {
+#pragma unroll
+    for (uint32_t mt = 0; mt < kMTiles; ++mt) {
+      const uint4 xv = *reinterpret_cast<const uint4*>(&s_x[mt * kMmaN + group][c * kChunkK + quad * 8]);
+      mma_bf16(acc[mt], w_lo[c].x, w_hi[c].x, w_lo[c].y, w_hi[c].y, xv.x, xv.y);
+      mma_bf16(acc[mt], w_lo[c].z, w_hi[c].z, w_lo[c].w, w_hi[c].w, xv.z, xv.w);
+    }
+  }
+
+  // acc[mt]: [0] (n = group, m = 2 quad), [1] (group, 2 quad + 1), [2] (group + 8, 2 quad), [3] (group + 8, 2 quad + 1).
+#pragma unroll
+  for (uint32_t mt = 0; mt < kMTiles; ++mt) {
+    const uint32_t m = mt * kMmaN + 2 * quad;
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      const uint32_t mm = m + (j & 1), nn = group + (j >> 1) * 8;
+      const bf16_t b = __float2bfloat16_rn(acc[mt][j]);
+      if constexpr (kFused) {
+        s_stage[warp][mm][nn] =
+            static_cast<uint8_t>(__nv_cvt_float_to_fp8(__bfloat162float(b), __NV_SATFINITE, __NV_E4M3));
+      } else {
+        reinterpret_cast<bf16_t*>(&s_stage[warp][mm][0])[nn] = b;
+      }
+    }
+  }
+  __syncwarp();
+  for (uint32_t m = lane; m < kM; m += 32) {
+    if constexpr (kFused) {
+      *reinterpret_cast<uint4*>(static_cast<uint8_t*>(out) + m * out_s0 + head * out_s1 + n0) =
+          *reinterpret_cast<const uint4*>(&s_stage[warp][m][0]);
+    } else {
+      bf16_t* o = static_cast<bf16_t*>(out) + m * out_s0 + head * out_s1 + n0;
+      reinterpret_cast<uint4*>(o)[0] = reinterpret_cast<const uint4*>(&s_stage[warp][m][0])[0];
+      reinterpret_cast<uint4*>(o)[1] = reinterpret_cast<const uint4*>(&s_stage[warp][m][0])[1];
+    }
+  }
+  if constexpr (kLateTrigger) device::PDLTriggerSecondary<kUsePDL>();
+}
+
+inline bool late_trigger_env() {
+  static const bool v = [] {
+    const char* e = std::getenv("SGLANG_BMM_SMALL_M_H64_LATE_TRIGGER");
+    return e != nullptr && e[0] == '1';
+  }();
+  return v;
+}
+
+}  // namespace bmm_h64
+
+template <uint32_t kM, uint32_t kWarps, bool kUsePDL>
+struct Bf16BmmH64 {
+  static void run(const tvm::ffi::TensorView x, const tvm::ffi::TensorView w_t, const tvm::ffi::TensorView out) {
+    using namespace host;
+    using namespace bmm_h64;
+    auto x_s0 = SymbolicSize{"x_s0"};
+    auto x_s1 = SymbolicSize{"x_s1"};
+    auto out_s0 = SymbolicSize{"out_s0"};
+    auto out_s1 = SymbolicSize{"out_s1"};
+    auto w_s0 = SymbolicSize{"w_s0"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({kM, kHeads, kK})
+        .with_strides({x_s0, x_s1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(x);
+    TensorMatcher({kHeads, kN, kK})
+        .with_strides({w_s0, kK, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(w_t);
+    TensorMatcher({kM, kHeads, kN})
+        .with_strides({out_s0, out_s1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(out);
+    CHECK_HOST((x_s0.unwrap() * 2) % 16 == 0 && (x_s1.unwrap() * 2) % 16 == 0)
+        << "x row/head strides must be 16-byte aligned";
+    CHECK_HOST((out_s0.unwrap() * 2) % 16 == 0 && (out_s1.unwrap() * 2) % 16 == 0)
+        << "out row/head strides must be 16-byte aligned";
+    CHECK_HOST((w_s0.unwrap() * 2) % 16 == 0) << "w head stride must be 16-byte aligned";
+    const glm_loop_prep::Params prep{};
+    constexpr uint32_t kGrid = kHeads * (kN / (bf16_bmm_small_m::kTileN * kWarps));
+    host::LaunchKernel(kGrid, kWarps * 32, x.device())
+        .enable_pdl(kUsePDL)(
+            bmm_h64::bf16_bmm_h64_kernel<kM, kWarps, kUsePDL, false, int32_t, int32_t>,
+            out.data_ptr(),
+            out.stride(0),
+            out.stride(1),
+            static_cast<const bf16_t*>(x.data_ptr()),
+            x.stride(0),
+            x.stride(1),
+            static_cast<const bf16_t*>(w_t.data_ptr()),
+            w_t.stride(0),
+            prep);
+  }
+};
+
+template <uint32_t kM, uint32_t kWarps, bool kUsePDL>
+struct Bf16BmmH64ConcatQFp8 {
+  static void
+  run(const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView w_t,
+      const tvm::ffi::TensorView q_out,
+      const tvm::ffi::TensorView kv_buffer,
+      const tvm::ffi::TensorView loc,
+      const tvm::ffi::TensorView k_nope,
+      const tvm::ffi::TensorView k_rope,
+      const tvm::ffi::TensorView q_rope,
+      const tvm::ffi::TensorView cos_sin,
+      const tvm::ffi::TensorView positions,
+      int64_t axis_bits,
+      int64_t skip_loc) {
+    using namespace host;
+    using namespace bmm_h64;
+    using namespace glm_loop_prep;
+    auto x_s0 = SymbolicSize{"x_s0"};
+    auto x_s1 = SymbolicSize{"x_s1"};
+    auto w_s0 = SymbolicSize{"w_s0"};
+    auto S0_qo = SymbolicSize{"q_out_stride_0"};
+    auto S1_qo = SymbolicSize{"q_out_stride_1"};
+    auto S_nope = SymbolicSize{"nope_stride"};
+    auto S_rope = SymbolicSize{"rope_stride"};
+    auto S_buf = SymbolicSize{"buffer_stride"};
+    auto D_buf = SymbolicSize{"buffer_dim"};
+    auto S0_qr = SymbolicSize{"q_rope_stride_0"};
+    auto S1_qr = SymbolicSize{"q_rope_stride_1"};
+    auto loc_dtype = SymbolicDType{};
+    auto pos_dtype = SymbolicDType{};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({kM, kHeads, kK})
+        .with_strides({x_s0, x_s1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(x);
+    TensorMatcher({kHeads, kN, kK})
+        .with_strides({w_s0, kK, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(w_t);
+    TensorMatcher({kM, kHeads, kRow})
+        .with_strides({S0_qo, S1_qo, 1})
+        .with_dtype<fp8_e4m3_t, uint8_t>()
+        .with_device(device)
+        .verify(q_out);
+    TensorMatcher({kM, kNope}).with_strides({S_nope, 1}).with_dtype<bf16_t>().with_device(device).verify(k_nope);
+    TensorMatcher({kM, kRope}).with_strides({S_rope, 1}).with_dtype<bf16_t>().with_device(device).verify(k_rope);
+    TensorMatcher({-1, D_buf})
+        .with_strides({S_buf, 1})
+        .with_dtype<fp8_e4m3_t, uint8_t>()
+        .with_device(device)
+        .verify(kv_buffer);
+    TensorMatcher({kM}).with_strides({1}).with_dtype<int32_t, int64_t>(loc_dtype).with_device(device).verify(loc);
+    TensorMatcher({kM, kHeads, kRope})
+        .with_strides({S0_qr, S1_qr, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(q_rope);
+    TensorMatcher({-1, kRope}).with_dtype<bf16_t>().with_device(device).verify(cos_sin);
+    TensorMatcher({3, kM}).with_strides({-1, 1}).with_dtype<int32_t, int64_t>(pos_dtype).with_device(device).verify(
+        positions);
+
+    const auto aligned = [](const void* ptr, int64_t a) { return reinterpret_cast<uintptr_t>(ptr) % a == 0; };
+    CHECK_HOST((x_s0.unwrap() * 2) % 16 == 0 && (x_s1.unwrap() * 2) % 16 == 0)
+        << "x row/head strides must be 16-byte aligned";
+    CHECK_HOST((w_s0.unwrap() * 2) % 16 == 0) << "w head stride must be 16-byte aligned";
+    CHECK_HOST(aligned(q_out.data_ptr(), 16) && S0_qo.unwrap() % 16 == 0 && S1_qo.unwrap() % 16 == 0)
+        << "q_out base/strides must be 16-byte aligned";
+    CHECK_HOST(D_buf.unwrap() >= kRow) << "kv_buffer rows hold fewer than 576 bytes";
+    CHECK_HOST(aligned(kv_buffer.data_ptr(), 16) && S_buf.unwrap() % 16 == 0)
+        << "kv_buffer rows must be 16-byte aligned";
+    CHECK_HOST(aligned(k_nope.data_ptr(), 16) && (S_nope.unwrap() * 2) % 16 == 0)
+        << "k_nope rows must be 16-byte aligned";
+    const auto even = [](const SymbolicSize& stride) { return stride.unwrap() % 2 == 0; };
+    CHECK_HOST(aligned(k_rope.data_ptr(), 4) && even(S_rope)) << "k_rope base/row-stride must be 4-byte aligned";
+    CHECK_HOST(aligned(q_rope.data_ptr(), 4) && even(S0_qr) && even(S1_qr))
+        << "q_rope base/strides must be 4-byte aligned";
+
+    const Params prep{
+        .k_nope = static_cast<const bf16_t*>(k_nope.data_ptr()),
+        .k_rope = static_cast<const bf16_t*>(k_rope.data_ptr()),
+        .kv_buffer = static_cast<uint8_t*>(kv_buffer.data_ptr()),
+        .loc = loc.data_ptr(),
+        .stride_nope = S_nope.unwrap(),
+        .stride_rope = S_rope.unwrap(),
+        .stride_buffer = S_buf.unwrap(),
+        .batch = kM,
+        .skip_loc = skip_loc,
+        .q_rope = static_cast<const bf16_t*>(q_rope.data_ptr()),
+        .q_out = nullptr,
+        .heads = kHeads,
+        .qr_stride_0 = S0_qr.unwrap(),
+        .qr_stride_1 = S1_qr.unwrap(),
+        .qo_stride_0 = 0,
+        .qo_stride_1 = 0,
+        .cos_sin = static_cast<const bf16_t*>(cos_sin.data_ptr()),
+        .positions = positions.data_ptr(),
+        .positions_stride = positions.stride(0),
+        .axis_bits = static_cast<uint64_t>(axis_bits),
+    };
+    const auto kernel = [&] {
+      using namespace bmm_h64;
+      const bool loc32 = loc_dtype.is_type<int32_t>(), pos32 = pos_dtype.is_type<int32_t>();
+      if (late_trigger_env()) {
+        if (loc32) {
+          return pos32 ? bf16_bmm_h64_kernel<kM, kWarps, kUsePDL, true, int32_t, int32_t, true>
+                       : bf16_bmm_h64_kernel<kM, kWarps, kUsePDL, true, int32_t, int64_t, true>;
+        }
+        return pos32 ? bf16_bmm_h64_kernel<kM, kWarps, kUsePDL, true, int64_t, int32_t, true>
+                     : bf16_bmm_h64_kernel<kM, kWarps, kUsePDL, true, int64_t, int64_t, true>;
+      }
+      if (loc32) {
+        return pos32 ? bf16_bmm_h64_kernel<kM, kWarps, kUsePDL, true, int32_t, int32_t>
+                     : bf16_bmm_h64_kernel<kM, kWarps, kUsePDL, true, int32_t, int64_t>;
+      }
+      return pos32 ? bf16_bmm_h64_kernel<kM, kWarps, kUsePDL, true, int64_t, int32_t>
+                   : bf16_bmm_h64_kernel<kM, kWarps, kUsePDL, true, int64_t, int64_t>;
+    }();
+    constexpr uint32_t kGrid = kHeads * (kN / (bf16_bmm_small_m::kTileN * kWarps));
+    host::LaunchKernel(kGrid, kWarps * 32, x.device())
+        .enable_pdl(kUsePDL)(
+            kernel,
+            q_out.data_ptr(),
+            q_out.stride(0),
+            q_out.stride(1),
+            static_cast<const bf16_t*>(x.data_ptr()),
+            x.stride(0),
+            x.stride(1),
+            static_cast<const bf16_t*>(w_t.data_ptr()),
+            w_t.stride(0),
+            prep);
   }
 };
 

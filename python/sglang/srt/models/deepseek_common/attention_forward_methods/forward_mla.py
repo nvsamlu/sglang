@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -1002,6 +1003,8 @@ class DeepseekMLAForwardMixin:
         # The fused 64-head decode prep applies this layer's MRoPE (forward_absorb_core
         # hands it over).
         self._loop_mrope_deferred = False
+        # SGLANG_GLM_LOOP_H64_FUSED_WUK: W_UK left for FusedH64Prep's kernel (dsa_loop.DeferredWuk).
+        self._deferred_wuk = None
         self._kv_cache_saved_early = False
         attention_output_gate = (
             self.prepare_attention_output_gate(hidden_states)
@@ -1506,7 +1509,45 @@ class DeepseekMLAForwardMixin:
                         q_pe = q_pe_rotated
                         self._kv_cache_saved_early = True
                         _fused_split_prep = True
-                if not _fused_split_prep:
+                if (
+                    not _fused_split_prep
+                    and os.environ.get("SGLANG_GLM_LOOP_H64_FUSED_WUK", "0") == "1"
+                    and q_nope.shape[1] == 64
+                    and padded_query is None
+                    and self.rotary_emb is not None
+                    and not self.needs_unfused_mla_qkv
+                    and not self._kv_cache_saved_early
+                    and not self._q8kv8_qprep_overlap_pending
+                    and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                    and kv_b_lora is None
+                    and k_nope is not None
+                    and self.current_attention_backend
+                    in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+                    and cp_overlap is None
+                    and born_q_backend is None
+                    and fusion_plan is None
+                    and llama_4_scaling is None
+                    and q_pe.dtype == k_nope.dtype == k_pe.dtype == torch.bfloat16
+                    and not self.is_dcp_mla_decode_phase(forward_batch)
+                    and dsa_loop.fused_h64_prep_applies(
+                        get_attn_backend(),
+                        layer=self.attn_mqa,
+                        forward_batch=forward_batch,
+                        rows=q_pe.shape[0],
+                        positions=positions,
+                        rotary_emb=self.rotary_emb,
+                    )
+                ):
+                    _wuk_out = torch.empty(
+                        (q_nope.shape[0], q_nope.shape[1], self.w_kc.shape[2]),
+                        dtype=torch.bfloat16,
+                        device=q_nope.device,
+                    )
+                    self._deferred_wuk = dsa_loop.DeferredWuk(
+                        q_nope, self.w_kc, _wuk_out
+                    )
+                    q_nope_out = _wuk_out.transpose(0, 1)
+                elif not _fused_split_prep:
                     q_nope_out = bf16_bmm_small_m(q_nope, self.w_kc).transpose(0, 1)
             else:
                 _fused_split_prep = False
@@ -1576,6 +1617,10 @@ class DeepseekMLAForwardMixin:
             and not self._q8kv8_qprep_overlap_pending
             and not _fused_split_prep
         ):
+            if self._deferred_wuk is not None:
+                # The fused 64-head prep does not apply: run the deferred W_UK first.
+                self._deferred_wuk.flush()
+                self._deferred_wuk = None
             if cp_early_kv:
                 # k_pe was already rotated before launching early CP KV gather.
                 q_pe = self.rotary_emb.forward_single_triton(positions, q_pe)
@@ -1614,6 +1659,9 @@ class DeepseekMLAForwardMixin:
                     # The KV rows are stored (rotated, e4m3); the backend skips its store.
                     q_pe = q_pe_rotated
                     self._kv_cache_saved_early = True
+        if self._deferred_wuk is not None and not self._loop_mrope_deferred:
+            self._deferred_wuk.flush()
+            self._deferred_wuk = None
 
         if born_q_backend is not None:
             # Born-fp8 q (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): one fused
@@ -1730,8 +1778,16 @@ class DeepseekMLAForwardMixin:
             extra_args = {}
             if getattr(self, "learnable_sink_param", None) is not None:
                 extra_args["attn_sink"] = self.learnable_sink_param
+            _deferred_wuk = getattr(self, "_deferred_wuk", None)
             if getattr(self, "_loop_mrope_deferred", False):
-                extra_args["loop_mrope"] = (self.rotary_emb, positions)
+                extra_args["loop_mrope"] = (
+                    (self.rotary_emb, positions)
+                    if _deferred_wuk is None
+                    else (self.rotary_emb, positions, _deferred_wuk)
+                )
+            elif _deferred_wuk is not None:
+                _deferred_wuk.flush()
+            self._deferred_wuk = None
             if q_pe is not None and self._fuse_rope_for_trtllm_mla(forward_batch):
                 extra_args.update(
                     cos_sin_cache=self.rotary_emb.cos_sin_cache,
@@ -1801,6 +1857,10 @@ class DeepseekMLAForwardMixin:
                         else {}
                     ),
                 )
+                if _deferred_wuk is not None and not _deferred_wuk.done:
+                    raise RuntimeError(
+                        "the deferred W_UK (SGLANG_GLM_LOOP_H64_FUSED_WUK) never ran"
+                    )
                 if fold_offered:
                     from sglang.srt.kernel_plugins.nvidia import (
                         glm_loop_back_binding,
