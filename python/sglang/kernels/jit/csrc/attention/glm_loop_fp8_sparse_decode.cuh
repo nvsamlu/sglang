@@ -601,7 +601,11 @@ struct CtaContext {
 //   P.V  A = V^T, 16 dims x 16 rows;            B = P^T, 16 rows x 8 heads  -> O^T [16 dims][8 heads]
 // so a lane's softmax state is heads 2 lane_in_group and 2 lane_in_group + 1 in both MMAs.
 // The heads are N because 8 heads as M would leave half of every 16-row MMA as padding.
-template <uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false>
+// kQSpread (campaign l3cmb-1 QW, opt-in): the 16 query bulk copies come from lane 0 of warps 1..8 (2 each) instead of
+// lanes 0..15 of warp 0. A bulk copy takes uniform operands, so per-lane copies issue one lane at a time (~60 ns each
+// on GB300): warp 0's 16 query copies held back its own 16 KV-row copies by ~1 us, and tile 0's barrier waits for
+// every row. Bitwise (the same bytes land in the same shared memory).
+template <uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false, bool kQSpread = false>
 __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __grid_constant__ Params params) {
   constexpr int kHeads = 8;
   using Context = CtaContext<kHeads, kCluster, kMode, kSkipPadHeads>;
@@ -627,8 +631,25 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
   const int slot0 = cta.num_tiles > 0 ? cta.load_slot(0) : -1;
   const int slot1 = cta.num_tiles > 1 ? cta.load_slot(1) : -1;
   // The query, once per CTA: lanes 0..15 of warp 0 bulk-copy head h's latent (1024 B) and RoPE
-  // (128 B) parts on q_bar.
-  if (warp == 0) {
+  // (128 B) parts on q_bar (kQSpread: lane 0 of warp 1 + h, both parts; warp 1 posts the expected bytes, and a copy
+  // that lands first only leaves the tx-count negative until then, the phase also needs that one arrival).
+  if constexpr (kQSpread) {
+    static_assert(kWarps > kHeads, "kQSpread: a warp per head besides warp 0");
+    if (warp >= 1 && warp <= kHeads && lane == 0) {
+      if (warp == 1) device::ptx::mbar_arrive_expect_tx(&smem.q_bar, kHeads * kDkv * 2);
+      const int head = warp - 1;
+      device::ptx::cp_async_bulk_g2s(
+          &smem.q_staging[head][0],
+          params.q + cta.row * params.q_row_stride + cta.q_head(head) * params.q_head_stride,
+          kDv * 2,
+          &smem.q_bar);
+      device::ptx::cp_async_bulk_g2s(
+          &smem.q_staging[head][kDv],
+          params.q_rope + cta.row * params.q_rope_row_stride + cta.q_head(head) * params.q_rope_head_stride,
+          kDrope * 2,
+          &smem.q_bar);
+    }
+  } else if (warp == 0) {
     if (lane == 0) device::ptx::mbar_arrive_expect_tx(&smem.q_bar, kHeads * kDkv * 2);
     __syncwarp();
     if (lane < 2 * kHeads) {
@@ -1097,17 +1118,20 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
  *         delay before the stores (deadlock fuzz only).
  * \tparam kSkipPadHeads  8 heads per group only: the cluster merge pushes only the valid heads (TP16's 4 of 8;
  *         bitwise, the padding heads are never stored). Campaign l3cmb-1 PADpush, opt-in.
+ * \tparam kQSpread       8 heads per group only: the query bulk copies are spread over warps 1..8 (bitwise).
+ *         Campaign l3cmb-1 QW, opt-in.
  */
-template <uint32_t kHeadsPerGroup, uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false>
+template <uint32_t kHeadsPerGroup, uint32_t kCluster, int kMode = 0, bool kSkipPadHeads = false, bool kQSpread = false>
 struct GlmLoopFp8SparseDecode {
   static_assert(kHeadsPerGroup == 8 || kHeadsPerGroup == 16);
   static_assert(kCluster == 4 || kCluster == 8 || kCluster == 16);
   static_assert(kMode == 0 || (kHeadsPerGroup == 8 && (kMode == 1 || kMode == 2)), "Lamport output: 8-head kernel");
   static_assert(!kSkipPadHeads || kHeadsPerGroup == 8, "kSkipPadHeads: 8-head kernel only");
+  static_assert(!kQSpread || kHeadsPerGroup == 8, "kQSpread: 8-head kernel only");
   // if constexpr, not ?:, so a module instantiates (and compiles) only its own kernel.
   static constexpr auto pick_kernel() {
     if constexpr (kHeadsPerGroup == 8) {
-      return device::glm_loop_fp8_decode::fp8_sparse_decode_h8_kernel<kCluster, kMode, kSkipPadHeads>;
+      return device::glm_loop_fp8_decode::fp8_sparse_decode_h8_kernel<kCluster, kMode, kSkipPadHeads, kQSpread>;
     } else {
       return device::glm_loop_fp8_decode::fp8_sparse_decode_h16_kernel<kCluster>;
     }

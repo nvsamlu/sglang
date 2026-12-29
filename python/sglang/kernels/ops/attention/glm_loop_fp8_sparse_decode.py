@@ -70,8 +70,37 @@ def _skip_pad(num_heads: int, heads_per_group: int) -> bool:
     return True
 
 
+# Campaign l3cmb-1 QW (opt-in: SGLANG_L3CMB1_QSPREAD; set_internal_state key l3cmb1_attn bit 1 recaptures): the 8-head
+# kernel's 16 query bulk copies come from warps 1..8 instead of warp 0's lanes, whose lane-serialized issue (~1 us)
+# delayed warp 0's KV rows (kQSpread). Bitwise. Read at every call (as PADpush); qspread_calls counts engagements.
+qspread_calls = 0
+
+
+def _q_spread(heads_per_group: int) -> bool:
+    global qspread_calls
+    if heads_per_group != 8:
+        return False
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_L3CMB1_QSPREAD.get():
+        return False
+    qspread_calls += 1
+    return True
+
+
+def _cpp_args(heads_per_group: int, cluster: int, mode: int, skip_pad: bool, q_spread: bool):
+    """Template arguments; the stock instance keeps its own (and its JIT cache key)."""
+    if q_spread:
+        return make_cpp_args(heads_per_group, cluster, mode, skip_pad, True)
+    if skip_pad:
+        return make_cpp_args(heads_per_group, cluster, mode, True)
+    return make_cpp_args(heads_per_group, cluster) if mode == 0 else make_cpp_args(heads_per_group, cluster, mode)
+
+
 @cache_once
-def _jit_fp8_sparse_decode_module(heads_per_group: int, cluster: int, skip_pad: bool = False) -> Module:
+def _jit_fp8_sparse_decode_module(
+    heads_per_group: int, cluster: int, skip_pad: bool = False, q_spread: bool = False
+) -> Module:
     if not _toolchain_supported():
         raise RuntimeError(
             "glm_loop_fp8_sparse_decode needs SM100 / SM103 / SM107 and a CUDA 13.0+ JIT toolchain"
@@ -81,8 +110,8 @@ def _jit_fp8_sparse_decode_module(heads_per_group: int, cluster: int, skip_pad: 
             f"heads per group must be 8 or 16 and cluster size 4, 8 or 16, got "
             f"{heads_per_group} and {cluster}"
         )
-    # The stock module keeps its template arguments (and JIT cache key); PADpush is a 4th one.
-    args = make_cpp_args(heads_per_group, cluster, 0, True) if skip_pad else make_cpp_args(heads_per_group, cluster)
+    # The stock module keeps its template arguments (and JIT cache key); PADpush / QSpread are a 4th / 5th one.
+    args = _cpp_args(heads_per_group, cluster, 0, skip_pad, q_spread)
     return load_jit(
         "glm_loop_fp8_sparse_decode",
         *args,
@@ -94,7 +123,7 @@ def _jit_fp8_sparse_decode_module(heads_per_group: int, cluster: int, skip_pad: 
 
 @cache_once
 def _jit_fp8_sparse_decode_lamport_module(
-    cluster: int, mode: int = 1, cuda_file: str = "", skip_pad: bool = False
+    cluster: int, mode: int = 1, cuda_file: str = "", skip_pad: bool = False, q_spread: bool = False
 ) -> Module:
     """The 8-head kernel whose output goes to a Lamport double buffer (campaign a1-lite); mode 2 adds the per-CTA
     store delay of the deadlock fuzz. ``cuda_file`` (absolute path) overrides the in-tree source (benches)."""
@@ -104,7 +133,7 @@ def _jit_fp8_sparse_decode_lamport_module(
         )
     if cluster not in (4, 8, 16) or mode not in (1, 2):
         raise RuntimeError(f"Lamport output: cluster 4, 8 or 16 and mode 1 or 2, got {cluster}, {mode}")
-    args = make_cpp_args(8, cluster, mode, True) if skip_pad else make_cpp_args(8, cluster, mode)
+    args = _cpp_args(8, cluster, mode, skip_pad, q_spread)
     return load_jit(
         "glm_loop_fp8_sparse_decode_lamport",
         *args,
@@ -189,7 +218,7 @@ def sparse_mla_decode_fp8(
         )
     heads_per_group, cluster = _launch_config(rows=rows, num_heads=num_heads)
     module = _jit_fp8_sparse_decode_module(
-        heads_per_group, cluster, _skip_pad(num_heads, heads_per_group)
+        heads_per_group, cluster, _skip_pad(num_heads, heads_per_group), _q_spread(heads_per_group)
     )
     module.run(
         q[:, :num_heads, :_D_LATENT],
@@ -242,7 +271,7 @@ def sparse_mla_decode_fp8_lamport(
     if hpg != 8:
         raise ValueError(f"Lamport output needs the 8-head kernel, launch config {(hpg, cluster)}")
     module = _jit_fp8_sparse_decode_lamport_module(
-        cluster, 1 if skew_ns is None else 2, cuda_file, _skip_pad(num_heads, hpg)
+        cluster, 1 if skew_ns is None else 2, cuda_file, _skip_pad(num_heads, hpg), _q_spread(hpg)
     )
     module.run_lamport(
         q[:, :num_heads, :_D_LATENT],

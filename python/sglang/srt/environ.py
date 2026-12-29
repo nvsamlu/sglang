@@ -1928,6 +1928,10 @@ class Envs:
     # builds. Bitwise (padding heads are never stored). Read per call at capture (set_internal_state key
     # l3cmb1_padpush recaptures). Off = stock.
     SGLANG_L3CMB1_PADPUSH = EnvBool(False)
+    # l3cmb-1 QW (campaign): the same kernel's 16 query bulk copies come from warps 1..8 instead of warp 0's lanes
+    # (lane-serialized bulk-copy issue delayed warp 0's KV rows). Any 8-head launch (TP8 and TP16). Bitwise. Read per
+    # call at capture (set_internal_state key l3cmb1_attn bit 1 recaptures). Off = stock.
+    SGLANG_L3CMB1_QSPREAD = EnvBool(False)
     # hop-1 (campaign) push AR early tail and K2b router aux split. The C++ launchers read these with getenv at
     # every host launch (launch.cuh push_ar_early_tail, router_k2b.cuh k2b_aux_split; nonzero = on), so a CUDA
     # graph keeps the value of its capture. Declared here so the push_ar_early_tail / k2b_aux_split
