@@ -258,7 +258,6 @@ struct HadamardKernel {
   // pfk-5 multi-row launch (kRows > 1): only where one row is one chunk of at most a warp.
   static constexpr bool kMultiRow = kRows > 1;
   static_assert(!kMultiRow || (kPow2 && sizeof(DType) == 2 && kNumThreads <= 32 && Ktraits::kNChunks == 1));
-  static constexpr auto rows_kernel = fast_hadamard_transform_rows_kernel<Ktraits, (kRows > 1 ? kRows : 1)>;
   // Row granularity; the Python side pads to it (pad_multiple in hadamard.py).
   static constexpr int64_t kDimAlign = kPow2 ? 8 : 4 * kMultiple;
 
@@ -300,6 +299,9 @@ struct HadamardKernel {
         .out_ptr = const_cast<void*>(out.data_ptr()),
     };
     if constexpr (kMultiRow) {
+      // Named only in this branch: a class-scope constexpr member would instantiate the rows kernel (and its
+      // one-chunk static_assert) for every stock module too, failing the build for dims above 256.
+      constexpr auto rows_kernel = fast_hadamard_transform_rows_kernel<Ktraits, kRows>;
       const auto grid = static_cast<uint32_t>((batch + kRows - 1) / kRows);
       if (grid > 0) {
         LaunchKernel(grid, kNumThreads * kRows, device.unwrap(), 0)(rows_kernel, params);
