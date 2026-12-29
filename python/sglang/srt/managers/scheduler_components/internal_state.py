@@ -514,8 +514,8 @@ class SchedulerInternalStateController:
         """dftd measurement switch for same-server A/Bs: sets the SGLANG_DFTD mask
         (sglang/srt/utils/dftd_flags.py), then recaptures the draft decode /
         draft-extend graphs and the target decode / verify graphs. Idle only."""
-        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 64:
-            raise UpdateRejected(f"{key} must be an integer mask in [0, 64), got {value!r}.")
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 128:
+            raise UpdateRejected(f"{key} must be an integer mask in [0, 128), got {value!r}.")
         if not self.scheduler.is_fully_idle():
             raise UpdateRejected(
                 f"Updating {key} is rejected while requests are in flight; retry "

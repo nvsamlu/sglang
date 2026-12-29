@@ -24,6 +24,10 @@ noted.
      16 ranks (no push plane, e.g. DEP32) LMHEAD uses it whenever it was built.
  32  VERIFY: the LMHEAD path also for the target's verify LM head (not sharded
      verify).
+ 64  P32: the hidden gather and (with A2A) the logits all-to-all on the dftd plane
+     (device_communicators/dftd_plane.py: own torch-symmetric Lamport push plane)
+     even where the shared push plane exists; above 16 ranks the plane is the default
+     whenever it was built (MMAG selects the multimem gather instead).
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ A2A = 4
 SELFTEST = 8
 MMAG = 16
 VERIFY = 32
+P32 = 64
 
 
 def _parse(value) -> int:

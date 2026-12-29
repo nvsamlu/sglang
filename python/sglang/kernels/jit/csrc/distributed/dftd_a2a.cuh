@@ -10,6 +10,7 @@
 //
 // Slot (dst, src) of the push plane receives rank src's [R, S] block for rank dst,
 // laid out row-major from the slot start; R * S * sizeof(T) must fit one slot.
+#pragma once
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -28,6 +29,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 namespace sglang {
 

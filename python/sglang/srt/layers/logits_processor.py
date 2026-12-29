@@ -1725,13 +1725,23 @@ class LogitsProcessor(nn.Module):
         from sglang.srt.utils import dftd_flags
 
         if dftd_flags.on(dftd_flags.A2A):
+            from sglang.srt.distributed.device_communicators import dftd_plane
             from sglang.srt.distributed.device_communicators.dftd_a2a import (
                 push_row_all_to_all,
             )
 
-            full = push_row_all_to_all(
-                group, shard_logits, local_rows=rows, vocab_size=self.vocab_size, out=out
-            )
+            plane = dftd_plane.get(group)
+            if plane is not None and (
+                group.world_size > 16 or dftd_flags.on(dftd_flags.P32)
+            ):
+                full = plane.a2a(
+                    shard_logits, local_rows=rows, vocab_size=self.vocab_size, out=out
+                )
+            else:
+                full = push_row_all_to_all(
+                    group, shard_logits, local_rows=rows, vocab_size=self.vocab_size,
+                    out=out,
+                )
             if full is not None:
                 return self._mask_invalid_vocab_columns(full)
         return self._mask_invalid_vocab_columns(
@@ -2776,8 +2786,9 @@ def prebuild_lm_head_vp_gathers(model: nn.Module, *, dtype: torch.dtype) -> None
             module.prebuild_lm_head_vp_gather(heads[0], dtype=dtype)
 
 
-# dftd: multimem (NVLS) all-gather of the hidden rows per group, for groups without
-# a push plane (world > 16, e.g. DEP32) or when MMAG forces it; None = not built.
+# dftd: multimem (NVLS, two barriers) all-gather of the hidden rows per group, built
+# with SGLANG_DFTD_PREBUILD=1 for A/Bs; used under MMAG (or above 16 ranks when the
+# dftd plane is missing); None = not built.
 _DFTD_MMAG: dict = {}
 
 
@@ -2793,8 +2804,19 @@ def _dftd_hidden_gather(group, local: torch.Tensor) -> torch.Tensor:
     all-gather built by prebuild_dftd_gathers, else NCCL."""
     from sglang.srt.utils import dftd_flags
 
+    from sglang.srt.distributed.device_communicators import dftd_plane
+
     rows, width = local.shape
     world = group.world_size
+    plane = dftd_plane.get(group)
+    if (
+        plane is not None
+        and (world > 16 or dftd_flags.on(dftd_flags.P32))
+        and not dftd_flags.on(dftd_flags.MMAG)
+    ):
+        out = plane.ag(local)
+        if out is not None:
+            return out
     mm = _DFTD_MMAG.get(group.unique_name)
     if mm is not None and (world > 16 or dftd_flags.on(dftd_flags.MMAG)):
         flat = local.contiguous().view(1, rows * width)
@@ -2813,7 +2835,8 @@ def _dftd_prebuild_mmag(group, width: int, dtype: torch.dtype) -> bool:
 
     if group.unique_name in _DFTD_MMAG or dtype != torch.bfloat16:
         return _DFTD_MMAG.get(group.unique_name) is not None
-    want = group.world_size > 16 or os.environ.get("SGLANG_DFTD_PREBUILD", "0") == "1"
+    # A/B only (the dftd plane is the default above 16 ranks): built with the prebuild env
+    want = os.environ.get("SGLANG_DFTD_PREBUILD", "0") == "1"
     if not want or group.world_size <= 1:
         _DFTD_MMAG[group.unique_name] = None
         return False
@@ -2859,6 +2882,17 @@ def prebuild_dftd_gathers(model: nn.Module, *, dtype: torch.dtype) -> int:
             built += 1
             if _dftd_prebuild_mmag(group, width, dtype):
                 built += 1
+            # dftd plane (own symmetric push plane): above 16 ranks, or for A/Bs
+            if group.world_size > 16 or (
+                os.environ.get("SGLANG_DFTD_PREBUILD", "0") == "1"
+                and group.world_size > 1
+            ):
+                from sglang.srt.distributed.device_communicators import dftd_plane
+
+                shard_w = int(heads[0].num_embeddings_per_partition)
+                slot = _dftd_mmag_rows() * max(width, shard_w) * 2
+                if dtype == torch.bfloat16 and dftd_plane.prebuild(group, slot):
+                    built += 1
             # dftd A2A: the logits all-to-all rides the same push plane; its lease
             # is keyed by the vocab shard width (BF16 logits).
             shard = int(heads[0].num_embeddings_per_partition)
