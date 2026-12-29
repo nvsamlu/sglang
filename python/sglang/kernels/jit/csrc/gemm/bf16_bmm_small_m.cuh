@@ -19,6 +19,7 @@
 #include <sgl_kernel/quantization/mxfp8.cuh>
 
 #include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/optional.h>
 
 #include "../attention/glm_loop_decode_prep.cuh"
 #include <cstdint>
@@ -277,21 +278,16 @@ __global__ void __launch_bounds__(kNumWarps * 32) bf16_bmm_small_m_with_decode_p
     using namespace glm_loop_prep;
     const uint32_t warp = (blockIdx.x - bmm_ctas) * kNumWarps + threadIdx.x / 32;
     const uint32_t lane = threadIdx.x % 32;
+    int4 kg[2];
+    if (warp < prep.batch) kv_gamma(prep, lane, kg);
     device::PDLWaitPrimary<kUsePDL>();
     device::PDLTriggerSecondary<kUsePDL>();
     if (warp < prep.batch) {
       const int64_t loc = static_cast<int64_t>(static_cast<const TLoc*>(prep.loc)[warp]);
       if (loc != prep.skip_loc) {
         const uint16_t rope = to_fp8x2(rotate_pair<TPos>(prep, prep.k_rope + warp * prep.stride_rope, warp, lane));
-        const int4* src = reinterpret_cast<const int4*>(prep.k_nope + warp * prep.stride_nope) + lane * 2;
         uint32_t w[4];
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const int4 v = src[h];
-          const bf16x2_t* b = reinterpret_cast<const bf16x2_t*>(&v);
-          w[2 * h] = static_cast<uint32_t>(to_fp8x2(b[0])) | (static_cast<uint32_t>(to_fp8x2(b[1])) << 16);
-          w[2 * h + 1] = static_cast<uint32_t>(to_fp8x2(b[2])) | (static_cast<uint32_t>(to_fp8x2(b[3])) << 16);
-        }
+        kv_nope_fp8(prep, warp, lane, kg, w);
         uint8_t* row = prep.kv_buffer + loc * prep.stride_buffer;
         reinterpret_cast<int4*>(row)[lane] = make_int4(w[0], w[1], w[2], w[3]);
         reinterpret_cast<uint16_t*>(row + kNope)[lane] = rope;
@@ -327,7 +323,9 @@ struct Bf16BmmSmallMWithDecodePrep {
       const tvm::ffi::TensorView cos_sin,
       const tvm::ffi::TensorView positions,
       int64_t axis_bits,
-      int64_t skip_loc) {
+      int64_t skip_loc,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> k_weight,
+      double k_eps) {
     using namespace host;
     using namespace glm_loop_prep;
     auto H = SymbolicSize{"H"};
@@ -404,6 +402,12 @@ struct Bf16BmmSmallMWithDecodePrep {
     CHECK_HOST(aligned(q_out.data_ptr(), 4) && even(S0_qo) && even(S1_qo))
         << "q_out base/strides must be 4-byte aligned";
 
+    const bf16_t* k_weight_ptr = nullptr;
+    if (k_weight.has_value()) {
+      TensorMatcher({kNope}).with_strides({1}).with_dtype<bf16_t>().with_device(device).verify(k_weight.value());
+      CHECK_HOST(aligned(k_weight.value().data_ptr(), 16)) << "k_weight must be 16-byte aligned";
+      k_weight_ptr = static_cast<const bf16_t*>(k_weight.value().data_ptr());
+    }
     const uint32_t num_n_groups = static_cast<uint32_t>(n / kRowsPerCta);
     const uint32_t bmm_ctas = static_cast<uint32_t>(h) * num_n_groups;
     const uint32_t prep_warps = kM + kM * static_cast<uint32_t>(h);
@@ -429,6 +433,8 @@ struct Bf16BmmSmallMWithDecodePrep {
         .positions = positions.data_ptr(),
         .positions_stride = positions.stride(0),
         .axis_bits = static_cast<uint64_t>(axis_bits),
+        .k_weight = k_weight_ptr,
+        .k_eps = static_cast<float>(k_eps),
     };
 
     const auto kernel = [&] {
@@ -1145,15 +1151,10 @@ __global__ void __launch_bounds__(kWarps * 32, 2) bf16_bmm_h64_kernel(
       const int64_t loc = static_cast<int64_t>(static_cast<const TLoc*>(prep.loc)[t]);
       if (loc != prep.skip_loc) {
         const uint16_t rope = to_fp8x2(rotate_pair<TPos>(prep, prep.k_rope + t * prep.stride_rope, t, lane));
-        const int4* src = reinterpret_cast<const int4*>(prep.k_nope + t * prep.stride_nope) + lane * 2;
         uint32_t wv[4];
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const int4 v = src[h];
-          const bf16x2_t* b = reinterpret_cast<const bf16x2_t*>(&v);
-          wv[2 * h] = static_cast<uint32_t>(to_fp8x2(b[0])) | (static_cast<uint32_t>(to_fp8x2(b[1])) << 16);
-          wv[2 * h + 1] = static_cast<uint32_t>(to_fp8x2(b[2])) | (static_cast<uint32_t>(to_fp8x2(b[3])) << 16);
-        }
+        int4 kg[2];
+        kv_gamma(prep, lane, kg);
+        kv_nope_fp8(prep, t, lane, kg, wv);
         uint8_t* row = prep.kv_buffer + loc * prep.stride_buffer;
         reinterpret_cast<int4*>(row)[lane] = make_int4(wv[0], wv[1], wv[2], wv[3]);
         reinterpret_cast<uint16_t*>(row + kNope)[lane] = rope;

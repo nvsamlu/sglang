@@ -15,8 +15,10 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
@@ -51,6 +53,10 @@ struct Params {
   const void* __restrict__ positions;  // [3, B] int32 or int64
   int64_t positions_stride;
   uint64_t axis_bits;
+  // Optional kv_a RMSNorm folded into the KV row (the q_b-fold path skips dual_rmsnorm_mxfp8_g32): k_nope is then the
+  // raw kv_a and k_weight its norm weight [512]; nullptr: k_nope is already normalized.
+  const bf16_t* __restrict__ k_weight;
+  float k_eps;
 };
 
 template <typename TPos>
@@ -69,6 +75,55 @@ SGL_DEVICE uint16_t to_fp8x2(bf16x2_t v) {
   return __nv_cvt_float2_to_fp8x2(__bfloat1622float2(v), __NV_SATFINITE, __NV_E4M3);
 }
 
+// Token t's 512 latent nope values as e4m3, 16 per lane (lane l: [16 l, 16 l + 16)); the whole warp calls it.
+// With p.k_weight the kv_a RMSNorm runs here first, bit for bit as dual_rmsnorm_mxfp8_g32's k path (D = 512: one
+// 32-byte vector per thread over 32 threads, even/odd fp32 accumulators, one 32-lane butterfly, bf16 output).
+// The norm weight's 16 values of this lane (a weight: load it before the dependency wait).
+SGL_DEVICE void kv_gamma(const Params& p, uint32_t lane, int4 (&kg)[2]) {
+  if (p.k_weight != nullptr) {
+    const int4* gp = reinterpret_cast<const int4*>(p.k_weight) + lane * 2;
+    kg[0] = gp[0];
+    kg[1] = gp[1];
+  }
+}
+
+SGL_DEVICE void kv_nope_fp8(const Params& p, uint32_t t, uint32_t lane, const int4 (&kg)[2], uint32_t (&w)[4]) {
+  const int4* src = reinterpret_cast<const int4*>(p.k_nope + t * p.stride_nope) + lane * 2;
+  int4 v[2] = {src[0], src[1]};
+  if (p.k_weight != nullptr) {
+    float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const bf16x2_t* b = reinterpret_cast<const bf16x2_t*>(&v[h]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        acc0 = device::math::fma_f32_bf16(b[j].x, b[j].x, acc0);
+        acc1 = device::math::fma_f32_bf16(b[j].y, b[j].y, acc1);
+      }
+    }
+    const float sum = device::warp::reduce_sum<32>(acc0 + acc1);
+    constexpr float kInvDim = 1.0f / static_cast<float>(kNope);
+    const float r = device::math::rsqrt(sum * kInvDim + p.k_eps);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const bf16x2_t* g = reinterpret_cast<const bf16x2_t*>(&kg[h]);
+      bf16x2_t* b = reinterpret_cast<bf16x2_t*>(&v[h]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const fp32x2_t sc{
+            device::math::fma_f32_bf16(b[j].x, g[j].x, -0.0f) * r, device::math::fma_f32_bf16(b[j].y, g[j].y, -0.0f) * r};
+        b[j] = device::cast<bf16x2_t>(sc);
+      }
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const bf16x2_t* b = reinterpret_cast<const bf16x2_t*>(&v[h]);
+    w[2 * h] = static_cast<uint32_t>(to_fp8x2(b[0])) | (static_cast<uint32_t>(to_fp8x2(b[1])) << 16);
+    w[2 * h + 1] = static_cast<uint32_t>(to_fp8x2(b[2])) | (static_cast<uint32_t>(to_fp8x2(b[3])) << 16);
+  }
+}
+
 }  // namespace glm_loop_prep
 
 template <typename TLoc, typename TPos, bool kUsePDL>
@@ -76,21 +131,16 @@ __global__ void glm_loop_decode_prep_kernel(const __grid_constant__ glm_loop_pre
   using namespace glm_loop_prep;
   const uint32_t warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
   const uint32_t lane = threadIdx.x % 32;
+  int4 kg[2];
+  if (warp < p.batch) kv_gamma(p, lane, kg);
   device::PDLWaitPrimary<kUsePDL>();
   if (warp < p.batch) {
     const int64_t loc = static_cast<int64_t>(static_cast<const TLoc*>(p.loc)[warp]);
     if (loc != p.skip_loc) {
       const uint16_t rope = to_fp8x2(rotate_pair<TPos>(p, p.k_rope + warp * p.stride_rope, warp, lane));
       // 512 nope values: 16 per lane, two 16-byte loads -> one 16-byte store
-      const int4* src = reinterpret_cast<const int4*>(p.k_nope + warp * p.stride_nope) + lane * 2;
       uint32_t w[4];
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int4 v = src[h];
-        const bf16x2_t* b = reinterpret_cast<const bf16x2_t*>(&v);
-        w[2 * h] = static_cast<uint32_t>(to_fp8x2(b[0])) | (static_cast<uint32_t>(to_fp8x2(b[1])) << 16);
-        w[2 * h + 1] = static_cast<uint32_t>(to_fp8x2(b[2])) | (static_cast<uint32_t>(to_fp8x2(b[3])) << 16);
-      }
+      kv_nope_fp8(p, warp, lane, kg, w);
       uint8_t* row = p.kv_buffer + loc * p.stride_buffer;
       reinterpret_cast<int4*>(row)[lane] = make_int4(w[0], w[1], w[2], w[3]);
       reinterpret_cast<uint16_t*>(row + kNope)[lane] = rope;

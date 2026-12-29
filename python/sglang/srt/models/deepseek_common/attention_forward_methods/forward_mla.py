@@ -417,6 +417,9 @@ class DeepseekMLAForwardMixin:
     q_a_norm_fp8_min_rows: Optional[int] = None
     q_a_norm_mxfp8: bool = False
     _skip_q_bf16_out: bool = False
+    # SGLANG_GLM_LOOP_QB_NORM_FOLD: (kv_a norm weight, eps) while this call's k_nope is the raw kv_a and the W_UK +
+    # decode-prep launch still has to apply its RMSNorm (forward_absorb_prepare).
+    _k_norm_pending: Optional[tuple[torch.Tensor, float]] = None
 
     def enable_q_a_norm_fp8(self, min_rows: int) -> bool:
         """Let q_a_layernorm write DeepGEMM's 1x128 FP8 of its output for the q-LoRA
@@ -463,6 +466,73 @@ class DeepseekMLAForwardMixin:
             and not torch.compiler.is_compiling()
         )
 
+    def _qb_norm_fold_config(
+        self,
+        q: torch.Tensor,
+        k_nope: torch.Tensor,
+        forward_batch: ForwardBatch,
+        cp_overlap,
+    ) -> Optional[tuple[int, int, int]]:
+        """SGLANG_GLM_LOOP_QB_NORM_FOLD: the fold kernel's (tok, stages, split_k) when this call may drop
+        fused_dual_rmsnorm_mxfp8_g32: a captured GLM LoopLM decode / verify graph at attention TP (4 or 8 heads per
+        rank, <= 16 rows) on a shared layer (no bf16 q consumer), whose only k_nope consumer is the fused W_UK +
+        decode-prep launch (no CP, mega slot, born-FP8 q, LoRA or H64 path). Else None: the stock norms."""
+        if not envs.SGLANG_GLM_LOOP_QB_NORM_FOLD.get():
+            return None
+        from sglang.srt.model_executor.runner import get_is_capture_mode
+
+        if not (
+            self.q_a_norm_mxfp8
+            and get_is_capture_mode()
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and self._can_skip_q_bf16_out()
+            and (
+                self.num_local_heads == 8
+                or (
+                    self.num_local_heads == 4
+                    and envs.SGLANG_GLM_LOOP_H4_COVERAGE.get()
+                )
+            )
+            and 0 < q.shape[0] <= 16
+            and q.shape[0] == k_nope.shape[0]
+            and cp_overlap is None
+            and not self.dsa_decode_absorb_under_indexer
+            and self.rotary_emb is not None
+            and not self.needs_unfused_mla_qkv
+            and not self.use_deep_gemm_bmm
+            and self.w_kc.dtype == torch.bfloat16
+            and not _ENABLE_DSA_Q8KV8_BORN_FP8_Q
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+            and kv_b_lora_correction(self) is None
+            and not getattr(self, "_kimi_split_gguf_kv_b", False)
+            and get_forward().megakernel_slots is None
+            and envs.SGLANG_ENABLE_GLM_LOOP_DECODE_PREP.get()
+        ):
+            return None
+        q_b = self.q_b_proj
+        if (
+            getattr(q_b, "bias", None) is not None
+            or getattr(q_b, "weight_scale_inv_swizzled", None) is None
+        ):
+            return None
+        from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_rmsnorm_sm100 import can_use
+
+        return can_use(q, self.q_a_layernorm.weight, q_b.weight)
+
+    def _flush_k_norm(self, k_nope: torch.Tensor) -> torch.Tensor:
+        """The kv_a RMSNorm of a raw k_nope the fold left for the decode-prep launch, when that launch did not
+        run (stock norm kernel)."""
+        if self._kv_cache_saved_early:
+            raise RuntimeError(
+                "SGLANG_GLM_LOOP_QB_NORM_FOLD: KV rows were stored from an un-normed k_nope"
+            )
+        self._k_norm_pending = None
+        shape = k_nope.shape
+        return self.kv_a_layernorm(k_nope.reshape(-1, shape[-1])).view(shape)
+
     def _q_a_norm(self, q: torch.Tensor) -> torch.Tensor:
         if (
             self.q_a_norm_mxfp8
@@ -504,7 +574,10 @@ class DeepseekMLAForwardMixin:
         return out
 
     def _qk_a_norm(
-        self, q: torch.Tensor, k_nope: torch.Tensor
+        self,
+        q: torch.Tensor,
+        k_nope: torch.Tensor,
+        fold_config: Optional[tuple[int, int, int]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if (
             self.q_a_norm_mxfp8
@@ -522,9 +595,22 @@ class DeepseekMLAForwardMixin:
                 attach_mxfp8_input,
             )
 
-            k_out = torch.empty(k_nope.shape, dtype=k_nope.dtype, device=k_nope.device)
             q_norm = self.q_a_layernorm
             k_norm = self.kv_a_layernorm
+            if fold_config is not None:
+                # SGLANG_GLM_LOOP_QB_NORM_FOLD: no norm launch. q_b_proj_forward runs the q_a RMSNorm + MXFP8 quant
+                # in its GEMM's prologue; the fused W_UK + decode prep runs the kv_a RMSNorm on the raw k_nope.
+                from sglang.srt.layers.quantization.mxfp8_input import (
+                    QbNormFold,
+                    attach_qb_norm_fold,
+                )
+
+                attach_qb_norm_fold(
+                    q, QbNormFold(q_norm.weight, q_norm.variance_epsilon, fold_config)
+                )
+                self._k_norm_pending = (k_norm.weight, k_norm.variance_epsilon)
+                return q, k_nope
+            k_out = torch.empty(k_nope.shape, dtype=k_nope.dtype, device=k_nope.device)
             if self._can_skip_q_bf16_out():
                 q_out = torch.empty((1, 1), dtype=q.dtype, device=q.device).expand(
                     q.shape
@@ -1006,6 +1092,7 @@ class DeepseekMLAForwardMixin:
         # SGLANG_GLM_LOOP_H64_FUSED_WUK: W_UK left for FusedH64Prep's kernel (dsa_loop.DeferredWuk).
         self._deferred_wuk = None
         self._kv_cache_saved_early = False
+        self._k_norm_pending = None
         attention_output_gate = (
             self.prepare_attention_output_gate(hidden_states)
             if hasattr(self, "prepare_attention_output_gate")
@@ -1100,7 +1187,11 @@ class DeepseekMLAForwardMixin:
             if normed is not None:
                 q, k_nope = normed
             else:
-                q, k_nope = self._qk_a_norm(q, k_nope)
+                q, k_nope = self._qk_a_norm(
+                    q,
+                    k_nope,
+                    self._qb_norm_fold_config(q, k_nope, forward_batch, cp_overlap),
+                )
 
             # q_lora needed by indexer
             if self.use_dsa:
@@ -1502,6 +1593,7 @@ class DeepseekMLAForwardMixin:
                         k_pe=k_pe,
                         rotary_emb=self.rotary_emb,
                         positions=positions,
+                        k_norm=self._k_norm_pending,
                     )
                     if fused_res is not None:
                         q_nope_out_fused, q_pe_rotated = fused_res
@@ -1509,6 +1601,8 @@ class DeepseekMLAForwardMixin:
                         q_pe = q_pe_rotated
                         self._kv_cache_saved_early = True
                         _fused_split_prep = True
+                        # The launch normed k_nope into the KV rows; nothing reads k_nope after it.
+                        self._k_norm_pending = None
                 if (
                     not _fused_split_prep
                     and os.environ.get("SGLANG_GLM_LOOP_H64_FUSED_WUK", "0") == "1"
@@ -1568,6 +1662,10 @@ class DeepseekMLAForwardMixin:
                 q_nope_out = deepseek_mla_correction.apply_q_correction(
                     self, q_nope, q_nope_out
                 )
+
+        if self._k_norm_pending is not None:
+            # The fold's decode-prep launch did not take this call: norm k_nope before its other consumers.
+            k_nope = self._flush_k_norm(k_nope)
 
         if (
             self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS

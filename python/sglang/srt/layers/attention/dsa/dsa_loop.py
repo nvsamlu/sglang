@@ -547,11 +547,13 @@ def run_split_prep_with_wuk_bmm(
     k_pe: torch.Tensor,
     rotary_emb,
     positions: torch.Tensor,
+    k_norm: Optional[tuple[torch.Tensor, float]] = None,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """Run W_UK small-M BF16 BMM and GLM LoopLM decode prep in one fused launch.
 
     Returns ``(q_nope_out, q_pe_rotated)``, or None when the KV store does not resolve
-    to one plain e4m3 row scatter (leaving nothing written).
+    to one plain e4m3 row scatter (leaving nothing written). ``k_norm``: (weight, eps)
+    of the kv_a RMSNorm when ``k_nope`` is the raw kv_a (SGLANG_GLM_LOOP_QB_NORM_FOLD).
     """
     from sglang.kernels.ops.gemm.bf16_bmm_small_m import (
         bf16_bmm_small_m_with_decode_prep,
@@ -582,6 +584,7 @@ def run_split_prep_with_wuk_bmm(
         rotary_emb=rotary_emb,
         positions=positions,
         skip_loc=w.reserved_skip_index,
+        **(dict(k_weight=k_norm[0], k_eps=k_norm[1]) if k_norm is not None else {}),
     )
     return q_nope_out, q_pe_rotated
 

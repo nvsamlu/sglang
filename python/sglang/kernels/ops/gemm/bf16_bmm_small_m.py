@@ -274,8 +274,13 @@ def bf16_bmm_small_m_with_decode_prep(
     skip_loc: int = -1,
     out: Optional[torch.Tensor] = None,
     config: Optional[Tuple[int, int, int]] = None,
+    k_weight: Optional[torch.Tensor] = None,
+    k_eps: float = 0.0,
 ) -> torch.Tensor:
-    """Compute W_UK BF16 BMM and GLM LoopLM decode prep (MRoPE + FP8 KV store) in one launch."""
+    """Compute W_UK BF16 BMM and GLM LoopLM decode prep (MRoPE + FP8 KV store) in one launch.
+
+    k_weight: k_nope is the raw kv_a and its RMSNorm (weight k_weight, eps k_eps) runs in the KV-row warps, bit for
+    bit as fused_dual_rmsnorm_mxfp8_g32's k path (the q_b norm-fold path skips that kernel)."""
     from sglang.kernels.ops.attention.set_mla_kv_concat_q import _mrope_axis_bits
 
     m, h, k = x.shape
@@ -304,6 +309,8 @@ def bf16_bmm_small_m_with_decode_prep(
         positions,
         _mrope_axis_bits(rotary_emb),
         skip_loc,
+        k_weight,
+        float(k_eps),
     )
     return out
 

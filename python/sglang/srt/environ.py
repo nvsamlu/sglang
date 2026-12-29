@@ -1805,6 +1805,11 @@ class Envs:
     # Small-M MXFP8 GEMMs (qkv_a, o_proj push AR): split-K reduce by st.async push into the leader CTA instead of
     # two cluster barriers + DSM pulls (bit-identical; tpmk). 0 restores the pull reduce.
     SGLANG_MXFP8_SMALL_M_PUSH_REDUCE = EnvBool(True)
+    # GLM LoopLM decode / verify graphs at attention TP (4 or 8 heads per rank, <= 16 rows), shared (skip_topk)
+    # layers: the q_a RMSNorm + MXFP8 quant run in q_b's prologue (mxfp8_small_m_gemm_rmsnorm_sm100) and the kv_a
+    # RMSNorm in the W_UK + decode-prep KV-row warps, dropping fused_dual_rmsnorm_mxfp8_g32 (bit-identical q_b
+    # operand and KV row; q_b output = small-M accumulation order). Default off (tpmk).
+    SGLANG_GLM_LOOP_QB_NORM_FOLD = EnvBool(False)
     SGLANG_PUSH_AR_MULTINODE_TWO_SHOT_MIN_TOKENS = EnvInt(None)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,

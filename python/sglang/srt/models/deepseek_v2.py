@@ -4071,6 +4071,24 @@ class DeepseekV2AttentionMLA(
         return q.view(-1, self.num_local_heads * self.dcp_size, self.qk_head_dim)
 
     def q_b_proj_forward(self, q_lora: torch.Tensor) -> torch.Tensor:
+        from sglang.srt.layers.quantization.mxfp8_input import take_qb_norm_fold
+
+        fold = take_qb_norm_fold(q_lora)
+        if fold is not None:
+            # SGLANG_GLM_LOOP_QB_NORM_FOLD (forward_mla._qb_norm_fold_config): q_lora is the pre-norm q_a.
+            from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_rmsnorm_sm100 import (
+                mxfp8_small_m_gemm_rmsnorm_sm100,
+            )
+
+            q = mxfp8_small_m_gemm_rmsnorm_sm100(
+                q_lora,
+                fold.gamma,
+                fold.eps,
+                self.q_b_proj.weight,
+                self.q_b_proj.weight_scale_inv_swizzled,
+                config=fold.config,
+            )
+            return q.view(-1, self.num_local_heads, self.qk_head_dim)
         if self._use_min_latency_q_b_gemm is None:
             self._use_min_latency_q_b_gemm = (
                 self._q_b_proj_verified_shape

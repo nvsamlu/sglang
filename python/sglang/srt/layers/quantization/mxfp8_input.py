@@ -1,6 +1,6 @@
 """Explicit input layout for a linear consuming prequantized MXFP8 activations."""
 
-from typing import Tuple, Union
+from typing import NamedTuple, Optional, Tuple, Union
 
 import torch
 
@@ -15,6 +15,26 @@ _MXFP8_INPUT_ATTR = "_sglang_mxfp8_swizzled_input"
 
 def attach_mxfp8_input(x: torch.Tensor, quant: Mxfp8SwizzledInput) -> None:
     setattr(x, _MXFP8_INPUT_ATTR, quant)
+
+
+_QB_NORM_FOLD_ATTR = "_sglang_qb_norm_fold"
+
+
+class QbNormFold(NamedTuple):
+    """A pre-norm q_a whose RMSNorm + MXFP8 quant run in q_b's GEMM prologue
+    (SGLANG_GLM_LOOP_QB_NORM_FOLD; mxfp8_small_m_gemm_rmsnorm_sm100)."""
+
+    gamma: torch.Tensor
+    eps: float
+    config: Tuple[int, int, int]
+
+
+def attach_qb_norm_fold(x: torch.Tensor, fold: QbNormFold) -> None:
+    setattr(x, _QB_NORM_FOLD_ATTR, fold)
+
+
+def take_qb_norm_fold(x) -> Optional[QbNormFold]:
+    return getattr(x, _QB_NORM_FOLD_ATTR, None)
 
 
 def take_mxfp8_input(x, layer):
