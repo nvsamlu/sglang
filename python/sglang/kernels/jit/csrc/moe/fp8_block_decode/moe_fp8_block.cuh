@@ -2562,6 +2562,7 @@ SGL_DEVICE void moe_kernel_impl(
         for (uint32_t n = 0; n < kBlockN; ++n) {
           if constexpr (kCM) {
             if (!cm_mine) break;  // moek-3 CM, warp-uniform: nothing to quantize in the peer's rows
+            if (n >= n_tok) break;  // cmx-1 P4: uniform; rows past n_tok do nothing (less unrolled code to fetch)
           }
           if (n < n_tok) {
             const uint32_t magnitude = max(smem.xch[q][n], smem.xch[q ^ 1u][n]);
@@ -2754,6 +2755,9 @@ SGL_DEVICE void moe_kernel_impl(
 #pragma unroll
               for (uint32_t i = 0; i < 8; ++i) {
                 const uint32_t n = c * 8 + i;
+                if constexpr (kCM) {
+                  if (n >= n_tok) break;  // cmx-1 P4: uniform; the rest of the unrolled stores are never fetched
+                }
                 if (n < n_tok) {
                   const auto pos = size_t(row_base + n) * kHidden + o;
                   if constexpr (kFlashInferEpilogue) {
