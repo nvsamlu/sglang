@@ -197,7 +197,8 @@ def test_hadamard_rows_long_positions(rot):
             q = (torch.randn(t, IH, ID, device="cuda", generator=gen) * 2.0).to(torch.bfloat16)
             k = (torch.randn(t, 1, ID, device="cuda", generator=gen) * 2.0).to(torch.bfloat16)
             pos = _positions(t, lo, hi, gen, pos1d)
-            qr, kr = rot(pos, q[:, :, :R].contiguous(), k[:, :, :R].contiguous())
+            # clones: at T = 1 a .contiguous() slice is the row itself and rot() rotates it in place
+            qr, kr = rot(pos, q[:, :, :R].clone(), k[:, :, :R].clone())
             q[:, :, :R] = qr.view(t, IH, R)
             k[:, :, :R] = kr.view(t, 1, R)
             xq, xk = q, k.view(t, ID)
@@ -221,7 +222,7 @@ def test_hadamard_rows_long_positions(rot):
             with torch.cuda.graph(g):
                 outs["o"] = hadamard_transform(xb, scale=scale)
             x2 = (torch.randn(t, IH, ID, device="cuda", generator=gen) * 2.0).to(torch.bfloat16)
-            x2[:, :, :R] = rot(pos, x2[:, :, :R].contiguous(), k[:, :, :R].clone())[0].view(t, IH, R)
+            x2[:, :, :R] = rot(pos, x2[:, :, :R].clone(), k[:, :, :R].clone())[0].view(t, IH, R)
             xb.copy_(x2)
             g.replay()
             torch.cuda.synchronize()
