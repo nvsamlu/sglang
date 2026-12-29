@@ -260,6 +260,15 @@ def _should_record_nolora_graph(model_runner, explicitly_requested=False) -> boo
     )
 
 
+def _dftd_selftest_note_replay(forward_batch, real: int, padded: int, mode) -> None:
+    """dftd SELFTEST (measurement only): the live / padded count of this replay,
+    for the LM-head counters' live-row split. A no-op unless SELFTEST is on."""
+    from sglang.srt.utils import dftd_flags
+
+    if dftd_flags.on(dftd_flags.SELFTEST):
+        dftd_flags.selftest_note_replay(forward_batch, real, padded, mode)
+
+
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     """Decode-phase CUDA graph runner.
 
@@ -1810,6 +1819,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
             self._set_dp_real_num_tokens(self.raw_num_token)
             self._set_dp_real_rows(forward_batch)
+            _dftd_selftest_note_replay(
+                forward_batch,
+                self.raw_num_token,
+                max(self.raw_num_token, self.bs * self.captured_req_width),
+                self.capture_forward_mode,
+            )
             self._copy_replay_inputs(forward_batch)
             if (
                 pp_proxy_tensors is not None
@@ -1934,6 +1949,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # from the planner already padded to the tier, invalid slots zeroed.
         self._set_dp_real_num_tokens(raw_num_token)
         self._set_dp_real_rows(forward_batch)
+        _dftd_selftest_note_replay(
+            forward_batch, raw_num_token, padded_num_tokens, self.capture_forward_mode
+        )
         if self.enable_two_batch_overlap:
             self.tbo_plugin.replay_prepare(
                 forward_mode=self.capture_forward_mode,

@@ -783,6 +783,12 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 ),
             )
 
+        from sglang.srt.utils import dftd_flags
+
+        if dftd_flags.on(dftd_flags.SELFTEST):
+            dftd_flags.selftest_note_replay(
+                forward_batch, raw_bs, bs, self.capture_forward_mode
+            )
         if bs * self.captured_req_width != num_tokens:
             buffers.seq_lens.fill_(self.seq_len_fill_value)
             buffers.out_cache_loc.zero_()

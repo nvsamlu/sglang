@@ -798,6 +798,12 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             buffers.req_pool_indices.zero_()
 
         num_tokens = bs * self.captured_req_width
+        from sglang.srt.utils import dftd_flags
+
+        if dftd_flags.on(dftd_flags.SELFTEST):
+            dftd_flags.selftest_note_replay(
+                forward_batch, raw_bs, bs, self.capture_forward_mode
+            )
 
         maybe_detect_nan(
             forward_batch.spec_info.topk_p,

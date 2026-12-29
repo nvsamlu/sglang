@@ -1632,7 +1632,15 @@ class LogitsProcessor(nn.Module):
         if fast is not None:
             from sglang.srt.utils import dftd_flags
 
-            dftd_flags.selftest_accumulate(fast, out)
+            live_rows = _dftd_selftest_live_rows(fast, logits_metadata)
+            dftd_flags.selftest_accumulate(fast, out, live_rows=live_rows)
+            # the same counts per forward mode (draft decode / draft extend / verify)
+            dftd_flags.selftest_accumulate(
+                fast,
+                out,
+                key=dftd_flags.selftest_mode_key(logits_metadata.forward_mode),
+                live_rows=live_rows,
+            )
         return out
 
     def _dftd_tp_head_rows(
@@ -2798,6 +2806,29 @@ def _dftd_mmag_rows() -> int:
     return max(1, int(os.environ.get("SGLANG_DFTD_MMAG_ROWS", "64")))
 
 
+def _dftd_selftest_live_rows(fast: torch.Tensor, logits_metadata):
+    """dftd SELFTEST: this rank's live LM-head rows (the rest is graph padding).
+
+    Inside a captured graph: rows * real // padded from the count the graph runner
+    wrote before the replay (dftd_flags.selftest_note_replay), a device scalar.
+    Eager: every row, or none on an idle DP rank."""
+    from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+    from sglang.srt.utils import dftd_flags
+
+    rows = fast.shape[0]
+    if get_is_capture_mode() or torch.cuda.is_current_stream_capturing():
+        buf = dftd_flags.selftest_live_buf(
+            key=dftd_flags.selftest_mode_key(logits_metadata.forward_mode)
+        )
+        if buf is None:
+            return None
+        return (buf[0] * rows) // buf[1]
+    mode = logits_metadata.forward_mode
+    if mode is not None and mode.is_idle():
+        return 0
+    return rows
+
+
 def _dftd_hidden_gather(group, local: torch.Tensor) -> torch.Tensor:
     """``[rows, H]`` per rank -> ``[world * rows, H]`` rank-major (every rank the same
     rows). Push all-gather on the group's NVLink plane (world <= 16), else the multimem
@@ -2919,6 +2950,9 @@ def prebuild_dftd_gathers(model: nn.Module, *, dtype: torch.dtype) -> int:
         dev = torch.device("cuda", torch.cuda.current_device())
         dftd_flags.selftest_state(dev)
         dftd_flags.selftest_state(dev, "eh")
+        for mode_key in dftd_flags.SELFTEST_MODE_KEYS:
+            dftd_flags.selftest_state(dev, mode_key)
+            dftd_flags.selftest_live_buf(dev, mode_key)
         logger.info(
             f"dftd: prebuilt {built} LM-head push gather(s) (hidden {width}, {dtype})."
         )
