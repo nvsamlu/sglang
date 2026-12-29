@@ -222,21 +222,6 @@ def moe_finalize_all_reduce(
 # fp8_block_gemv_push already pushed.
 
 
-def _all_reduce_plain_fake(world_size, partial):
-    return torch.empty_like(partial)
-
-
-@register_custom_op(op_name="push_all_reduce_plain", fake_impl=_all_reduce_plain_fake)
-def all_reduce_plain(world_size: int, partial: torch.Tensor) -> torch.Tensor:
-    """mtpk-2 (campaign): 1-shot ``allreduce(partial)`` over the push plane, no epilogue. Same fp32 rank-order
-    chain as FlashInfer's MNNVL two-shot reduce (bitwise up to the sign of an exact-zero sum)."""
-    return fused_all_reduce.push.all_reduce_store(
-        _COMMS.get(world_size),
-        partial,
-        cluster_size=get_cluster_size(partial.shape[1]),
-    )
-
-
 def _fp8_outputs(residual):
     return (
         torch.empty_like(residual),

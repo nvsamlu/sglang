@@ -332,31 +332,6 @@ def moe_finalize_all_reduce(
     return out
 
 
-# mtpk-2 (campaign): the plain 1-shot all-reduce (Load prologue, Store epilogue)
-
-
-def all_reduce_store(
-    comm: Communicator,
-    partial: torch.Tensor,
-    *,
-    cluster_size: int,
-    out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """1-shot ``out = allreduce(partial)``: the fp32 rank-order sum of the bf16 partials, rounded to bf16."""
-    num_tokens, hidden_size = partial.shape
-    out = torch.empty_like(partial) if out is None else out
-    if num_tokens == 0:
-        return out
-    _module(
-        "plain_store",
-        "all_reduce_store",
-        comm.world_size,
-        hidden_size,
-        cluster_size,
-    ).run(comm, out, partial)
-    return out
-
-
 # Qwen4 decode
 
 
