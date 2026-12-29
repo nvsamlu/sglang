@@ -164,6 +164,12 @@ _FOLD_DRAFT_MROPE_ADD = __import__("os").environ.get(
 ).lower() in ("1", "true", "yes")
 
 
+def _dftd_glue() -> bool:
+    from sglang.srt.utils import dftd_flags
+
+    return dftd_flags.on(dftd_flags.GLUE)
+
+
 def _select_spec_graph_runner_cls(
     *,
     builtin_runner_cls: Callable[[], Optional[type]],
@@ -1080,7 +1086,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         mrope_updated = mrope_commit is not None
                     elif _is_cuda or _is_hip:
                         fold_mrope = (
-                            mrope_commit if _FOLD_DRAFT_MROPE_ADD else None
+                            mrope_commit
+                            if _FOLD_DRAFT_MROPE_ADD or _dftd_glue()
+                            else None
                         )
                         topk_p, topk_index = draft_topk1_postprocess(
                             logits_output.next_token_logits,

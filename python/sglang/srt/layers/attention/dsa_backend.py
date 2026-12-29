@@ -1083,6 +1083,18 @@ class DeepseekSparseAttnBackend(
 
         return get_mla_metadata(**kwargs)
 
+    @property
+    def _lean_draft_decode_metadata(self) -> bool:
+        # SGLANG_OPT_LEAN_DRAFT_DECODE_METADATA, or the dftd GLUE bit (read per
+        # replay: the lean refresh runs outside the captured graph).
+        if not getattr(self, "_lean_draft_decode_eligible", False):
+            return False
+        if _LEAN_DRAFT_DECODE_METADATA:
+            return True
+        from sglang.srt.utils import dftd_flags
+
+        return dftd_flags.on(dftd_flags.GLUE)
+
     def __init__(
         self,
         model_runner: ModelRunner,
@@ -1450,9 +1462,8 @@ class DeepseekSparseAttnBackend(
         # Seeded chain-draft decode steps: the captured graph reads the seed top-k,
         # never the indexer schedule (see _LEAN_DRAFT_DECODE_METADATA). The seedless
         # step-0 graph variant runs the indexer, so it keeps the full refresh.
-        self._lean_draft_decode_metadata = bool(
-            _LEAN_DRAFT_DECODE_METADATA
-            and is_multistep_draft
+        self._lean_draft_decode_eligible = bool(
+            is_multistep_draft
             and seed_dsa_topk_from_draft_extend
             and self.draft_decode_len > 0
             and not should_use_eagle_draft_noseed_cuda_graph()

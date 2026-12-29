@@ -1600,6 +1600,15 @@ class LogitsProcessor(nn.Module):
                 embedding_bias=embedding_bias,
                 use_logits_buffer=use_logits_buffer,
             )
+        fast = self._dftd_tp_head_logits(
+            hidden_states,
+            lm_head,
+            logits_metadata,
+            embedding_bias=embedding_bias,
+            use_logits_buffer=use_logits_buffer,
+        )
+        if fast is not None:
+            return fast
         logits, local_hidden_states = self._lm_head_shard_logits(
             hidden_states,
             lm_head,
@@ -1613,6 +1622,116 @@ class LogitsProcessor(nn.Module):
             lm_head,
             logits_metadata,
             use_logits_buffer=use_logits_buffer,
+        )
+
+    def _dftd_tp_head_rows(
+        self, hidden_states: torch.Tensor, lm_head, logits_metadata: LogitsMetadata
+    ) -> int:
+        """This DP rank's row count when the dftd LMHEAD path applies, else -1.
+
+        The TP LM head all-to-all on the layout every rank shares (the padded
+        CUDA-graph bucket, or equal eager counts) outside target verify: rank r's
+        rows are rows [r * n, (r + 1) * n) of the gathered buffer, so no cumsum of
+        the counts, no zero-fill + all-reduce gather and no per-call DP metadata.
+        """
+        from sglang.srt.utils import dftd_flags
+
+        if not dftd_flags.on(dftd_flags.LMHEAD):
+            return -1
+        if not (
+            self.do_tensor_parallel_all_gather
+            and self.do_tensor_parallel_all_gather_dp_attn
+            and self.use_tp_lm_head_all_to_all
+            and not self.use_attn_tp_group
+            and not self.final_logit_softcapping
+            and self.verify_lm_head is None
+            and not self._keeps_lm_head_dtype(logits_metadata)
+            and not logits_metadata.forward_mode.is_target_verify()
+            and hidden_states.dim() == 2
+            and hidden_states.is_cuda
+            and get_parallel().attn_cp_size == 1
+            and get_parallel().attn_tp_size == 1
+        ):
+            return -1
+        tp_size = get_parallel().tp_size
+        base_lm_head = getattr(lm_head, "base_layer", lm_head)
+        if getattr(base_lm_head, "tp_size", None) != tp_size or hasattr(
+            lm_head, "set_lora"
+        ):
+            return -1
+        rows = hidden_states.shape[0]
+        if rows == 0:
+            return -1
+        counts_cpu = logits_metadata.global_num_tokens_for_logprob_cpu
+        if counts_cpu is None:
+            if logits_metadata.global_num_tokens_for_logprob_gpu is None:
+                return -1
+            from sglang.srt.model_executor.runner_utils.capture_mode import (
+                get_is_capture_mode,
+            )
+
+            # Only a captured (or replaying) graph pads every rank to one bucket;
+            # the stock all-to-all needs the gathered buffer to be exactly W x rows
+            # (otherwise it all-gathers + scatters), so keep its GEMM shape.
+            if not (
+                get_is_capture_mode() or torch.cuda.is_current_stream_capturing()
+            ):
+                return -1
+            if logits_metadata.global_dp_buffer_len != rows * tp_size:
+                return -1
+        elif not (
+            len(counts_cpu) == tp_size and all(c == rows for c in counts_cpu)
+        ):
+            return -1
+        return rows
+
+    def _dftd_tp_head_logits(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head,
+        logits_metadata: LogitsMetadata,
+        *,
+        embedding_bias: Optional[torch.Tensor],
+        use_logits_buffer: bool,
+    ) -> Optional[torch.Tensor]:
+        rows = self._dftd_tp_head_rows(hidden_states, lm_head, logits_metadata)
+        if rows < 0:
+            return None
+        group = get_parallel().tp_group
+        local = hidden_states.contiguous()
+        gather = vocab_gather_for(
+            group, local_width=local.shape[1], dtype=local.dtype, slot_rows=0
+        )
+        gathered = gather.gather_stacked(local)
+        with get_forward().scoped(lora_batch_layout=LoRABatchLayout.TP_GLOBAL):
+            shard_logits = self._compute_lm_head(gathered, lm_head, embedding_bias)
+        apply_logit_scale(shard_logits, self.logit_scale)
+        out = logits_metadata.next_token_logits_buffer if use_logits_buffer else None
+        if out is not None and (
+            tuple(out.shape) != (rows, self.vocab_size) or out.dtype != torch.float32
+        ):
+            out = None
+        from sglang.srt.utils import dftd_flags
+
+        if dftd_flags.on(dftd_flags.A2A):
+            from sglang.srt.distributed.device_communicators.dftd_a2a import (
+                push_row_all_to_all,
+            )
+
+            full = push_row_all_to_all(
+                group, shard_logits, local_rows=rows, vocab_size=self.vocab_size, out=out
+            )
+            if full is not None:
+                return self._mask_invalid_vocab_columns(full)
+        return self._mask_invalid_vocab_columns(
+            row_all_to_all(
+                group,
+                shard_logits,
+                local_rows=rows,
+                vocab_size=self.vocab_size,
+                softcap=None,
+                out=out,
+            )
         )
 
     def _logits_or_vocab_reduced(
@@ -2644,6 +2763,51 @@ def prebuild_lm_head_vp_gathers(model: nn.Module, *, dtype: torch.dtype) -> None
     for module in model.modules():
         if isinstance(module, LogitsProcessor):
             module.prebuild_lm_head_vp_gather(heads[0], dtype=dtype)
+
+
+def prebuild_dftd_gathers(model: nn.Module, *, dtype: torch.dtype) -> int:
+    """dftd LMHEAD: build the hidden-row push gather of every DP-attention TP-a2a
+    LogitsProcessor before the workspaces are finalized (collective, every rank in
+    the same order). Runs when SGLANG_DFTD has LMHEAD or SGLANG_DFTD_PREBUILD=1, so
+    a server started at 0 can switch the path on at runtime."""
+    import os
+
+    from sglang.srt.utils import dftd_flags
+
+    if not (
+        dftd_flags.on(dftd_flags.LMHEAD)
+        or os.environ.get("SGLANG_DFTD_PREBUILD", "0") == "1"
+    ):
+        return 0
+    heads = [m for m in model.modules() if isinstance(m, ParallelLMHead)]
+    if not heads:
+        return 0
+    width = heads[0].embedding_dim
+    built = 0
+    for module in model.modules():
+        if (
+            isinstance(module, LogitsProcessor)
+            and module.do_tensor_parallel_all_gather_dp_attn
+            and module.use_tp_lm_head_all_to_all
+            and not module.use_attn_tp_group
+        ):
+            group = get_parallel().tp_group
+            vocab_gather_for(group, local_width=width, dtype=dtype, slot_rows=0)
+            built += 1
+            # dftd A2A: the logits all-to-all rides the same push plane; its lease
+            # is keyed by the vocab shard width (BF16 logits).
+            shard = int(heads[0].num_embeddings_per_partition)
+            if shard % 8 == 0:
+                from sglang.srt.distributed.device_communicators import dftd_a2a
+
+                if dftd_a2a.prebuild(group, shard):
+                    built += 1
+            break
+    if built:
+        logger.info(
+            f"dftd: prebuilt {built} LM-head push gather(s) (hidden {width}, {dtype})."
+        )
+    return built
 
 
 def prebuild_logits_gatherers(model: nn.Module, *, dtype: torch.dtype) -> int:

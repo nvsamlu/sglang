@@ -84,6 +84,12 @@ _DUAL_EH_NORM = os.environ.get("SGLANG_OPT_DRAFT_DUAL_EH_NORM", "0").lower() in 
 )
 
 
+def _dual_eh_norm_on() -> bool:
+    from sglang.srt.utils import dftd_flags
+
+    return _DUAL_EH_NORM or dftd_flags.on(dftd_flags.GLUE)
+
+
 def _jit_plain_rmsnorm(norm: nn.Module, x: torch.Tensor) -> bool:
     return (
         isinstance(norm, RMSNorm)
@@ -99,7 +105,7 @@ def _jit_plain_rmsnorm(norm: nn.Module, x: torch.Tensor) -> bool:
 def _dual_eh_norm_ok(
     enorm: nn.Module, hnorm: nn.Module, x: torch.Tensor, h: torch.Tensor
 ) -> bool:
-    if not (_DUAL_EH_NORM and _is_cuda and x.ndim == 2 and h.ndim == 2):
+    if not (_dual_eh_norm_on() and _is_cuda and x.ndim == 2 and h.ndim == 2):
         return False
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
@@ -372,7 +378,7 @@ class DeepseekModelNextN(nn.Module):
                 self.hnorm.weight,
                 self.enorm.variance_epsilon,
             )
-        elif _DUAL_EH_NORM and _dual_eh_norm_ok(
+        elif _dual_eh_norm_on() and _dual_eh_norm_ok(
             self.enorm, self.hnorm, input_embeds, previous_hidden_states
         ):
             from sglang.kernels.ops.layernorm.norm import fused_dual_rmsnorm

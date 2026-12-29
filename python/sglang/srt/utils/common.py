@@ -502,10 +502,16 @@ _LAZY_ZERO_ALLOCATOR = os.environ.get("SGLANG_OPT_LAZY_ZERO_ALLOCATOR", "0").low
 )
 
 
+def _dftd_glue() -> bool:
+    from sglang.srt.utils import dftd_flags
+
+    return dftd_flags.on(dftd_flags.GLUE)
+
+
 class BumpAllocator:
     def __init__(self, buffer_size: int, dtype, device):
         self._size = buffer_size
-        if _LAZY_ZERO_ALLOCATOR:
+        if _LAZY_ZERO_ALLOCATOR or _dftd_glue():
             self._buffer = None
             self._dtype = dtype
             self._device = device

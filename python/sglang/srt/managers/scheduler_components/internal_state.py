@@ -271,6 +271,7 @@ class SchedulerInternalStateController:
             "prefill_share_floor_tokens": _UpdateHandler(
                 self._validate_prefill_share, self._apply_prefill_share
             ),
+            "dftd": _UpdateHandler(self._validate_dftd, self._apply_dftd),
         }
 
     _PREFILL_SHARE_ENVS = {
@@ -506,6 +507,53 @@ class SchedulerInternalStateController:
             f"{key}: {before} -> {int(value)}; target decode/verify graphs recaptured in "
             f"{time.perf_counter() - t0:.1f} s; K2b calls while capturing: "
             f"{flashinfer_trtllm.mk2_k2b_engaged_calls}"
+        )
+        return None
+
+    def _validate_dftd(self, key: str, value: Any) -> None:
+        """dftd measurement switch for same-server A/Bs: sets the SGLANG_DFTD mask
+        (sglang/srt/utils/dftd_flags.py), then recaptures the draft decode /
+        draft-extend graphs and the target decode / verify graphs. Idle only."""
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 64:
+            raise UpdateRejected(f"{key} must be an integer mask in [0, 64), got {value!r}.")
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_dftd(self, key: str, value: Any) -> None:
+        import time
+
+        from sglang.srt.utils import dftd_flags
+
+        before = dftd_flags.set_flags(int(value))
+        self.scheduler.wait_for_launched_forward()
+        t0 = time.perf_counter()
+        spec = self.scheduler.draft_worker
+        dw = getattr(spec, "_draft_worker", None)
+        draft_done = False
+        if dw is not None and hasattr(dw, "_capture_cuda_graphs"):
+            from sglang.srt.configs.model_execution import draft_model_scope
+            from sglang.srt.speculative.spec_utils import (
+                draft_pp_context,
+                draft_tp_context,
+            )
+
+            # As EagleDraftWorker.init_cuda_graphs.
+            with (
+                draft_pp_context(),
+                draft_tp_context(dw.parallel_layout),
+                draft_model_scope(),
+            ):
+                dw._capture_cuda_graphs()
+            draft_done = True
+        t1 = time.perf_counter()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} "
+            f"in {t1 - t0:.1f} s, target decode/verify graphs in "
+            f"{time.perf_counter() - t1:.1f} s"
         )
         return None
 

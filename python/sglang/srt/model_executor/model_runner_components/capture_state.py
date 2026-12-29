@@ -27,6 +27,9 @@ def prepare_capture_state(
 
     # Their workspaces are finalized next, with or without persistence.
     prebuild_lm_head_vp_gathers(model, dtype=dtype)
+    from sglang.srt.layers.logits_processor import prebuild_dftd_gathers
+
+    prebuild_dftd_gathers(model, dtype=dtype)
     if not get_foundry_adapter().enabled:
         return
     # Lazy imports keep the runner package free of a layers import cycle.
