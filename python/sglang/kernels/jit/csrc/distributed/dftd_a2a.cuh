@@ -39,7 +39,7 @@ using device::math::fast_mod_div_u32_t;
 template <uint32_t kWorldSize>
 struct DftdA2AParams {
   const void* __restrict__ input;
-  float* __restrict__ output;
+  void* __restrict__ output;  // FP32, or BF16 with kOutBF16 (then vocab == W * shard)
   uint32_t rank;
   uint32_t shard;         // S (elements)
   uint32_t vocab;         // V
@@ -53,7 +53,7 @@ struct DftdA2AParams {
 
 inline constexpr uint32_t kDftdA2ACTASize = 1024;
 
-template <bool kUsePDL, uint32_t kWorldSize>
+template <bool kUsePDL, uint32_t kWorldSize, bool kOutBF16 = false>
 __global__ __launch_bounds__(kDftdA2ACTASize, 1) void dftd_a2a_push_kernel(
     const __grid_constant__ DftdA2AParams<kWorldSize> params) {
   using namespace device;
@@ -96,7 +96,13 @@ __global__ __launch_bounds__(kDftdA2ACTASize, 1) void dftd_a2a_push_kernel(
     } while (Lamport::has_pos_zero(vec.data()));
     ptx::st_global_16B(pos_zero_vec, poll_base, src * slot_vecs + within);
     const auto col = src * params.shard + cvec * kVecSize;
-    float* dst_row = params.output + static_cast<size_t>(row) * params.ld_out;
+    if constexpr (kOutBF16) {
+      // BF16 out (EHCOL): every shard is full width, the vector lands as received
+      auto* dst_bf16 = static_cast<T*>(params.output) + static_cast<size_t>(row) * params.ld_out + col;
+      vec.store(dst_bf16);
+      continue;
+    }
+    float* dst_row = static_cast<float*>(params.output) + static_cast<size_t>(row) * params.ld_out;
     float vals[kVecSize];
 #pragma unroll
     for (uint32_t k = 0; k < kVecSize / 2; ++k) {
@@ -156,7 +162,7 @@ struct DftdA2A {
     const auto num_vecs = block_vecs * kWorldSize;
     const auto params = DftdA2AParams<kWorldSize>{
         .input = in.data_ptr(),
-        .output = static_cast<float*>(out.data_ptr()),
+        .output = out.data_ptr(),
         .rank = push.rank,
         .shard = shard,
         .vocab = vocab,

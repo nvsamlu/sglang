@@ -28,6 +28,14 @@ noted.
      (device_communicators/dftd_plane.py: own torch-symmetric Lamport push plane)
      even where the shared push plane exists; above 16 ranks the plane is the default
      whenever it was built (MMAG selects the multimem gather instead).
+128  EHCOL: the NextN draft's eh_proj column-parallel under attention DP on the
+     equal-padded layout: the [R, 2H] inputs are all-gathered on the dftd plane, each
+     rank multiplies all W * R rows by its H / W output columns of the (unchanged,
+     replicated) weight, and a Lamport all-to-all returns every rank its [R, H] rows
+     (BF16). Each output element is the same K = 2H dot product (GEMM tiling may
+     differ: accumulation order only, Q2).
+256  GATHERV: as SGLANG_DP_USE_GATHERV=1 (is_dp_gatherv_active), switchable at
+     runtime for same-server A/Bs of that env.
 """
 
 from __future__ import annotations
@@ -41,6 +49,8 @@ SELFTEST = 8
 MMAG = 16
 VERIFY = 32
 P32 = 64
+EHCOL = 128
+GATHERV = 256
 
 
 def _parse(value) -> int:
@@ -71,26 +81,28 @@ def on(bit: int) -> bool:
 
 
 # SELFTEST counters, allocated before graph capture (prebuild_dftd_gathers) so captured
-# graphs accumulate into the same storage on every replay.
-_selftest = None
+# graphs accumulate into the same storage on every replay. One set per key: "lm" (LM
+# head logits) and "eh" (EHCOL eh_proj output).
+_selftest: dict = {}
 
 
-def selftest_state(device):
-    global _selftest
-    if _selftest is None:
+def selftest_state(device, key: str = "lm"):
+    st = _selftest.get(key)
+    if st is None:
         import torch
 
-        _selftest = {
+        st = _selftest[key] = {
             "n": torch.zeros(3, dtype=torch.int64, device=device),
-            "max": torch.zeros(1, dtype=torch.float32, device=device),
+            # [max |fast - stock|, max |stock|]
+            "max": torch.zeros(2, dtype=torch.float32, device=device),
         }
-    return _selftest
+    return st
 
 
-def selftest_accumulate(fast, stock) -> None:
+def selftest_accumulate(fast, stock, key: str = "lm") -> None:
     import torch
 
-    st = selftest_state(fast.device)
+    st = selftest_state(fast.device, key)
     a, b = fast.float(), stock.float()
     if a.shape != b.shape:  # never expected: count every element as a mismatch
         st["n"][0].add_(1)
@@ -103,16 +115,34 @@ def selftest_accumulate(fast, stock) -> None:
     st["n"][1].add_(bits)
     st["n"][2].add_(vals)
     finite = torch.isfinite(a) & torch.isfinite(b)
-    d = torch.where(finite, (a - b).abs(), torch.zeros_like(a)).amax()
-    torch.maximum(st["max"], d.reshape(1), out=st["max"])
+    zero = torch.zeros_like(a)
+    d = torch.where(finite, (a - b).abs(), zero).amax()
+    r = torch.where(finite, b.abs(), zero).amax()
+    torch.maximum(st["max"], torch.stack((d, r)), out=st["max"])
+
+
+def _report_one(st, reset: bool):
+    n = st["n"].tolist()
+    mx = st["max"].tolist()
+    if reset:
+        st["n"].zero_()
+        st["max"].zero_()
+    return {
+        "calls": n[0], "bit_mismatch": n[1], "value_mismatch": n[2],
+        "max_abs_diff": mx[0], "max_abs_ref": mx[1],
+    }
 
 
 def selftest_report(reset: bool = True):
-    if _selftest is None:
+    """The "lm" counters (keys calls, bit_mismatch, value_mismatch, max_abs_diff,
+    max_abs_ref), plus the other keys' counters nested under their key."""
+    if not _selftest:
         return None
-    n = _selftest["n"].tolist()
-    mx = float(_selftest["max"].item())
-    if reset:
-        _selftest["n"].zero_()
-        _selftest["max"].zero_()
-    return {"calls": n[0], "bit_mismatch": n[1], "value_mismatch": n[2], "max_abs_diff": mx}
+    out = {}
+    for key, st in _selftest.items():
+        rep = _report_one(st, reset)
+        if key == "lm":
+            out.update(rep)
+        else:
+            out[key] = rep
+    return out

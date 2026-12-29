@@ -184,7 +184,7 @@ struct DftdPlane {
     const auto num_vecs = block_vecs * kWorldSize;
     const auto params = DftdA2AParams<kWorldSize>{
         .input = in.data_ptr(),
-        .output = static_cast<float*>(out.data_ptr()),
+        .output = out.data_ptr(),
         .rank = static_cast<uint32_t>(rank),
         .shard = shard,
         .vocab = vocab,
@@ -198,6 +198,48 @@ struct DftdPlane {
     const auto blocks = static_cast<uint32_t>(num_blocks);
     LaunchKernel(blocks, block_size_for(num_vecs, blocks), device_.unwrap())
         .enable_pdl(kUsePDL)(dftd_a2a_push_kernel<kUsePDL, kWorldSize>, params);
+  }
+
+  // EHCOL: column-shard outputs [W * R, S] (BF16) -> this rank's [R, W * S] (BF16, contiguous), no cast.
+  template <uint32_t kWorldSize>
+  static void a2a_bf16(TensorView peers, TensorView counter, int64_t mc, int64_t slot_bytes, int64_t rank,
+                       int64_t num_blocks, TensorView in, TensorView out) {
+    using namespace host;
+    auto S = SymbolicSize{"shard"};
+    auto N = SymbolicSize{"width"};
+    auto RW = SymbolicSize{"world_rows"};
+    auto R = SymbolicSize{"rows"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    TensorMatcher({RW, S}).with_dtype<bf16_t>().with_device(device_).verify(in);
+    TensorMatcher({R, N}).with_dtype<bf16_t>().with_device(device_).verify(out);
+    const auto shard = static_cast<uint32_t>(S.unwrap());
+    const auto width = static_cast<uint32_t>(N.unwrap());
+    const auto rows = static_cast<uint32_t>(R.unwrap());
+    CHECK_HOST(RW.unwrap() == static_cast<int64_t>(rows) * kWorldSize);
+    CHECK_HOST(shard % 8 == 0);
+    CHECK_HOST(width == shard * kWorldSize) << width << " != " << shard << " x " << kWorldSize;
+    CHECK_HOST(reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(in.data_ptr()) % 16 == 0);
+    CHECK_HOST(static_cast<int64_t>(rows) * shard * 2 <= slot_bytes);
+    const auto row_vecs = shard / 8;
+    const auto block_vecs = rows * row_vecs;
+    const auto num_vecs = block_vecs * kWorldSize;
+    const auto params = DftdA2AParams<kWorldSize>{
+        .input = in.data_ptr(),
+        .output = out.data_ptr(),
+        .rank = static_cast<uint32_t>(rank),
+        .shard = shard,
+        .vocab = width,
+        .ld_out = width,
+        .block_vecs = block_vecs,
+        .num_vecs = num_vecs,
+        .block_div = fast_mod_div_u32_t{block_vecs},
+        .row_div = fast_mod_div_u32_t{row_vecs},
+        .ws = make_ws<kWorldSize>(peers, counter, mc, slot_bytes),
+    };
+    const auto blocks = static_cast<uint32_t>(num_blocks);
+    LaunchKernel(blocks, block_size_for(num_vecs, blocks), device_.unwrap())
+        .enable_pdl(kUsePDL)(dftd_a2a_push_kernel<kUsePDL, kWorldSize, true>, params);
   }
 };
 

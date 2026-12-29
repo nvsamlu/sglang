@@ -900,6 +900,13 @@ def _dp_gather_via_all_gather(
 # tp_size==attn_dp_size (attn_tp_size==1) case is supported for now (e.g. tp8, attn_dp8).
 _USE_DP_GATHERV = get_bool_env_var("SGLANG_DP_USE_GATHERV")
 
+
+def _dftd_gatherv() -> bool:
+    # dftd GATHERV bit (256): SGLANG_DP_USE_GATHERV switchable at runtime (A/Bs)
+    from sglang.srt.utils import dftd_flags
+
+    return dftd_flags.on(dftd_flags.GATHERV)
+
 _DP_GATHER_FP8_GROUP = 128
 # Grow-only gathered fp8 payload / scales buffers, keyed by device.
 _dp_gather_fp8_bufs: dict = {}
@@ -1099,7 +1106,7 @@ def is_dp_gatherv_active() -> bool:
         set_dp_buffer_len) keeps callers that lack a ForwardBatch (e.g.
         dp_reduce_scatter_tensor) consistent."""
     return (
-        _USE_DP_GATHERV
+        (_USE_DP_GATHERV or _dftd_gatherv())
         and not world_dp_gather_enabled()
         and get_parallel().attn_tp_size == 1
         and get_parallel().tp_size == get_parallel().attn_dp_size

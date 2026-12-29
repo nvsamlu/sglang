@@ -407,6 +407,15 @@ class DeepseekModelNextN(nn.Module):
                 ),
                 dim=-1,
             )
+        if type(self.eh_proj) is nn.Linear and self.eh_proj.bias is None:
+            # dftd EHCOL (SGLANG_DFTD bit 128): column-parallel eh_proj under DEP
+            from sglang.srt.layers.dftd_eh_col import eh_col_forward
+
+            hidden_states = eh_col_forward(
+                self.eh_proj.weight, eh_input, forward_batch
+            )
+            if hidden_states is not None:
+                return hidden_states
         if isinstance(self.eh_proj, ReplicatedLinear):
             hidden_states, _ = self.eh_proj(eh_input)
         elif isinstance(self.eh_proj, RowParallelLinear):

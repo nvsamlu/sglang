@@ -6,6 +6,7 @@ kernels/jit/csrc/distributed/dftd_plane.cuh):
 
   ag(local [R, H])                      -> [W * R, H] rank-major
   a2a(shard logits [W * R, S], out)     -> this rank's [R, V] FP32 (fused unstack + cast)
+  a2a_bf16(parts [W * R, S])            -> this rank's [R, W * S] BF16 (EHCOL eh_proj)
 
 Built collectively (every rank, same order) before graph capture by
 ``logits_processor.prebuild_dftd_gathers``; ``get(group)`` is None when not built.
@@ -39,6 +40,7 @@ def _module(world: int):
             cuda_wrappers=[
                 ("ag", f"DftdPlane<{flag}>::ag<{world}>"),
                 ("a2a", f"DftdPlane<{flag}>::a2a<{world}>"),
+                ("a2a_bf16", f"DftdPlane<{flag}>::a2a_bf16<{world}>"),
             ],
         )
         _MODULES[world] = mod
@@ -117,6 +119,31 @@ class DftdPlane:
         if send.data_ptr() % 16:
             send = send.clone()
         self._mod.a2a(
+            self.peers, self.counter, self.mc, self.slot_bytes, self.rank,
+            self.num_blocks, send, out,
+        )
+        return out
+
+
+    def a2a_bf16(self, parts: torch.Tensor, *, local_rows: int) -> Optional[torch.Tensor]:
+        """Column-shard outputs [W * R, S] (rank-major row blocks) -> this rank's
+        [R, W * S] BF16 rows (EHCOL)."""
+        w = self.world_size
+        if (
+            parts.dtype != torch.bfloat16
+            or parts.dim() != 2
+            or parts.shape[0] != local_rows * w
+            or parts.shape[1] % 8
+            or local_rows * parts.shape[1] * 2 > self.slot_bytes
+        ):
+            return None
+        send = parts.contiguous()
+        if send.data_ptr() % 16:
+            send = send.clone()
+        out = torch.empty(
+            (local_rows, w * parts.shape[1]), dtype=torch.bfloat16, device=parts.device
+        )
+        self._mod.a2a_bf16(
             self.peers, self.counter, self.mc, self.slot_bytes, self.rank,
             self.num_blocks, send, out,
         )

@@ -2861,7 +2861,7 @@ def prebuild_dftd_gathers(model: nn.Module, *, dtype: torch.dtype) -> int:
     from sglang.srt.utils import dftd_flags
 
     if not (
-        dftd_flags.on(dftd_flags.LMHEAD)
+        dftd_flags.on(dftd_flags.LMHEAD | dftd_flags.EHCOL | dftd_flags.P32)
         or os.environ.get("SGLANG_DFTD_PREBUILD", "0") == "1"
     ):
         return 0
@@ -2882,15 +2882,19 @@ def prebuild_dftd_gathers(model: nn.Module, *, dtype: torch.dtype) -> int:
             built += 1
             if _dftd_prebuild_mmag(group, width, dtype):
                 built += 1
-            # dftd plane (own symmetric push plane): above 16 ranks, or for A/Bs
+            # dftd plane (own symmetric push plane): above 16 ranks, when P32 / EHCOL
+            # start on, or for A/Bs. Slots fit the EHCOL [R, 2H] eh_proj inputs too.
             if group.world_size > 16 or (
-                os.environ.get("SGLANG_DFTD_PREBUILD", "0") == "1"
-                and group.world_size > 1
+                group.world_size > 1
+                and (
+                    os.environ.get("SGLANG_DFTD_PREBUILD", "0") == "1"
+                    or dftd_flags.on(dftd_flags.P32 | dftd_flags.EHCOL)
+                )
             ):
                 from sglang.srt.distributed.device_communicators import dftd_plane
 
                 shard_w = int(heads[0].num_embeddings_per_partition)
-                slot = _dftd_mmag_rows() * max(width, shard_w) * 2
+                slot = _dftd_mmag_rows() * max(2 * width, shard_w) * 2
                 if dtype == torch.bfloat16 and dftd_plane.prebuild(group, slot):
                     built += 1
             # dftd A2A: the logits all-to-all rides the same push plane; its lease
@@ -2903,7 +2907,9 @@ def prebuild_dftd_gathers(model: nn.Module, *, dtype: torch.dtype) -> int:
                     built += 1
             break
     if built:
-        dftd_flags.selftest_state(torch.device("cuda", torch.cuda.current_device()))
+        dev = torch.device("cuda", torch.cuda.current_device())
+        dftd_flags.selftest_state(dev)
+        dftd_flags.selftest_state(dev, "eh")
         logger.info(
             f"dftd: prebuilt {built} LM-head push gather(s) (hidden {width}, {dtype})."
         )
