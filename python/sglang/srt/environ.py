@@ -1776,7 +1776,11 @@ class Envs:
     # (sgl-nvidia-mega persist/back_tc) in place of bf16_bmm_small_m_mxfp8 -> o_proj push; bit-identical. Such a
     # slot withholds W_UV from the mega back unit (SGLANG_GLM54_MEGA_BACK=2 still runs its attention).
     # 0: stock. kernel_plugins/nvidia/plmk2_back_binding.py; the plmk2_back set_internal_state key recaptures.
+    # 2: the same hook points served by an external arm, the module named by SGLANG_PLMK2_BACK_IMPL (its
+    # claims() / run(), contract in plmk2_back_binding's docstring; e.g. a TpBack that also takes the FFN-input
+    # all-reduce + residual + RMSNorm through the push scope's plmk2_defer).
     SGLANG_PLMK2_BACK = EnvInt(0)
+    SGLANG_PLMK2_BACK_IMPL = EnvStr("")
     # GLM-5.4 captured decode / verify at 8 or 16 heads per rank, <= 8 rows, on the slots
     # whose indexer does not run: sgl-nvidia-mega's front unit (1) runs qkv_a, the q_a /
     # kv_a norms, q_b, the W_UK absorb, MRoPE and the e4m3 KV row write in one launch.

@@ -419,7 +419,7 @@ def _mega_back_fold_request(module, forward_batch, attention_output_gate) -> boo
 def _plmk2_back_claims(module, forward_batch, q_nope_out, attention_output_gate) -> bool:
     """SGLANG_PLMK2_BACK=1: whether plmk-2's fused back pair will take this call's W_UV + o_proj (then the
     mega back unit is not offered the W_UV fold)."""
-    if envs.SGLANG_PLMK2_BACK.get() != 1:
+    if not envs.SGLANG_PLMK2_BACK.get():
         return False
     from sglang.srt.kernel_plugins.nvidia import plmk2_back_binding
 
@@ -2226,7 +2226,7 @@ class DeepseekMLAForwardMixin:
             )
             from sglang.srt.model_executor.runner import get_is_capture_mode
 
-            if envs.SGLANG_PLMK2_BACK.get() == 1:
+            if envs.SGLANG_PLMK2_BACK.get():
                 from sglang.srt.kernel_plugins.nvidia import plmk2_back_binding
 
                 fused_out = plmk2_back_binding.run(

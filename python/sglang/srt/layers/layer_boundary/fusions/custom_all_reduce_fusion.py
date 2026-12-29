@@ -236,6 +236,9 @@ class CustomAllReduceFusion:
         self._oproj_pushed: Optional[
             tuple[int, tuple[int, ...], tuple[torch.Tensor, ...]]
         ] = None
+        # plmk-2 hook (SGLANG_PLMK2_BACK=2): a producer that also owns the FFN-input reduce registers
+        # fn(plan, hidden_states, residual, forward_batch, ffn_input_mxfp8) -> the boundary's result.
+        self._oproj_deferred = None
 
     def _take_oproj_pushed(
         self, hidden_states: torch.Tensor
@@ -290,13 +293,23 @@ class CustomAllReduceFusion:
             assert self._oproj_pushed is None
             self._oproj_pushed = (out.data_ptr(), tuple(out.shape), tuple(keep_alive))
 
+        def _plmk2_defer(out: torch.Tensor, fn, keep_alive: tuple) -> None:
+            # plmk-2 hook, external arm: this layer's FFN-input boundary calls
+            # fn(plan, out, residual, forward_batch, ffn_input_mxfp8) in place of the pre-pushed reduce and
+            # returns what it returns ((normed, residual_out) or the 4-tuple with MXFP8 + scales, published).
+            assert self._oproj_pushed is None and self._oproj_deferred is None
+            self._oproj_pushed = (out.data_ptr(), tuple(out.shape), tuple(keep_alive))
+            self._oproj_deferred = fn
+
         _push.plmk2_register = _plmk2_register
+        _push.plmk2_defer = _plmk2_defer
         attn.o_proj_push = _push
         try:
             yield
         finally:
             attn.o_proj_push = None
             pending, self._oproj_pushed = self._oproj_pushed, None
+            self._oproj_deferred = None
         if pending is not None:
             raise RuntimeError("o_proj pushed a partial no FFN-input boundary took")
 
@@ -475,6 +488,13 @@ class CustomAllReduceFusion:
                     "o_proj pushed its partial; the boundary must take it"
                 )
             return None
+        deferred, self._oproj_deferred = self._oproj_deferred, None
+        if pushed and deferred is not None:
+            res = deferred(
+                plan, hidden_states, residual, forward_batch, self.ffn_input_mxfp8
+            )
+            del keep_alive
+            return _publish_mxfp8(res) if self.ffn_input_mxfp8 else res
         if pushed:
             # Keep producer inputs referenced until after the pre-pushed consumer has
             # allocated all outputs and been enqueued on the stream (PDL overlap safety).

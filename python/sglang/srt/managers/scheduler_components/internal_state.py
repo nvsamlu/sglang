@@ -548,11 +548,11 @@ class SchedulerInternalStateController:
         return None
 
     def _validate_plmk2_back(self, key: str, value: Any) -> None:
-        """plmk-2 measurement switch for paired same-server A/Bs: sets SGLANG_PLMK2_BACK (0/1), then
+        """plmk-2 measurement switch for paired same-server A/Bs: sets SGLANG_PLMK2_BACK (0/1/2), then
         recaptures the target's decode / verify CUDA graphs, where the fused back pair (W_UV + MXFP8 +
-        o_proj + push) engages or not. Idle only."""
-        if isinstance(value, bool) or value not in (0, 1):
-            raise UpdateRejected(f"{key} must be the integer 0 or 1, got {value!r}.")
+        o_proj + push; 2: the SGLANG_PLMK2_BACK_IMPL arm) engages or not. Idle only."""
+        if isinstance(value, bool) or value not in (0, 1, 2):
+            raise UpdateRejected(f"{key} must be the integer 0, 1 or 2, got {value!r}.")
         if not self.scheduler.is_fully_idle():
             raise UpdateRejected(
                 f"Updating {key} is rejected while requests are in flight; retry "

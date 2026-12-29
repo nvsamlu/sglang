@@ -11,6 +11,25 @@ unit (``SGLANG_GLM54_MEGA_BACK=2``), whose attention still runs.
 Weights are repacked once per layer (o_proj: SW128 image + scale atoms per CTA, ~13 MB; W_UV: fragment order,
 2 MB) on the first eligible call outside stream capture; kernels compile there too, so a step first seen while
 capturing runs stock. Measurement switch: the ``plmk2_back`` set_internal_state key (recaptures).
+
+``SGLANG_PLMK2_BACK=2``: the same two hook points, served by an external arm: the module named by
+``SGLANG_PLMK2_BACK_IMPL`` (a dotted path importable in the server), which provides
+  ``claims(module, forward_batch, rows, attention_output_gate) -> bool``: asked in forward_mla before the attention
+      (rows = q_nope_out rows); True withholds W_UV from the mega back unit's fold, so ``run`` sees the plain
+      attention output;
+  ``run(module, attn_output, forward_batch, attention_output_gate) -> Optional[Tensor]``: at the W_UV call
+      (attn_output [rows, H, 512] bf16, stock layout and strides); a returned [rows, 6144] bf16 tensor replaces
+      W_UV + o_proj (forward_mla returns it as the o_proj output); None = stock. A tensor it returns must be
+      registered on ``module.o_proj_push`` (then set module.o_proj_push = None):
+        ``push.plmk2_register(out, keep_alive)``: the arm pushed the o_proj partial into the plane itself (as
+            here); the stock FFN-input boundary reduces it (``out`` is used for the shape only);
+        ``push.plmk2_defer(out, fn, keep_alive)``: the FFN-input boundary calls
+            ``fn(plan, out, residual, forward_batch, ffn_input_mxfp8)`` in place of
+            all_reduce_residual_norm_prepushed[_mxfp8] and returns its (normed, residual_out) or, when
+            ffn_input_mxfp8, optionally (normed, residual_out, mxfp8, scales) (published as stock);
+            gamma = plan.norm.weight, eps = plan.norm.variance_epsilon.
+  ``eligible_common(module, forward_batch, rows, gate, heads)`` here is the shared gate (decode / verify under
+  capture, push armed, one-shot plane, lease world == TP) an arm can reuse.
 """
 
 from __future__ import annotations
@@ -41,6 +60,25 @@ engaged_calls = 0
 
 def mode() -> int:
     return int(envs.SGLANG_PLMK2_BACK.get() or 0)
+
+
+_ext_mod: Any = None
+
+
+def _ext():
+    """The SGLANG_PLMK2_BACK=2 arm's module, or None (logged once)."""
+    global _ext_mod
+    if _ext_mod is None:
+        name = envs.SGLANG_PLMK2_BACK_IMPL.get() or ""
+        try:
+            import importlib
+
+            _ext_mod = importlib.import_module(name)
+            logger.info("plmk-2 hook: external back arm %s", name)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("SGLANG_PLMK2_BACK=2 but SGLANG_PLMK2_BACK_IMPL=%r is not importable (%s): stock.", name, e)
+            _ext_mod = False
+    return _ext_mod or None
 
 
 def _back_tc():
@@ -79,6 +117,38 @@ def _lease():
     from sglang.srt.layers.quantization import mxfp4_flashinfer_trtllm_moe as m
 
     return getattr(m, "_fused_all_reduce_lease", None)
+
+
+def eligible_common(module, forward_batch, rows: int, attention_output_gate, heads: int) -> Optional[str]:
+    """The hook's shared gate for any arm: None when a fused back arm may serve this call, else the reason."""
+    from sglang.srt.batch_invariant_ops.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.layers.communication import ar_fusion
+    from sglang.srt.model_executor.runner import get_is_capture_mode
+
+    fm = forward_batch.forward_mode
+    if not (fm.is_decode() or fm.is_target_verify()):
+        return "not a decode / verify step"
+    if not get_is_capture_mode():
+        return "eager step"
+    if is_batch_invariant_mode_enabled():
+        return "batch-invariant mode"
+    if attention_output_gate is not None:
+        return "attention output gate"
+    if not 1 <= rows <= MAX_ROWS:
+        return f"{rows} rows (serves 1-{MAX_ROWS})"
+    if getattr(module, "num_local_heads", None) != heads or getattr(module, "kv_lora_rank", None) != 512:
+        return f"{getattr(module, 'num_local_heads', None)} local heads"
+    push = getattr(module, "o_proj_push", None)
+    if push is None or not hasattr(push, "plmk2_register"):
+        return "o_proj push not armed"
+    tp = get_parallel().tp_size
+    if ar_fusion.get_registered_comm(tp) is None or ar_fusion.uses_two_shot(tp, rows):
+        return f"push plane not one-shot at {rows} rows"
+    lease = _lease()
+    if lease is None or lease.world_size != tp:
+        return "push plane lease"
+    return None
 
 
 def _ineligible(module, forward_batch, rows: int, attention_output_gate) -> Optional[str]:
@@ -137,7 +207,14 @@ def _ineligible(module, forward_batch, rows: int, attention_output_gate) -> Opti
 
 def claims(module, forward_batch, rows: int, attention_output_gate) -> bool:
     """Whether run() will take this call (asked before the attention, to withhold the mega back unit's W_UV fold)."""
-    if mode() != 1:
+    m = mode()
+    if m == 2:
+        ext = _ext()
+        try:
+            return ext is not None and bool(ext.claims(module, forward_batch, rows, attention_output_gate))
+        except Exception:  # noqa: BLE001
+            return False
+    if m != 1:
         return False
     try:
         return _ineligible(module, forward_batch, rows, attention_output_gate) is None
@@ -166,7 +243,11 @@ def _plane_args(device):
 def run(module, attn_output: torch.Tensor, forward_batch, attention_output_gate) -> Optional[torch.Tensor]:
     """The layer's o_proj output placeholder after the fused pair pushed its partial (the FFN-input boundary
     reduces it), or None for stock."""
-    if mode() != 1:
+    m = mode()
+    if m == 2:
+        ext = _ext()
+        return None if ext is None else ext.run(module, attn_output, forward_batch, attention_output_gate)
+    if m != 1:
         return None
     rows = int(attn_output.shape[0])
     why = _ineligible(module, forward_batch, rows, attention_output_gate)
