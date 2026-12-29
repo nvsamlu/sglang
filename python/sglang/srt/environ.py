@@ -1877,6 +1877,14 @@ class Envs:
     # are set). Only with SGLANG_MK2_K2B. Read at capture; the moek3_cm set_internal_state key flips it and
     # recaptures. Default off.
     SGLANG_MOEK3_CM = EnvInt(0)
+    # idxtp-1 (campaign) Q projection + W_UK absorb under the DSA indexer in TARGET VERIFY capture: on layers
+    # that run the indexer, q_b_proj and the whole query / KV prep that stock runs after the indexer (fused W_UK +
+    # decode prep: q rope + KV row store) are issued on alt_stream right after the indexer and joined before the
+    # attention, so they overlap DG logits + top-k instead of sitting on the serial chain. Same kernels and
+    # inputs, only the stream differs (bitwise). Decode already forks q_b_proj (forward_mla); the kimi_k3
+    # dsa_decode_absorb_under_indexer path swaps in a plain bf16 absorb and is not used here. Read at capture;
+    # the absorb_under_indexer set_internal_state key flips it and recaptures. Default off.
+    SGLANG_IDXTP_ABSORB_UNDER_INDEXER = EnvBool(False)
     # moek-3 CM: the largest MoE row count (tokens incl. draft rows) whose launch carries the CM bit.
     SGLANG_MOEK3_CM_MAX_ROWS = EnvInt(8)
     # moemk-1 b (campaign) CTA-pair prologue route inside K2b (fc2_prefetch | 4194304): when the MoE has more

@@ -328,6 +328,9 @@ class SchedulerInternalStateController:
             ),
             "pfk8_ag": _UpdateHandler(self._validate_pfk8_ag, self._apply_pfk8_ag),
             "moek3_cm": _UpdateHandler(self._validate_moek_c1, self._apply_moek3_cm),
+            "absorb_under_indexer": _UpdateHandler(
+                self._validate_moek_c1, self._apply_absorb_under_indexer
+            ),
             "prefill_share_small_tokens": _UpdateHandler(
                 self._validate_prefill_share, self._apply_prefill_share
             ),
@@ -939,6 +942,30 @@ class SchedulerInternalStateController:
             f"{time.perf_counter() - t0:.1f} s; K2b calls while capturing: "
             f"{flashinfer_trtllm.mk2_k2b_engaged_calls}, of which CM: "
             f"{flashinfer_trtllm.moek3_cm_engaged_calls}"
+        )
+        return None
+
+    def _apply_absorb_under_indexer(self, key: str, value: Any) -> None:
+        """idxtp-1 measurement switch (validated as moek_c1: 0/1, idle only): sets
+        SGLANG_IDXTP_ABSORB_UNDER_INDEXER, then recaptures the target's decode / verify CUDA graphs, where
+        the indexer layers' q_b_proj + W_UK / decode prep run on alt_stream under the indexer (1) or after
+        it on the main stream (0). Same kernels; bitwise."""
+        import time
+
+        from sglang.srt.models.deepseek_common.attention_forward_methods import (
+            forward_mla,
+        )
+
+        before = envs.SGLANG_IDXTP_ABSORB_UNDER_INDEXER.get()
+        envs.SGLANG_IDXTP_ABSORB_UNDER_INDEXER.set(bool(int(value)))
+        self.scheduler.wait_for_launched_forward()
+        forward_mla.absorb_under_indexer_engaged_calls = 0
+        t0 = time.perf_counter()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: {int(before)} -> {int(value)}; target decode/verify graphs recaptured in "
+            f"{time.perf_counter() - t0:.1f} s; indexer layers with the absorb on alt_stream while "
+            f"capturing: {forward_mla.absorb_under_indexer_engaged_calls}"
         )
         return None
 
