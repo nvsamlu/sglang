@@ -303,12 +303,12 @@ def _mega_front_prepare(
     *,
     stock_query_path: bool,
 ):
-    """SGLANG_GLM54_MEGA_FRONT=1: ``(q_nope_out, q_pe)`` from sgl-nvidia-mega's front
+    """SGLANG_GLM54_MEGA_FRONT=1|2: ``(q_nope_out, q_pe)`` from sgl-nvidia-mega's front
     unit for a captured GLM-5.4 decode slot whose indexer does not run, with its KV
     rows written; None runs stock. ``stock_query_path``: no other query path of
     forward_absorb_prepare (fused bmm, replicated Q, CP overlap, llama-4 scaling, an
     output gate, trtllm-fused RoPE) would take this call."""
-    if envs.SGLANG_GLM54_MEGA_FRONT.get() != 1:
+    if envs.SGLANG_GLM54_MEGA_FRONT.get() not in (1, 2):
         return None
     if not (
         stock_query_path

@@ -306,6 +306,9 @@ class SchedulerInternalStateController:
                 self._validate_glm54_mega, self._apply_glm54_mega
             ),
             "mk2_k2b": _UpdateHandler(self._validate_mk2_k2b, self._apply_mk2_k2b),
+            "tpmk_front": _UpdateHandler(
+                self._validate_tpmk_front, self._apply_tpmk_front
+            ),
             "plmk2_back": _UpdateHandler(
                 self._validate_plmk2_back, self._apply_plmk2_back
             ),
@@ -594,6 +597,37 @@ class SchedulerInternalStateController:
             f"{key}: {before} -> {int(value)}; target decode/verify graphs recaptured in "
             f"{time.perf_counter() - t0:.1f} s; K2b calls while capturing: "
             f"{flashinfer_trtllm.mk2_k2b_engaged_calls}"
+        )
+        return None
+
+    def _validate_tpmk_front(self, key: str, value: Any) -> None:
+        """tpmk-2 measurement switch for paired same-server A/Bs: 1 sets SGLANG_GLM54_MEGA_FRONT=2
+        (the persistent front_tc), 0 sets it to 0 (stock), then recaptures the target's decode /
+        verify CUDA graphs. Draft graphs stay as booted. Idle only; never set it in recipes."""
+        if isinstance(value, bool) or value not in (0, 1):
+            raise UpdateRejected(f"{key} must be the integer 0 or 1, got {value!r}.")
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_tpmk_front(self, key: str, value: Any) -> None:
+        import time
+
+        from sglang.srt.kernel_plugins.nvidia import glm_loop_front_binding
+
+        before = envs.SGLANG_GLM54_MEGA_FRONT.get()
+        envs.SGLANG_GLM54_MEGA_FRONT.set(2 if int(value) == 1 else 0)
+        self.scheduler.wait_for_launched_forward()
+        glm_loop_front_binding.engaged_calls = 0
+        t0 = time.perf_counter()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: SGLANG_GLM54_MEGA_FRONT {before} -> "
+            f"{envs.SGLANG_GLM54_MEGA_FRONT.get()}; target decode/verify graphs recaptured "
+            f"in {time.perf_counter() - t0:.1f} s; front calls while capturing: "
+            f"{glm_loop_front_binding.engaged_calls}"
         )
         return None
 

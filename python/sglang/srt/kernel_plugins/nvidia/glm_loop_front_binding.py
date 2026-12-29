@@ -18,6 +18,14 @@ The packed weights (about 31 MB per physical layer), the compiled kernel and the
 shared scratch are made outside stream capture (CUDA-graph warmup runs); a slot first
 seen while capturing runs stock. The kernel is a 152-CTA grid whose CTAs spin on each
 other: it needs every SM of the device.
+
+``SGLANG_GLM54_MEGA_FRONT=2`` (tpmk-2 M1) serves the same hook with the persistent
+Lamport + tcgen05 front ``sgl_nvidia_mega.glm5_4.sm103.persist.front_tc.FrontTc``: 4 or 8
+query heads per rank (TP16 / TP8), 1-16 rows, bit-identical to the stock chain
+(mxfp8_small_m qkv_a, dual_rmsnorm_mxfp8_g32, FlashInfer warp-split-K q_b, bf16_bmm_small_m
+with the decode prep). Grid 144 (36 clusters of 4, 1 CTA/SM, ~188 KB smem), PDL-early
+behind the hop. With ``SGLANG_TPMK_FRONT_DRAFT=1`` it also serves the NextN layer's
+non-indexer slots (rows <= 8; #62549's draft attention front).
 """
 
 from __future__ import annotations
@@ -50,6 +58,13 @@ _scratch: Dict[Tuple[Any, int], Tuple[torch.Tensor, ...]] = {}
 _noted = set()
 # Launches since the last reset (the glm54_mega switch resets it around a recapture).
 engaged_calls = 0
+# Mode 2 (tpmk-2): per (device, heads) runner + output scratch, per-layer packed blobs.
+TPMK_HEADS = (4, 8)
+TPMK_MAX_ROWS = 16
+TPMK_MAX_ROWS_DRAFT = 8
+_tpmk_ft: Any = None
+_tpmk_state: Dict[Tuple[Any, int], Tuple[Any, torch.Tensor, torch.Tensor]] = {}
+_tpmk_blobs: Dict[Tuple[Any, int, int, int], Tuple[torch.Tensor, ...]] = {}
 
 
 def mode() -> int:
@@ -71,6 +86,79 @@ def _front_module():
             )
             _front = False
     return _front or None
+
+
+def _tpmk_module():
+    global _tpmk_ft
+    if _tpmk_ft is None:
+        try:
+            from sgl_nvidia_mega.glm5_4.sm103.persist import front_tc
+
+            _tpmk_ft = front_tc
+        except ImportError as e:
+            logger.warning(
+                "SGLANG_GLM54_MEGA_FRONT=2 but sgl_nvidia_mega.glm5_4.sm103.persist.front_tc "
+                "is not importable (%s): GLM-5.4 decode query prep stays stock.",
+                e,
+            )
+            _tpmk_ft = False
+    return _tpmk_ft or None
+
+
+def _tpmk_runner(ft, device, heads: int, tok: int):
+    """(FrontRunner, q_out [16, heads, 512], q_pe [16, heads, 64]) of this device, with the
+    ``tok`` kernel compiled; None while capturing if anything is missing."""
+    key = (device, heads)
+    st = _tpmk_state.get(key)
+    if st is None:
+        if _capturing():
+            return None
+        bf = torch.bfloat16
+        st = (
+            ft.FrontRunner(device, heads),
+            torch.zeros((ft.TOKMAX, heads, KV_LORA), dtype=bf, device=device),
+            torch.zeros((ft.TOKMAX, heads, ROPE), dtype=bf, device=device),
+        )
+        _tpmk_state[key] = st
+    if (tok, False) not in st[0]._k:
+        if _capturing():
+            return None
+        st[0].kernel(tok, False)
+    return st
+
+
+def _tpmk_blob(ft, attn):
+    qkv_a, q_b, w_kc = attn.fused_qkv_a_proj_with_mqa, attn.q_b_proj, attn.w_kc
+    key = (
+        w_kc.device,
+        qkv_a.weight.data_ptr(),
+        q_b.weight.data_ptr(),
+        w_kc.data_ptr(),
+    )
+    blob = _tpmk_blobs.get(key)
+    if blob is None:
+        if _capturing():
+            return None
+        from flashinfer import block_scale_interleave
+
+        s1_sw = block_scale_interleave(
+            qkv_a.weight_scale_inv.view(torch.uint8).contiguous()
+        ).contiguous()
+        blob = ft.FrontRunner.pack(
+            qkv_a.weight.view(torch.uint8),
+            s1_sw,
+            q_b.weight.view(torch.uint8),
+            q_b.weight_scale_inv.view(torch.uint8),
+            w_kc.contiguous(),
+        )
+        _tpmk_blobs[key] = blob
+        if len(_tpmk_blobs) % 16 == 1:
+            logger.info(
+                "tpmk-2 front: %d layer weight blobs packed (%.2f GB)",
+                len(_tpmk_blobs),
+                sum(b.numel() for t in _tpmk_blobs.values() for b in t) / 2**30,
+            )
+    return blob
 
 
 def _capturing() -> bool:
@@ -247,13 +335,18 @@ def prepare(
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     """``(q_nope_out [rows, heads, 512], q_pe [rows, heads, 64])`` from the front unit,
     with this slot's KV rows written, or None for stock (nothing launched)."""
-    if mode() != 1:
+    m = mode()
+    if m not in (1, 2):
         return None
     fm = forward_batch.forward_mode
+    nextn = bool(getattr(attn, "is_nextn", False))
     if not (
         (fm.is_decode() or fm.is_target_verify())
         and _in_capture_mode()
-        and not getattr(attn, "is_nextn", False)
+        and (
+            not nextn
+            or (m == 2 and int(envs.SGLANG_TPMK_FRONT_DRAFT.get() or 0) == 1)
+        )
         and not attn.should_run_indexer(prev_topk_indices)
     ):
         return None
@@ -269,9 +362,14 @@ def prepare(
     heads = attn.num_local_heads
     rows = hidden_states.shape[0]
     layer = attn.attn_mqa
-    if heads not in HEADS or getattr(layer, "tp_q_head_num", None) != heads:
-        return _decline(f"{heads} heads per rank")
-    if not 1 <= rows <= MAX_ROWS:
+    if heads not in (HEADS if m == 1 else TPMK_HEADS) or getattr(
+        layer, "tp_q_head_num", None
+    ) != heads:
+        return _decline(f"{heads} heads per rank (mode {m})")
+    max_rows = (
+        MAX_ROWS if m == 1 else (TPMK_MAX_ROWS_DRAFT if nextn else TPMK_MAX_ROWS)
+    )
+    if not 1 <= rows <= max_rows:
         return None
     if not (
         attn.q_lora_rank == Q_LORA
@@ -347,7 +445,7 @@ def prepare(
     ):
         return _decline("not a split-K decode prep slot")
     device = hidden_states.device
-    front = _front_module()
+    front = _front_module() if m == 1 else _tpmk_module()
     if front is None:
         return None
     if _sm_count(device) < int(front.GRID):
@@ -387,6 +485,11 @@ def prepare(
     ):
         return _decline("cos_sin_cache not bf16 [P, 64]")
     eps = float(attn.q_a_layernorm.variance_epsilon)
+    if m == 2:
+        return _run_tpmk(
+            front, attn, x, rows, heads, eps, kv, w, positions, cos_sin, rotary_emb, fm,
+            nextn,
+        )
     kern = _kernel(front, device, heads, eps)
     blob = _blob(front, attn, heads)
     bufs = _buffers(front, device, heads)
@@ -426,3 +529,45 @@ def prepare(
     engaged_calls += 1
     _note(f"{heads} heads, {'verify' if fm.is_target_verify() else 'decode'}")
     return q_out[:rows], q_rope[:rows]
+
+
+def _run_tpmk(front, attn, x, rows, heads, eps, kv, w, positions, cos_sin, rotary_emb, fm, nextn):
+    """Mode 2: one FrontTc launch on the current stream; returns views of the shared
+    output scratch (consumed by this slot's attention before the next front writes)."""
+    from sglang.kernels.ops.attention.set_mla_kv_concat_q import _mrope_axis_bits
+
+    device = x.data.device
+    tok = 8 if rows <= 8 else 16
+    st = _tpmk_runner(front, device, heads, tok)
+    blob = _tpmk_blob(front, attn)
+    if st is None or blob is None:
+        return _decline("first seen while capturing (mode 2)")
+    runner, q_out, q_pe = st
+    skip = w.reserved_skip_index
+    runner.run(
+        blob,
+        x.data,
+        x.scales,
+        rows,
+        attn.q_a_layernorm.weight,
+        attn.kv_a_layernorm.weight,
+        eps,
+        eps,
+        kv,
+        kv.stride(0) * kv.element_size(),
+        w.loc,
+        -1 if skip is None else int(skip),
+        positions,
+        cos_sin,
+        _mrope_axis_bits(rotary_emb),
+        q_out[:rows],
+        q_pe[:rows],
+        stream=torch.cuda.current_stream().cuda_stream,
+    )
+    global engaged_calls
+    engaged_calls += 1
+    _note(
+        f"tpmk-2 front_tc: {heads} heads, tok {tok}, "
+        f"{'draft ' if nextn else ''}{'verify' if fm.is_target_verify() else 'decode'}"
+    )
+    return q_out[:rows], q_pe[:rows]

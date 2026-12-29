@@ -1793,7 +1793,14 @@ class Envs:
     # whose indexer does not run: sgl-nvidia-mega's front unit (1) runs qkv_a, the q_a /
     # kv_a norms, q_b, the W_UK absorb, MRoPE and the e4m3 KV row write in one launch.
     # 0: stock. kernel_plugins/nvidia/glm_loop_front_binding.py.
+    # 2 (tpmk-2 M1): the persistent Lamport + tcgen05 front (sgl-nvidia-mega
+    # glm5_4/sm103/persist/front_tc.py) at 4 or 8 heads per rank (TP16 / TP8), <= 16 rows,
+    # bit-identical to the stock chain; same hook and return contract as 1.
     SGLANG_GLM54_MEGA_FRONT = EnvInt(0)
+    # tpmk-2 M1-ext (#62549): with SGLANG_GLM54_MEGA_FRONT=2, also serve the NextN (draft)
+    # layer's non-indexer slots (rows <= 8). Read at graph capture; the draft graphs are
+    # captured once at boot, so A/B it with boot-time arms. 0: target layers only.
+    SGLANG_TPMK_FRONT_DRAFT = EnvInt(0)
     # depk-3 (campaign) R3: GLM-5.4 attention-TP1 (64 local heads, DEP) decode front in one
     # non-persistent launch: qkv_a (split-K) + q_a / kv_a RMSNorms (q_a MXFP8 as stock) + q_b
     # + W_UK + MRoPE + e4m3 q and KV row, on the captured target verify / decode slots whose
