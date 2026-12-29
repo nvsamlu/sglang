@@ -445,6 +445,10 @@ class TestHeldRowAdmission(CustomTestCase):
         big = _Req(holds_row=False, rid="big", input_len=50000)
         after = _Req(holds_row=False, rid="after", input_len=4)
         s = self._small_first_scheduler(chunk, [small, big, after], _StartAdder)
+        s.schedule_planner.share_chunk_tokens.return_value = (
+            64,
+            lambda req, rem: True,
+        )
         s.schedule_planner.cap_chunk_tokens = lambda t, c, p: min(t, c)
         rids = self._build(
             s,
