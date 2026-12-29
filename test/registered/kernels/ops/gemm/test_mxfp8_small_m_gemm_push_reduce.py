@@ -85,9 +85,13 @@ def test_push_reduce_cuda_graph(n, k, tok, stages, split_k):
 
 
 def test_push_reduce_env_gate(monkeypatch):
-    """SGLANG_MXFP8_SMALL_M_PUSH_REDUCE: "1" / "0" force push / pull; "auto" pushes at tensor-parallel size >= 16 and,
-    outside a server (no TP group), takes the kernel default (push)."""
+    """SGLANG_MXFP8_SMALL_M_PUSH_REDUCE: "1" / "0" force push / pull; "auto" pushes at attention tensor-parallel size
+    >= 16 (TP16, not DEP16 / DEP32 whose attention TP is 1) and, outside a server (no TP group), takes the kernel
+    default (push)."""
+    import types
+
     import sglang.srt.distributed.parallel_state as ps
+    import sglang.srt.runtime_context as rc
     from sglang.kernels.ops.gemm import mxfp8_small_m_gemm_sm100 as mod
     from sglang.srt.environ import envs
 
@@ -96,9 +100,13 @@ def test_push_reduce_env_gate(monkeypatch):
         with field.override(value):
             assert mod.default_push_reduce() is want, value
     monkeypatch.setattr(ps, "model_parallel_is_initialized", lambda: True)
-    for tp, want in ((4, False), (8, False), (16, True), (32, True)):
-        monkeypatch.setattr(ps, "get_tensor_model_parallel_world_size", lambda tp=tp: tp)
+    # (TP world size, attention TP size): TP4 / TP8 / TP16, DEP16 / DEP32 (attention DP), TP32 with attention DP 2
+    for world, attn_tp, want in ((4, 4, False), (8, 8, False), (16, 16, True), (16, 1, False), (32, 1, False), (32, 16, True)):
+        monkeypatch.setattr(ps, "get_tensor_model_parallel_world_size", lambda world=world: world)
+        monkeypatch.setattr(rc, "get_parallel", lambda attn_tp=attn_tp: types.SimpleNamespace(attn_tp_size=attn_tp))
         with field.override("auto"):
-            assert mod.default_push_reduce() is want, tp
+            assert mod.default_push_reduce() is want, (world, attn_tp)
         with field.override("1"):
-            assert mod.default_push_reduce() is True, tp
+            assert mod.default_push_reduce() is True, (world, attn_tp)
+        with field.override("0"):
+            assert mod.default_push_reduce() is False, (world, attn_tp)
