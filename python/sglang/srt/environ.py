@@ -1883,8 +1883,11 @@ class Envs:
     # attention, so they overlap DG logits + top-k instead of sitting on the serial chain. Same kernels and
     # inputs, only the stream differs (bitwise). Decode already forks q_b_proj (forward_mla); the kimi_k3
     # dsa_decode_absorb_under_indexer path swaps in a plain bf16 absorb and is not used here. Read at capture;
-    # the absorb_under_indexer set_internal_state key flips it and recaptures. Default off.
-    SGLANG_IDXTP_ABSORB_UNDER_INDEXER = EnvBool(False)
+    # the absorb_under_indexer set_internal_state key sets it and recaptures. 0 off (default); 1 alt_stream also
+    # waits for the indexer's logits (dsa_indexer._select_paged_topk_chunk), so the prep overlaps the top-k
+    # rather than the SM-wide logits kernel (1-GPU best: -2.2..-4.2 us/slot at TP16 rows 6); 2 alt_stream
+    # starts right after the indexer's own alt work (overlaps the logits too: -1..-2.8 us/slot).
+    SGLANG_IDXTP_ABSORB_UNDER_INDEXER = EnvInt(0)
     # moek-3 CM: the largest MoE row count (tokens incl. draft rows) whose launch carries the CM bit.
     SGLANG_MOEK3_CM_MAX_ROWS = EnvInt(8)
     # moemk-1 b (campaign) CTA-pair prologue route inside K2b (fc2_prefetch | 4194304): when the MoE has more

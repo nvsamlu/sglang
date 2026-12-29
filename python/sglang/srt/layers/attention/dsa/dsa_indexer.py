@@ -2460,6 +2460,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             row_end: int,
             is_chunked: bool,
         ) -> torch.Tensor:
+            # SGLANG_IDXTP_ABSORB_UNDER_INDEXER=1 (idxtp-1): forward_mla parks its alt_stream here for one call; it
+            # waits for these scores, so the q_b_proj / W_UK prep it issues there next overlaps the top-k instead
+            # of the SM-wide logits kernel. Adds a dependency only (no data or kernel change).
+            alt_after_logits = getattr(self, "_idxtp_alt_after_logits", None)
+            if alt_after_logits is not None:
+                self._idxtp_alt_after_logits = None
+                alt_after_logits.wait_stream(torch.cuda.current_stream())
             if dcp_size > 1:
                 # attention reads local KV slots and their counts
                 local_lens = seqlens_32_2d.view(-1)[row_start:row_end]

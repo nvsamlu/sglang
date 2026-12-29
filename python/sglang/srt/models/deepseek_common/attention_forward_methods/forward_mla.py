@@ -104,12 +104,15 @@ _ENABLE_DSA_Q8KV8_BORN_FP8_Q = envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
 _ENABLE_DSA_Q8KV8_QPREP_OVERLAP = envs.SGLANG_ENABLE_DSA_Q8KV8_QPREP_OVERLAP.get()
 # SGLANG_IDXTP_ABSORB_UNDER_INDEXER: indexer-layer calls captured with q_b_proj + the query / KV prep on alt_stream
 # (reset and logged by the absorb_under_indexer set_internal_state key).
+# (mode 1) of those, the calls whose alt_stream also waited for the indexer's logits.
 absorb_under_indexer_engaged_calls = 0
+absorb_under_indexer_after_logits_calls = 0
 
 
-def _count_absorb_under_indexer() -> None:
-    global absorb_under_indexer_engaged_calls
+def _count_absorb_under_indexer(after_logits: bool) -> None:
+    global absorb_under_indexer_engaged_calls, absorb_under_indexer_after_logits_calls
     absorb_under_indexer_engaged_calls += 1
+    absorb_under_indexer_after_logits_calls += int(after_logits)
 
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -979,7 +982,7 @@ class DeepseekMLAForwardMixin:
         from sglang.srt.model_executor.runner import get_is_capture_mode
 
         return bool(
-            envs.SGLANG_IDXTP_ABSORB_UNDER_INDEXER.get()
+            envs.SGLANG_IDXTP_ABSORB_UNDER_INDEXER.get() in (1, 2)
             and self.alt_stream is not None
             and get_is_capture_mode()
             and forward_batch.forward_mode.is_target_verify()
@@ -1529,6 +1532,9 @@ class DeepseekMLAForwardMixin:
                     # alt_stream once the indexer is enqueued (below), under DG logits + top-k.
                     absorb_alt_main = torch.cuda.current_stream()
                     self.alt_stream.wait_stream(absorb_alt_main)
+                    if envs.SGLANG_IDXTP_ABSORB_UNDER_INDEXER.get() == 1:
+                        # one-shot: the indexer's paged top-k makes alt_stream wait for the logits
+                        self.indexer._idxtp_alt_after_logits = self.alt_stream
                 elif q_replicate_active:
                     # full-head Q from the gathered weight (skips Q all-gather)
                     q = self.q_b_proj_replicated_forward(q)
@@ -1639,8 +1645,14 @@ class DeepseekMLAForwardMixin:
 
         if absorb_alt_main is not None:
             # SGLANG_IDXTP_ABSORB_UNDER_INDEXER: the indexer is enqueued on the main stream; q_b_proj and the
-            # query / KV prep below go on alt_stream (behind the indexer's own alt work), joined before return.
-            _count_absorb_under_indexer()
+            # query / KV prep below go on alt_stream (behind the indexer's own alt work and, mode 1, its logits),
+            # joined before return.
+            after_logits = envs.SGLANG_IDXTP_ABSORB_UNDER_INDEXER.get() == 1 and (
+                getattr(self.indexer, "_idxtp_alt_after_logits", None) is None
+            )
+            # not reached (another top-k path): mode-2 placement for this call; never left armed
+            self.indexer._idxtp_alt_after_logits = None
+            _count_absorb_under_indexer(after_logits)
             torch.cuda.set_stream(self.alt_stream)
             q = self.q_b_proj_forward(q)
 

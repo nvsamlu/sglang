@@ -329,7 +329,7 @@ class SchedulerInternalStateController:
             "pfk8_ag": _UpdateHandler(self._validate_pfk8_ag, self._apply_pfk8_ag),
             "moek3_cm": _UpdateHandler(self._validate_moek_c1, self._apply_moek3_cm),
             "absorb_under_indexer": _UpdateHandler(
-                self._validate_moek_c1, self._apply_absorb_under_indexer
+                self._validate_absorb_under_indexer, self._apply_absorb_under_indexer
             ),
             "prefill_share_small_tokens": _UpdateHandler(
                 self._validate_prefill_share, self._apply_prefill_share
@@ -945,11 +945,20 @@ class SchedulerInternalStateController:
         )
         return None
 
+    def _validate_absorb_under_indexer(self, key: str, value: Any) -> None:
+        if isinstance(value, bool) or value not in (0, 1, 2):
+            raise UpdateRejected(f"{key} must be the integer 0, 1 or 2, got {value!r}.")
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
     def _apply_absorb_under_indexer(self, key: str, value: Any) -> None:
-        """idxtp-1 measurement switch (validated as moek_c1: 0/1, idle only): sets
-        SGLANG_IDXTP_ABSORB_UNDER_INDEXER, then recaptures the target's decode / verify CUDA graphs, where
-        the indexer layers' q_b_proj + W_UK / decode prep run on alt_stream under the indexer (1) or after
-        it on the main stream (0). Same kernels; bitwise."""
+        """idxtp-1 measurement switch (0/1/2, idle only): sets SGLANG_IDXTP_ABSORB_UNDER_INDEXER, then
+        recaptures the target's decode / verify CUDA graphs, where the indexer layers' q_b_proj + W_UK /
+        decode prep run on alt_stream under the indexer's top-k (1), under its logits + top-k (2) or after it
+        on the main stream (0). Same kernels; bitwise."""
         import time
 
         from sglang.srt.models.deepseek_common.attention_forward_methods import (
@@ -957,15 +966,17 @@ class SchedulerInternalStateController:
         )
 
         before = envs.SGLANG_IDXTP_ABSORB_UNDER_INDEXER.get()
-        envs.SGLANG_IDXTP_ABSORB_UNDER_INDEXER.set(bool(int(value)))
+        envs.SGLANG_IDXTP_ABSORB_UNDER_INDEXER.set(int(value))
         self.scheduler.wait_for_launched_forward()
         forward_mla.absorb_under_indexer_engaged_calls = 0
+        forward_mla.absorb_under_indexer_after_logits_calls = 0
         t0 = time.perf_counter()
         self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
         logger.info(
             f"{key}: {int(before)} -> {int(value)}; target decode/verify graphs recaptured in "
             f"{time.perf_counter() - t0:.1f} s; indexer layers with the absorb on alt_stream while "
-            f"capturing: {forward_mla.absorb_under_indexer_engaged_calls}"
+            f"capturing: {forward_mla.absorb_under_indexer_engaged_calls} (alt also after the logits: "
+            f"{forward_mla.absorb_under_indexer_after_logits_calls})"
         )
         return None
 
