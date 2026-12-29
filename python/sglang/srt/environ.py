@@ -1858,7 +1858,9 @@ class Envs:
     # RMSNorm in the W_UK + decode-prep KV-row warps, dropping fused_dual_rmsnorm_mxfp8_g32 (bit-identical q_b
     # operand and KV row; q_b output = small-M accumulation order). "auto": only at the (heads per rank, rows) where it
     # was measured to win (forward_mla._QB_NORM_FOLD_AUTO_MAX_ROWS); "1": every eligible call; "0": off (tpmk).
-    SGLANG_GLM_LOOP_QB_NORM_FOLD = EnvStr("auto")
+    # Default "0" (v7.6d): at TP16 K5 greedy real verify the fold flips one token to [gMASK] (~10 nat, minlat-1
+    # mlt-ab1, reproduces tpmk ab16k5 / ab16e mask 3) while numerics-2 root-causes it. Never engages at H64 (DEP).
+    SGLANG_GLM_LOOP_QB_NORM_FOLD = EnvStr("0")
     SGLANG_PUSH_AR_MULTINODE_TWO_SHOT_MIN_TOKENS = EnvInt(None)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
