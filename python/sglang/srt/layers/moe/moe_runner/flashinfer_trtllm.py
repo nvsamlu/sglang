@@ -1587,6 +1587,13 @@ def _moek_c1_fc2_prefetch(
     if cm:
         moek3_cm_engaged_calls += 1
         pf |= 262144
+        if (
+            envs.SGLANG_MOEK3_CM.get() == 3
+            and num_rows >= envs.SGLANG_MOEK3_CM3_MIN_ROWS.get()
+        ):
+            # cmx-1 CM-3: clusters of 3 (engages up to num_v 46 on 138 CTAs instead of 36 on 144); same Q2 class as
+            # CM-4. Smaller launches keep CM-4 (few experts: 4 CTAs per expert are faster there).
+            pf |= 1048576
     elif (
         envs.SGLANG_MOEMK_PAIR_ROUTE.get() and num_rows is not None and num_rows > 8
     ):
@@ -1601,7 +1608,7 @@ def _moek_c1_fc2_prefetch(
             pf,
             "on" if pf & 256 else "off",
             "on" if pf & 32768 else "off",
-            "on" if pf & 262144 else "off",
+            ("on (CM-3, clusters of 3)" if pf & 1048576 else "on") if pf & 262144 else "off",
             "on" if pf & 4194304 else "off",
         )
     return pf

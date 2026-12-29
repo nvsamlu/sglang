@@ -1894,6 +1894,11 @@ class Envs:
     # (I 128) only; other shapes ignore the bit. Wins over SGLANG_MOEK_C1 (the run-ahead is dropped when both
     # are set). Only with SGLANG_MK2_K2B. Read at capture; the moek3_cm set_internal_state key flips it and
     # recaptures. Default off.
+    # cmx-1: SGLANG_MOEK3_CM=3 selects CM-3 (fc2_prefetch | 1048576) for launches of at least
+    # SGLANG_MOEK3_CM3_MIN_ROWS rows (CM-4 below): clusters of 3 on 3 x maxActiveClusters CTAs (GB300: 46 clusters,
+    # 138 CTAs), engaged up to num_v 46 (rank t < 2 = FC1 tile t K [0, 2/3), rank 2 = the last third of both tiles,
+    # its fp32 partials added on rank t; 8 FC2 tiles per CTA). Same Q2 class as CM-4 (one fp32 add at a different K
+    # split). Any other nonzero value = CM-4.
     SGLANG_MOEK3_CM = EnvInt(0)
     # idxtp-1 (campaign) Q projection + W_UK absorb under the DSA indexer in TARGET VERIFY capture: on layers
     # that run the indexer, q_b_proj and the whole query / KV prep that stock runs after the indexer (fused W_UK +
@@ -1906,6 +1911,9 @@ class Envs:
     # rather than the SM-wide logits kernel (1-GPU best: -2.2..-4.2 us/slot at TP16 rows 6); 2 alt_stream
     # starts right after the indexer's own alt work (overlaps the logits too: -1..-2.8 us/slot).
     SGLANG_IDXTP_ABSORB_UNDER_INDEXER = EnvInt(0)
+    # cmx-1: with SGLANG_MOEK3_CM=3, the smallest row count that takes CM-3 (smaller launches route few experts,
+    # num_v <= ~30, where CM-4's 4 CTAs per expert are faster: rows 1 +2.1, rows 2 +1.4, rows 4 +0.9 us for CM-3).
+    SGLANG_MOEK3_CM3_MIN_ROWS = EnvInt(5)
     # moek-3 CM: the largest MoE row count (tokens incl. draft rows) whose launch carries the CM bit.
     SGLANG_MOEK3_CM_MAX_ROWS = EnvInt(8)
     # moemk-1 b (campaign) CTA-pair prologue route inside K2b (fc2_prefetch | 4194304): when the MoE has more

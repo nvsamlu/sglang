@@ -330,7 +330,7 @@ class SchedulerInternalStateController:
                 self._validate_pfk5_glue, self._apply_pfk5_glue
             ),
             "pfk8_ag": _UpdateHandler(self._validate_pfk8_ag, self._apply_pfk8_ag),
-            "moek3_cm": _UpdateHandler(self._validate_moek_c1, self._apply_moek3_cm),
+            "moek3_cm": _UpdateHandler(self._validate_moek3_cm, self._apply_moek3_cm),
             "absorb_under_indexer": _UpdateHandler(
                 self._validate_absorb_under_indexer, self._apply_absorb_under_indexer
             ),
@@ -742,6 +742,13 @@ class SchedulerInternalStateController:
                 f"Updating {key} is rejected while requests are in flight; retry "
                 "once the server is idle."
             )
+
+    def _validate_moek3_cm(self, key: str, value: Any) -> None:
+        """moek3_cm: as moek_c1 (idle only), plus 3 = cmx-1's CM-3 (clusters of 3, engaged up to num_v 46 on
+        GB300) for launches of >= SGLANG_MOEK3_CM3_MIN_ROWS rows, CM-4 below."""
+        if isinstance(value, bool) or value not in (0, 1, 3):
+            raise UpdateRejected(f"{key} must be the integer 0, 1 or 3, got {value!r}.")
+        self._validate_moek_c1(key, 0)
 
     def _apply_moek_c1(self, key: str, value: Any) -> None:
         import time

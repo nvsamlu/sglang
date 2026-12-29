@@ -41,6 +41,7 @@
 #include "../route_radix.cuh"
 #include <array>
 #include <cstddef>
+#include <cstdio>
 #include <type_traits>
 
 // mk2 phase stamps (globaltimer ns), only in modules built with -DMK2_MOE_STAMPS: 16 words per MoE CTA, the route
@@ -1360,6 +1361,32 @@ inline constexpr uint32_t kCmGatherTx = 4 * (2 * 16 * 16 + 16);  // 4 sources x 
 template <class Sh, uint32_t kFc2Prefetch>
 inline constexpr bool kCmOn = (kFc2Prefetch & kCmBit) != 0 && Sh::kInter == 128 && Sh::kBlockN == 16 &&
                               Sh::kHidden % 512 == 0 && (Sh::kHidden / 256) % 4 == 0;
+// cmx-1 CM-3 (kFc2Prefetch | kCmBit | kCm3Bit; default off): clusters of 3 instead of 4, so num_v <= gridDim.x / 3
+// (GB300: 46 co-resident clusters of 3 -> 138 CTAs, num_v <= 46) engages. Rank t < 2 streams FC1 tile t's K stages [0, 2/3 K); rank 2 streams the last third of BOTH
+// tiles (two FC1 items, two accumulator slots) and st.async's each tile's fp32 partial (128 rows) into rank t, which
+// adds it (one fp32 add, Q2 like CM-4) and finishes the tile's 64 channels (MX blocks 2 t, 2 t + 1) on all 4 warps;
+// ranks 0 / 1 all-gather the e4m3 rows + scale bytes into the 3 CTAs; each CTA runs FC2 tiles r, r + 3, .. (8, eight
+// TMEM accumulators [256, 512)). Without kCm3Bit every CM path below is CM-4's, unchanged.
+inline constexpr uint32_t kCm3Bit = 1u << 20;
+template <class Sh, uint32_t kFc2Prefetch>
+inline constexpr uint32_t kCmGroup = (kFc2Prefetch & kCm3Bit) != 0 ? 3u : 4u;
+// the CM region per group size: CM-4's layout above; CM-3's receive buffer holds a whole tile's partial (4 warps x 32
+// lanes x 16 fp32), its staging all 4 warps' slices, and 8 FC2 barriers
+template <uint32_t kG>
+struct CmLayout {
+  static constexpr uint32_t kAct = 0, kSf = 2048, kRx = 2560;
+  static constexpr uint32_t kRxBytes = kG == 3 ? 8192u : 4096u;
+  static constexpr uint32_t kStage = kRx + kRxBytes;
+  static constexpr uint32_t kStageBytes = kG == 3 ? 1024u : 512u;
+  static constexpr uint32_t kRxSf = kStage + kStageBytes;
+  static constexpr uint32_t kBar = kRxSf + 64;
+  static constexpr uint32_t kTf = kBar + 16;
+  static constexpr uint32_t kTfN = kG == 3 ? 8u : 6u;
+  static constexpr uint32_t kBytes = kTf + 8 * kTfN + 1024;
+  static constexpr uint32_t kKsTx = (kG == 3 ? 4u : 2u) * 32 * 16 * 4;
+};
+static_assert(CmLayout<4>::kStage == kCmStageOff && CmLayout<4>::kRxSf == kCmRxSfOff && CmLayout<4>::kBar == kCmBarOff &&
+              CmLayout<4>::kTf == kCmTfOff && CmLayout<4>::kBytes == kCmBytes && CmLayout<4>::kKsTx == kCmKsTx);
 // moemk-1 b, kPairBit (| 4194304, K2b without CM; default off): the prologue route split over a CTA pair
 //   (route_packed_tables kPair), launched in clusters of 2 when T > kPairMinTokens (one top-k pass per warp instead
 //   of two at T 9..16). Bit-exact.
@@ -1438,6 +1465,12 @@ SGL_DEVICE void moe_kernel_impl(
                !kFc2RunAhead && kBlockN == 16 && kInter == 128 && kFc1Items == 2 && kFc2Stages == 1 &&
                kFc1Stages % 2 == 0 && kFc2Items % 4 == 0 && !kFlashInferEpilogue),
       "CM: the K2b MoE at TP16's shard (I 128: 2 FC1 tiles x 2 K halves = 4 MX blocks), N 16, no run-ahead");
+  // cmx-1 CM-3: kG = 3 (clusters of 3, FC1 split at 2/3 K, 8 FC2 tiles per CTA); kG = 4: CM-4 exactly as above
+  constexpr uint32_t kG = kCmGroup<Sh, kFc2Prefetch>;
+  constexpr bool kCM3 = kCM && kG == 3;
+  using CmL = CmLayout<kG>;
+  static_assert(!kCM3 || (kFc1Stages % 3 == 0 && kFc2Items % 3 == 0), "CM-3: K stages and FC2 tiles split in 3");
+  constexpr uint32_t kCmFc2Tiles = kFc2Items / kG;  // FC2 tiles per CTA (CM-4: 6, CM-3: 8)
   static_assert(kDomains >= 1 && kDomains <= Sh::kMaxDomains);
   static_assert(!kEP || kMx, "the EP chain feeds the MXFP8 core (its x rows are re-armed by the route grid)");
   static_assert(!kCkpt || (kMx && kEP && kDomains == 1), "checkpoint-layout experts: EP, no localization");
@@ -1464,30 +1497,33 @@ SGL_DEVICE void moe_kernel_impl(
   // TMEM: 2 accumulator slots of 2 x kBlockN columns (one half per weight box); kMx: then 16 scale columns per stage
   constexpr uint32_t kSfCol = 4 * kBlockN;
   constexpr uint32_t kTmemCols =
-      get_tmem_cols(kCM ? kCmAccCol + (kFc2Items / 4) * 2 * kBlockN : kSfCol + (kMx ? 16 * kStages : 0));
+      get_tmem_cols(kCM ? kCmAccCol + kCmFc2Tiles * 2 * kBlockN : kSfCol + (kMx ? 16 * kStages : 0));
   static_assert(!kCM || kSfCol + 16 * kStages <= kCmAccCol, "CM: the scale columns end before the FC2 accumulators");
-  static_assert(!kCM || (kFc2Items / 4 <= 6 && kCmAccCol + (kFc2Items / 4) * 2 * kBlockN <= 512),
-                "CM: six FC2 accumulators (barriers at kCmTfOff, TMEM columns [256, 448))");
+  static_assert(!kCM || (kCmFc2Tiles <= CmL::kTfN && kCmAccCol + kCmFc2Tiles * 2 * kBlockN <= 512),
+                "CM: six (CM-3: eight) FC2 accumulators (barriers at CmL::kTf, TMEM columns [256, 448) / [256, 512))");
   // moek-3 CM: its region after the route tables (= kRouteTableBytes<Sh>), 1024-aligned for the SW128 token box
   [[maybe_unused]] uint8_t* const cm_base = reinterpret_cast<uint8_t*>(
       (reinterpret_cast<uintptr_t>(reinterpret_cast<uint8_t*>(&smem) + sizeof(S) +
                                    ((2 * kMaxV + 2) * 4 <= 4096 ? 4096u : 8192u)) +
        1023) &
       ~uintptr_t(1023));
-  [[maybe_unused]] uint8_t* const cm_act = cm_base + kCmActOff;
-  [[maybe_unused]] uint8_t* const cm_sf = cm_base + kCmSfOff;
-  [[maybe_unused]] float* const cm_rx = reinterpret_cast<float*>(cm_base + kCmRxOff);
-  [[maybe_unused]] uint8_t* const cm_stage = cm_base + kCmStageOff;
-  [[maybe_unused]] uint8_t* const cm_rx_sf = cm_base + kCmRxSfOff;
-  [[maybe_unused]] uint64_t* const cm_ks_bar = reinterpret_cast<uint64_t*>(cm_base + kCmBarOff);
+  [[maybe_unused]] uint8_t* const cm_act = cm_base + CmL::kAct;
+  [[maybe_unused]] uint8_t* const cm_sf = cm_base + CmL::kSf;
+  [[maybe_unused]] float* const cm_rx = reinterpret_cast<float*>(cm_base + CmL::kRx);
+  [[maybe_unused]] uint8_t* const cm_stage = cm_base + CmL::kStage;
+  [[maybe_unused]] uint8_t* const cm_rx_sf = cm_base + CmL::kRxSf;
+  [[maybe_unused]] uint64_t* const cm_ks_bar = reinterpret_cast<uint64_t*>(cm_base + CmL::kBar);
   [[maybe_unused]] uint64_t* const cm_bar = cm_ks_bar + 1;
-  [[maybe_unused]] uint64_t* const cm_tf = reinterpret_cast<uint64_t*>(cm_base + kCmTfOff);
+  [[maybe_unused]] uint64_t* const cm_tf = reinterpret_cast<uint64_t*>(cm_base + CmL::kTf);
   if constexpr (kCM) {
     // zero the token atom (rows past the 16 tokens and bytes past the 4 K blocks stay 0) and the transpose staging
-    // (token rows past n_tok stay 0): 64 + 64 words of 8 B by the four epilogue warps
+    // (token rows past n_tok stay 0): 64 + 64 words of 8 B by the four epilogue warps (CM-3: + 64 staging words)
     if (warp_id >= WARP_EPI_START) {
       const uint32_t t = threadIdx.x - 32 * WARP_EPI_START;
       reinterpret_cast<uint2*>(t < 64 ? cm_sf : cm_stage)[t % 64] = make_uint2(0u, 0u);
+      if constexpr (kCM3) {
+        if (t < 64) reinterpret_cast<uint2*>(cm_stage)[64 + t] = make_uint2(0u, 0u);
+      }
     }
   }
 
@@ -1498,10 +1534,10 @@ SGL_DEVICE void moe_kernel_impl(
     if constexpr (kCM) {
       // one phase per launch each: this arrival + the pair peer's partial rows / the 4 sources' slices
       ptx::mbar_init(cm_ks_bar, 1);
-      cm_arrive_expect_tx(cm_ks_bar, kCmKsTx);
+      cm_arrive_expect_tx(cm_ks_bar, CmL::kKsTx);  // CM-3: only ranks 0 / 1 receive (rank 2's phase never completes)
       ptx::mbar_init(cm_bar, 1);
-      cm_arrive_expect_tx(cm_bar, kCmGatherTx);
-      for (uint32_t i = 0; i < kFc2Items / 4; ++i) {
+      cm_arrive_expect_tx(cm_bar, kCmGatherTx);  // CM-3: 2 sources x 4 warps = CM-4's 4 x 2, same bytes
+      for (uint32_t i = 0; i < kCmFc2Tiles; ++i) {
         ptx::mbar_init(cm_tf + i, 1);
       }
     }
@@ -1565,13 +1601,17 @@ SGL_DEVICE void moe_kernel_impl(
   if constexpr (kCM) asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
   // moek-3 CM state (uniform over the grid: every CTA routed the same keys). cm: the cluster mode is on for this launch;
   // cm_live: this CTA's cluster has a virtual expert (cm_v); cm_rank = 2 cm_tile + cm_half; FC1 stages [fc1_st0, fc1_st1)
-  [[maybe_unused]] const bool cm = kCM && num_v <= gridDim.x / 4;
+  // cmx-1 CM-3 (kG 3): rank t < 2 = FC1 tile t, K stages [0, 2/3); rank 2 (cm_k3) = the last third of both tiles
+  [[maybe_unused]] const bool cm = kCM && num_v <= gridDim.x / kG;
   [[maybe_unused]] const uint32_t cm_rank = kCM ? cm_cluster_rank() : 0u;
-  [[maybe_unused]] const uint32_t cm_v = blockIdx.x / 4;
+  [[maybe_unused]] const uint32_t cm_v = blockIdx.x / kG;
   [[maybe_unused]] const bool cm_live = cm && cm_v < num_v;
-  [[maybe_unused]] const uint32_t cm_tile = cm_rank >> 1, cm_half = cm_rank & 1u;
-  [[maybe_unused]] const uint32_t fc1_st0 = cm ? cm_half * (kFc1Stages / 2) : 0u;
-  [[maybe_unused]] const uint32_t fc1_st1 = cm ? fc1_st0 + kFc1Stages / 2 : kFc1Stages;
+  [[maybe_unused]] const bool cm_k3 = kCM3 && cm && cm_rank == 2u;  // only in cluster mode (the fallback is stock)
+  [[maybe_unused]] const uint32_t cm_tile = kCM3 ? (cm_k3 ? 0u : cm_rank) : cm_rank >> 1, cm_half = cm_rank & 1u;
+  [[maybe_unused]] const uint32_t fc1_st0 =
+      cm ? (kCM3 ? (cm_k3 ? 2 * (kFc1Stages / 3) : 0u) : cm_half * (kFc1Stages / 2)) : 0u;
+  [[maybe_unused]] const uint32_t fc1_st1 =
+      cm ? (kCM3 ? (cm_k3 ? kFc1Stages : 2 * (kFc1Stages / 3)) : fc1_st0 + kFc1Stages / 2) : kFc1Stages;
 
   if (warp_id == WARP_TMA) {
     // producer: per stage the two weight boxes and K 128 of each token's source row. FC2's source rows (other CTAs'
@@ -1710,8 +1750,8 @@ SGL_DEVICE void moe_kernel_impl(
           const uint32_t e = VInfo{vinfo_tab[cm_v]}.expert();
           const bool is_sh = kHasFusedShared && (e == Sh::kNumExperts);
           const CUtensorMap* w2_map = is_sh ? tmap_sh_w2 : &tmap_w2;
-          for (uint32_t i = 0; i < kFc2Items / 4; ++i) {
-            const uint32_t tile = cm_rank + 4 * i;
+          for (uint32_t i = 0; i < kCmFc2Tiles; ++i) {
+            const uint32_t tile = cm_rank + kG * i;
             const auto y = is_sh ? static_cast<int32_t>(2 * tile * 128)
                                  : static_cast<int32_t>(e * kHidden + 2 * tile * 128);
             ptx::mbar_wait_parity(&smem.empty[ring.stage], ring.phase ^ 1);
@@ -1835,7 +1875,8 @@ SGL_DEVICE void moe_kernel_impl(
     const auto v_hi = [&](uint32_t d) { return kTileDomains || d + 1 == kDomains ? num_v : v_split; };
     {
       uint32_t dom = my_dom, tried = 1;
-      // moek-3 CM: cluster c's CTA r takes FC1 item (v = c, tile r / 2) and nothing else (no claim atomics)
+      // moek-3 CM: cluster c's CTA r takes FC1 item (v = c, tile r / 2) and nothing else (no claim atomics); CM-3: rank
+      // t < 2 item (c, t), rank 2 items (c, 0) then (c, 1) (cm_tile 0)
       uint32_t claim_next =
           kDomains > 1 ? (lane_id == 0 ? atomicAdd(p.counters + Sh::kClaim1Word + dom, 1u) : 0u)
                        : (cm ? (cm_live ? cm_v * kFc1ItemsD + cm_tile : 0xFFFFFFFFu) : blockIdx.x);
@@ -1889,7 +1930,8 @@ SGL_DEVICE void moe_kernel_impl(
             const auto& h = hist[kFc1Prefetch - 2];
             if (has_hist[kFc1Prefetch - 2]) ptx::mbar_wait_parity(&smem.info_empty[h.stage], h.phase);
           }
-          claim_next = cm ? 0xFFFFFFFFu
+          // cmx-1 CM-3: rank 2 takes tile 1's last third right after tile 0's (items 2 v, 2 v + 1), then stops
+          claim_next = cm ? (cm_k3 && i == cm_v * kFc1ItemsD ? i + 1u : 0xFFFFFFFFu)
                           : (kDomains > 1 ? 0u : gridDim.x) + atomicAdd(p.counters + Sh::kClaim1Word + dom, 1u);
         }
         remember(iring);
@@ -1979,7 +2021,8 @@ SGL_DEVICE void moe_kernel_impl(
       const uint8_t* sfa_src = is_sh_fc1
                                    ? (p.sh_w13_sf + size_t(inf.tile) * kKb * kAtomBytes)
                                    : (p.w13_sf + (size_t(inf.e) * (2 * kInter / 128) + inf.tile) * kKb * kAtomBytes);
-      if (lane_id < kBlockN) {
+      // cmx-1 CM-3: rank 2's second item (tile 1) has the first item's tokens: its x scales are already in xsf
+      if (lane_id < kBlockN && !(kCM3 && cm_k3 && inf.tile != 0)) {
         const auto* src =
             reinterpret_cast<const uint32_t*>(p.x_sf + size_t(inf.tok[min(lane_id, n_tok - 1)]) * (kHidden / 32));
         for (uint32_t kb = 0; kb < kKb; ++kb) {
@@ -2048,8 +2091,8 @@ SGL_DEVICE void moe_kernel_impl(
       if (cm_live) {
         const uint32_t e = VInfo{vinfo_tab[cm_v]}.expert();
         const bool is_sh_fc2 = kHasFusedShared && (e == Sh::kNumExperts);
-        for (uint32_t i = 0; i < kFc2Items / 4; ++i) {
-          const uint32_t tile = cm_rank + 4 * i;
+        for (uint32_t i = 0; i < kCmFc2Tiles; ++i) {
+          const uint32_t tile = cm_rank + kG * i;
           const uint8_t* sfa_src = is_sh_fc2 ? (p.sh_w2_sf + size_t(2 * tile) * kFc2Stages * kAtomBytes)
                                              : (p.w2_sf + (size_t(e) * (kHidden / 128) + 2 * tile) * kFc2Stages * kAtomBytes);
           ptx::mbar_wait_parity(&smem.empty[ring.stage], ring.phase ^ 1);
@@ -2329,7 +2372,7 @@ SGL_DEVICE void moe_kernel_impl(
         }
         idesc.n_dim = 2 * div_ceil(n_tok, 16u);
         const auto b0 = Desc::make_desc_kmajor_sw128(cm_act);
-        for (uint32_t i = 0; i < kFc2Items / 4; ++i) {
+        for (uint32_t i = 0; i < kCmFc2Tiles; ++i) {
           const uint32_t taddr_d = tmem_base + kCmAccCol + i * 2 * kBlockN;
           ptx::mbar_wait_parity(&smem.full[ring.stage], ring.phase);
           if (lane_id == 0) {
@@ -2418,7 +2461,38 @@ SGL_DEVICE void moe_kernel_impl(
       // other two warps st.async their fp32 partial rows into the peer (t, 1 - h), whose finishing warps add own + peer
       // (one fp32 add per element; fl(a + b) is commutative, so it does not depend on which half is "own")
       [[maybe_unused]] bool cm_mine = true;
-      if constexpr (kCM) {
+      if constexpr (kCM3) {
+        // cmx-1 CM-3: rank 2 sends its partial of tile `tile` (all 4 warps' rows) to rank `tile`, which waits for it
+        // and adds own (K [0, 2/3)) + peer (K [2/3, 1)) on every warp (one fp32 add per element, commutative)
+        if (cm) {
+          cm_mine = !cm_k3;
+          float* const rx = cm_rx + (q * 32u + lane_id) * kBlockN;
+          if (!cm_mine) {
+            const uint32_t raddr = cm_mapa(ptx::to_shared(rx), tile);
+            const uint32_t rbar = cm_mapa(ptx::to_shared(cm_ks_bar), tile);
+#pragma unroll
+            for (uint32_t j = 0; j < kBlockN / 4; ++j) {
+              cm_st_async_v4(
+                  raddr + 16 * j,
+                  __float_as_uint(d[0][4 * j]),
+                  __float_as_uint(d[0][4 * j + 1]),
+                  __float_as_uint(d[0][4 * j + 2]),
+                  __float_as_uint(d[0][4 * j + 3]),
+                  rbar);
+            }
+          } else {
+            cm_wait_cluster(cm_ks_bar, 0);
+#pragma unroll
+            for (uint32_t j = 0; j < kBlockN / 4; ++j) {
+              const float4 pv = reinterpret_cast<const float4*>(rx)[j];
+              d[0][4 * j] += pv.x;
+              d[0][4 * j + 1] += pv.y;
+              d[0][4 * j + 2] += pv.z;
+              d[0][4 * j + 3] += pv.w;
+            }
+          }
+        }
+      } else if constexpr (kCM) {
         if (cm) {
           cm_mine = (q >> 1) == cm_half;
           float* const rx = cm_rx + ((q & 1u) * 32u + lane_id) * kBlockN;
@@ -2507,7 +2581,7 @@ SGL_DEVICE void moe_kernel_impl(
               const uint8_t b8 = __nv_fp8_e4m3(d[1][n] * inv).__x;
               if (kCM && cm) {
                 // moek-3 CM: byte (token n, channel ch % 16) of this warp's 16-channel slice, staged token-major
-                cm_stage[(q & 1u) * 256 + n * 16 + 2 * (lane_id & 7u) + (lane_id >> 4)] = b8;
+                cm_stage[(kCM3 ? q : (q & 1u)) * 256 + n * 16 + 2 * (lane_id & 7u) + (lane_id >> 4)] = b8;
               } else {
                 act8[size_t(row_base + n) * kInter + ch] = b8;
               }
@@ -2526,10 +2600,10 @@ SGL_DEVICE void moe_kernel_impl(
             // sends the 16 tokens' UE8M0 bytes of MX block kb = r into rx_sf[r]. Rows past n_tok carry zeros.
             __syncwarp();
             if (lane_id < kBlockN) {
-              const uint4 row = *reinterpret_cast<const uint4*>(cm_stage + (q & 1u) * 256 + lane_id * 16);
+              const uint4 row = *reinterpret_cast<const uint4*>(cm_stage + (kCM3 ? q : (q & 1u)) * 256 + lane_id * 16);
               const uint32_t off = Desc::sw128_off(lane_id, 4 * tile + q);
 #pragma unroll
-              for (uint32_t dst = 0; dst < 4; ++dst) {
+              for (uint32_t dst = 0; dst < kG; ++dst) {
                 cm_st_async_v4(
                     cm_mapa(ptx::to_shared(cm_act + off), dst),
                     row.x,
@@ -2552,9 +2626,9 @@ SGL_DEVICE void moe_kernel_impl(
               if (lane_id == 0) {
                 MK3_CM(400, 1);
 #pragma unroll
-                for (uint32_t dst = 0; dst < 4; ++dst) {
+                for (uint32_t dst = 0; dst < kG; ++dst) {
                   cm_st_async_v4(
-                      cm_mapa(ptx::to_shared(cm_rx_sf + 16 * cm_rank), dst),
+                      cm_mapa(ptx::to_shared(cm_rx_sf + 16 * (kCM3 ? kb : cm_rank)), dst),
                       w[0],
                       w[1],
                       w[2],
@@ -2755,8 +2829,8 @@ SGL_DEVICE void moe_kernel_impl(
     if constexpr (kCM) {
       if (cm_live) {
         const VInfo cinf{vinfo_tab[cm_v]};
-        for (uint32_t i = 0; i < kFc2Items / 4; ++i) {
-          fc2_item(cm_rank + 4 * i, cinf.row_base(), cinf.num_tokens(), 0u, i);
+        for (uint32_t i = 0; i < kCmFc2Tiles; ++i) {
+          fc2_item(cm_rank + kG * i, cinf.row_base(), cinf.num_tokens(), 0u, i);
           if (q == 0 && lane_id == 0) MK3_CM(400, 9 + i);
         }
       }
@@ -3422,7 +3496,8 @@ struct FP8BlockDecodeMoEFusedShared {
     using namespace device::fp8_block_moe;
     constexpr uint32_t kTable = kRouteTableBytes<Sh>;
     constexpr bool kCm = kCmOn<Sh, kFc2Prefetch>;  // moek-3 CM: clusters of 4 + the CM region after the tables
-    constexpr uint32_t kCmB = kCm ? kCmBytes : 0u;
+    constexpr uint32_t kG = kCmGroup<Sh, kFc2Prefetch>;  // cmx-1 CM-3: clusters of 3
+    constexpr uint32_t kCmB = kCm ? CmLayout<kG>::kBytes : 0u;
     constexpr uint32_t kBudget = kSmemBudget - kTable - kCmB;
     constexpr uint32_t kSmem = host::fp8_block_moe::kSmem<Sh, kBudget, kMx> + kTable + kCmB;
     static_assert(kSmem <= kSmemBudget, "smem");
@@ -3437,12 +3512,12 @@ struct FP8BlockDecodeMoEFusedShared {
       static int max_clusters = -1;
       if (max_clusters < 0) {
         cudaLaunchConfig_t cfg = {};
-        cfg.gridDim = dim3{num_sms & ~3u};
+        cfg.gridDim = dim3{num_sms - num_sms % kG};
         cfg.blockDim = dim3{kThreads};
         cfg.dynamicSmemBytes = kSmem;
         cudaLaunchAttribute at[1];
         at[0].id = cudaLaunchAttributeClusterDimension;
-        at[0].val.clusterDim.x = 4;
+        at[0].val.clusterDim.x = kG;
         at[0].val.clusterDim.y = 1;
         at[0].val.clusterDim.z = 1;
         cfg.attrs = at;
@@ -3450,11 +3525,15 @@ struct FP8BlockDecodeMoEFusedShared {
         int n = 0;
         CHECK_CUDA(cudaOccupancyMaxActiveClusters(&n, reinterpret_cast<const void*>(kernel), &cfg));
         max_clusters = n;
+        if constexpr (kG == 3) {
+          // cmx-1 CM-3: the engagement cap is grid / 3 (GB300: 46 co-resident clusters of 3 -> 46); logged once
+          std::fprintf(stderr, "cmx1 CM-3: max active clusters of 3 = %d (SMs %u, smem %u)\n", n, num_sms, kSmem);
+        }
       }
-      const uint32_t grid = std::min(num_sms & ~3u, 4u * static_cast<uint32_t>(max_clusters));
-      CHECK_HOST(grid >= 4) << "CM: no co-resident cluster of 4";
+      const uint32_t grid = std::min(num_sms - num_sms % kG, kG * static_cast<uint32_t>(max_clusters));
+      CHECK_HOST(grid >= kG) << "CM: no co-resident cluster of " << kG;
       LaunchKernel(grid, kThreads, dev, kSmem)
-          .config({.use_pdl = true, .cluster_dim = std::optional{dim3{4, 1, 1}}})(
+          .config({.use_pdl = true, .cluster_dim = std::optional{dim3{kG, 1, 1}}})(
               kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params, route);
     } else {
       if constexpr (kPairOn<Sh, kFc2Prefetch>) {
