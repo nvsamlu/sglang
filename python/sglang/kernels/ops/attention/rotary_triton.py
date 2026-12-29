@@ -284,8 +284,10 @@ def _launch_mrope(
         n_qh,
         n_kh,
         rotary_dim,
-        triton.next_power_of_2(n_qh),
-        triton.next_power_of_2(n_kh),
+        # An empty q or k (key-only / query-only rotation, e.g. CP early-KV with 2-D positions) still needs a
+        # nonzero tile: next_power_of_2(0) = 0 would make tl.arange(0, 0). Heads are masked by n_qh / n_kh.
+        max(1, triton.next_power_of_2(n_qh)),
+        max(1, triton.next_power_of_2(n_kh)),
         triton.next_power_of_2(head_size),
         mrope_section[0],
         mrope_section[1],
