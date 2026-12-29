@@ -799,6 +799,14 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             buffers.num_correct_drafts.fill_(self.captured_req_width)
             buffers.num_accept_tokens.fill_(self.captured_req_width)
             buffers.extend_seq_lens.fill_(self.captured_req_width)
+            # The padded rows' token ids and target hidden states are read too
+            # (embedding, eh_proj, every draft layer): zero their tails so they
+            # do not carry the previous replay's rows (as the draft decode does).
+            padded_tokens = bs * self.captured_req_width
+            if num_tokens < padded_tokens:
+                buffers.input_ids[num_tokens:padded_tokens].zero_()
+                if buffers.hidden_states is not None:
+                    buffers.hidden_states[num_tokens:padded_tokens].zero_()
 
         # Batch the small per-field device copies into a grouped foreach copy
         # (one foreach call per dtype pair) to cut launch overhead. hidden_states
