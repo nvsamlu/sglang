@@ -54,6 +54,51 @@ def _jit_cp_oneshot_all_gather_module(world_size: int) -> Module:
     )
 
 
+@cache_once
+def _jit_cp_push_all_gather_module(world_size: int) -> Module:
+    """pfk-8 zero-copy push CP AllGather (unicast peer stores into the gathered symmetric slab, entry + data flags)."""
+    if world_size not in SUPPORTED_WORLD_SIZES:
+        raise ValueError(
+            f"cp_push_all_gather supports world_size in {SUPPORTED_WORLD_SIZES}, got {world_size}"
+        )
+    args = make_cpp_args(world_size)
+    return load_jit(
+        "cp_push_all_gather",
+        *args,
+        cuda_files=["communication/cp_push_all_gather.cuh"],
+        cuda_wrappers=[
+            ("run_rank_major", f"CpPushAllGather<{args}>::run_rank_major"),
+        ],
+    )
+
+
+def cp_push_all_gather_rank_major(
+    src: torch.Tensor,
+    *,
+    ptr_table: torch.Tensor,
+    epoch: torch.Tensor,
+    slab_bytes: int,
+    rank: int,
+    world_size: int,
+    num_blocks: int,
+    max_blocks: int,
+    unroll: int = 4,
+) -> None:
+    """pfk-8: bit-exact rank-major AllGather of ``src`` into every rank's symmetric slab
+    [0, world_size * src.nbytes) (see cp_push_all_gather.cuh); the caller reads its own slab."""
+    mod = _jit_cp_push_all_gather_module(world_size)
+    mod.run_rank_major(
+        _as_1d_uint8_src(src),
+        ptr_table.view(torch.uint8),
+        epoch.view(torch.uint8),
+        slab_bytes,
+        rank,
+        num_blocks,
+        max_blocks,
+        unroll,
+    )
+
+
 def _as_1d_uint8_src(tensor: torch.Tensor) -> torch.Tensor:
     # Flatten before view(uint8) so contiguous tensors with non-unit trailing
     # singleton strides (e.g. shape=(16, 2, 1), stride=(2, 1, 17)) reinterpret cleanly.

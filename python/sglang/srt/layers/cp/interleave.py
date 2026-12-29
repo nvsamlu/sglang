@@ -78,6 +78,18 @@ def attn_cp_interleave_gather(hidden_states: torch.Tensor):
     return gathered
 
 
+def attn_cp_interleave_gather_push(hidden_states: torch.Tensor):
+    """attn_cp_interleave_gather for a per-layer operand whose readers all finish before the next call
+    (the CP MoE pre-gathered input): pfk-8's zero-copy push AllGather (SGLANG_PFK8_AG_SLOT_MB) returns a view
+    of the symmetric slab when it applies; otherwise the stock path. Bit-identical either way."""
+    from sglang.srt.layers.cp.cp_mnnvl_comm import try_cp_push_all_gather_rank_major
+
+    out = try_cp_push_all_gather_rank_major(get_parallel().attn_cp_group, hidden_states)
+    if out is not None:
+        return out
+    return attn_cp_interleave_gather(hidden_states)
+
+
 @dataclass
 class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     per_rank_actual_token: Optional[List[int]] = None

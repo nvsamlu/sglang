@@ -36,6 +36,7 @@ from sglang.kernels.ops.communication.cp_mnnvl_all_gather import (
     cp_mnnvl_all_gather_rank_major,
     cp_oneshot_all_gather_interleave,
     cp_oneshot_all_gather_rank_major,
+    cp_push_all_gather_rank_major,
 )
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     SymmetricBuffer,
@@ -62,6 +63,45 @@ _MIN_MULTICAST_SM_MAJOR = 9
 _ONESHOT_ENV = "SGLANG_PFK4_CP_AG_ONESHOT"
 _FLAG_ALIGN = 128
 _OWNER_ATTR = "_cp_mnnvl_comm"
+# pfk-8 (default off): zero-copy push AllGather for rank-major gathers larger than the 24 MiB primary slot (the CP4
+# MoE fp8 hidden, 4096 x 6144 B per rank -> 100.7 MB, otherwise NCCL). SGLANG_PFK8_AG_SLOT_MB=N > 0 allocates one
+# more N MiB SymmetricBuffer (+ 8 KiB of flags) when the CP comm state is built (collective) and enables the path;
+# SGLANG_PFK8_AG_MIN_MB (default: the primary slot, i.e. only gathers that would go to NCCL) is the smallest
+# gathered size it takes; SGLANG_PFK8_AG_BLOCKS (default 64, the mb1 optimum at 100.7 MB) and SGLANG_PFK8_AG_UNROLL
+# (16 B vectors in flight per thread: 1, 2, 4 or 8; default 4) shape the kernel (same on every rank).
+_PUSH_SLOT_ENV = "SGLANG_PFK8_AG_SLOT_MB"
+_PUSH_MIN_ENV = "SGLANG_PFK8_AG_MIN_MB"
+_PUSH_BLOCKS_ENV = "SGLANG_PFK8_AG_BLOCKS"
+_PUSH_UNROLL_ENV = "SGLANG_PFK8_AG_UNROLL"
+_PUSH_DEFAULT_BLOCKS = 64
+# Runtime switch (set_internal_state key pfk8_ag, idle only, prefill graphs recaptured); rank-uniform by contract.
+_PUSH_ENABLED = os.environ.get(_PUSH_SLOT_ENV, "0").strip() not in ("", "0")
+_PUSH_BLOCKS = int(os.environ.get(_PUSH_BLOCKS_ENV, "").strip() or 0)
+_PUSH_BLOCKS = min(_MAX_BLOCKS, _PUSH_BLOCKS) if _PUSH_BLOCKS > 0 else _PUSH_DEFAULT_BLOCKS
+_PUSH_UNROLL = int(os.environ.get(_PUSH_UNROLL_ENV, "").strip() or 4)
+if _PUSH_UNROLL not in (1, 2, 4, 8):
+    _PUSH_UNROLL = 4
+PUSH_CALLS = {"push": 0}
+
+
+def push_ag_enabled() -> bool:
+    return _PUSH_ENABLED
+
+
+def push_ag_config() -> tuple[int, int]:
+    return _PUSH_BLOCKS, _PUSH_UNROLL
+
+
+def set_push_ag_enabled(enabled: bool, blocks: int = 0, unroll: int = 0) -> bool:
+    """Runtime switch (rank-uniform by contract); blocks / unroll > 0 also reshape the kernel."""
+    global _PUSH_ENABLED, _PUSH_BLOCKS, _PUSH_UNROLL
+    before = _PUSH_ENABLED
+    _PUSH_ENABLED = bool(enabled)
+    if blocks > 0:
+        _PUSH_BLOCKS = min(_MAX_BLOCKS, int(blocks))
+    if unroll in (1, 2, 4, 8):
+        _PUSH_UNROLL = int(unroll)
+    return before
 
 
 class _MnnvlChannelView:
@@ -113,6 +153,12 @@ class _CpMnnvlCommState:
         self.supported: bool = False
         self._buf: Optional[SymmetricBuffer] = None
         self._os_buf: Optional[SymmetricBuffer] = None
+        self._push_buf: Optional[SymmetricBuffer] = None
+        self.push_slab: Optional[torch.Tensor] = None
+        self.push_ptr_table: Optional[torch.Tensor] = None
+        self.push_epoch: Optional[torch.Tensor] = None
+        self.push_slab_bytes: int = 0
+        self.push_min_bytes: int = 0
         self._channels: tuple[_MnnvlChannelView, ...] = ()
         self._num_blocks: int = 0
 
@@ -183,6 +229,55 @@ class _CpMnnvlCommState:
             )
         if os.environ.get(_ONESHOT_ENV, "0") == "1":
             self._init_oneshot()
+        push_mb = int(os.environ.get(_PUSH_SLOT_ENV, "0") or 0)
+        if push_mb > 0:
+            self._init_push(push_mb * 1024 * 1024)
+
+    def _init_push(self, slab_bytes: int) -> None:
+        """pfk-8: one SymmetricBuffer of slab_bytes (the gathered output of every push call) + entry and data
+        flags ([_MAX_BLOCKS][world] u32 each, zero-filled = epoch 0), a [2 * world] int64 table of every rank's slab
+        and flag bases as mapped on this rank, and a rank-local per-block epoch counter. Collective; any failure on
+        any rank leaves every rank without the push path."""
+        flag_bytes = -(-(2 * _MAX_BLOCKS * self.world_size * 4) // _FLAG_ALIGN) * _FLAG_ALIGN
+        ok = 1
+        buf = None
+        try:
+            buf = SymmetricBuffer(self.cpu_group, self.device, slab_bytes + flag_bytes)
+            bases = [int(buf.slabs[q].data_ptr()) for q in range(self.world_size)]
+            ok = 1 if len(bases) == self.world_size and all(bases) and all(b % 16 == 0 for b in bases) else 0
+        except Exception as e:  # noqa: BLE001
+            logger.warning("CP push AllGather allocation failed on rank %d: %r", self.rank, e)
+            ok = 0
+        vote = torch.tensor([ok], dtype=torch.int32)
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.cpu_group)
+        if int(vote.item()) == 0:
+            if buf is not None:
+                buf.close()
+            return
+        self._push_buf = buf
+        self.push_slab = buf.slabs[self.rank][:slab_bytes]
+        table = list(bases) + [b + slab_bytes for b in bases]
+        self.push_ptr_table = torch.tensor(table, dtype=torch.int64, device=self.device)
+        self.push_epoch = torch.zeros(_MAX_BLOCKS, dtype=torch.int32, device=self.device)
+        self.push_slab_bytes = slab_bytes
+        min_mb = os.environ.get(_PUSH_MIN_ENV, "").strip()
+        self.push_min_bytes = (
+            int(float(min_mb) * 1024 * 1024) if min_mb else _CHANNEL_SLOT_BYTES[CP_MNNVL_CHANNEL_PRIMARY]
+        )
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.cpu_group)
+        if self.rank == 0:
+            logger.info(
+                "CP push AllGather ready (%s=%d): zero-copy unicast push into the gathered symmetric slab, "
+                "gathers > %.1f MiB, %d blocks x unroll %d, %.0f MiB extra symmetric memory per rank, enabled=%s.",
+                _PUSH_SLOT_ENV,
+                slab_bytes // (1024 * 1024),
+                self.push_min_bytes / (1024 * 1024),
+                _PUSH_BLOCKS,
+                _PUSH_UNROLL,
+                (slab_bytes + flag_bytes) / (1024 * 1024),
+                _PUSH_ENABLED,
+            )
 
     def _init_oneshot(self) -> None:
         """pfk-4 L1: per channel, two staging halves of slot_bytes + [_MAX_BLOCKS][world] u32 flags in one more
@@ -229,6 +324,11 @@ class _CpMnnvlCommState:
     def close(self) -> None:
         self.supported = False
         self._channels = ()
+        self.push_slab = None
+        if self._push_buf is not None:
+            push_buf = self._push_buf
+            self._push_buf = None
+            push_buf.close()
         if self._os_buf is not None:
             os_buf = self._os_buf
             self._os_buf = None
@@ -465,3 +565,51 @@ def try_cp_mnnvl_all_gather_interleave(
         num_blocks=state.num_blocks,
     )
     return out
+
+
+def try_cp_push_all_gather_rank_major(group_coord, src: torch.Tensor) -> Optional[torch.Tensor]:
+    """pfk-8: zero-copy push AllGather of ``src`` in rank order ([world * rows, ...]).
+
+    Returns a view of this rank's symmetric slab, or None (uniformly on every rank: the predicates are the
+    collectively built state, the runtime switch and the shard geometry) when the push path does not apply.
+    The returned tensor is overwritten by the next push call, so every reader of it must be stream-ordered before
+    the next call (true for the per-layer CP MoE input it serves).
+    """
+    if not _PUSH_ENABLED or not src.is_cuda or src.dim() < 1:
+        return None
+    if not _is_valid_group_coord(group_coord):
+        return None
+    state = _get_initialized_state(group_coord)
+    if state is None or state.push_ptr_table is None or state.push_slab is None:
+        return None
+    shard_bytes = src.nbytes
+    total_bytes = shard_bytes * state.world_size
+    if (
+        shard_bytes <= 0
+        or (shard_bytes % 16) != 0
+        or total_bytes > state.push_slab_bytes
+        or total_bytes <= state.push_min_bytes
+    ):
+        return None
+    if src.device != state.device:
+        raise ValueError(
+            f"CP push AllGather on rank {state.rank} expected device {state.device}, got src={src.device}"
+        )
+    src_c = _ensure_aligned_16b_contiguous_src(src)
+    cp_push_all_gather_rank_major(
+        src_c,
+        ptr_table=state.push_ptr_table,
+        epoch=state.push_epoch,
+        slab_bytes=state.push_slab_bytes,
+        rank=state.rank,
+        world_size=state.world_size,
+        num_blocks=_PUSH_BLOCKS,
+        max_blocks=_MAX_BLOCKS,
+        unroll=_PUSH_UNROLL,
+    )
+    PUSH_CALLS["push"] += 1
+    return (
+        state.push_slab[:total_bytes]
+        .view(src.dtype)
+        .view((state.world_size * src.shape[0], *src.shape[1:]))
+    )

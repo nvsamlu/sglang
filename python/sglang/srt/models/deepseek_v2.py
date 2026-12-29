@@ -2386,7 +2386,10 @@ class DeepseekV2MoE(nn.Module):
             can_use_mxfp8_quant_dual,
             mxfp8_quant_dual,
         )
-        from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
+        from sglang.srt.layers.cp.interleave import (
+            attn_cp_interleave_gather,
+            attn_cp_interleave_gather_push,
+        )
         from sglang.srt.layers.moe.topk import (
             StandardTopKOutput,
             StandardTopKOutputPacked,
@@ -2398,7 +2401,9 @@ class DeepseekV2MoE(nn.Module):
         if local_topk.format != TopKOutputFormat.STANDARD:
             return None
         local_q, local_sf_lin, local_sf_swz = mxfp8_quant_dual(local_hidden_states)
-        full_q = attn_cp_interleave_gather(local_q.view(torch.uint8)).view(
+        # pfk-8: full_q is read only by this layer's routed MoE and shared expert, so the zero-copy push
+        # AllGather (a view of the symmetric slab, rewritten by the next layer's call) applies when enabled.
+        full_q = attn_cp_interleave_gather_push(local_q.view(torch.uint8)).view(
             torch.float8_e4m3fn
         )
         local_pk = (

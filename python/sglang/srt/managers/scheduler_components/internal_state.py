@@ -70,6 +70,7 @@ class SchedulerInternalStateController:
             self._add_env_vars,
             self._add_chain_topp,
             self._add_pfk5_glue,
+            self._add_pfk8_ag,
         ):
             contribute(state)
         # A bound signal handler is not msgpack-serializable, and no reader
@@ -85,6 +86,17 @@ class SchedulerInternalStateController:
             "mask": pfk5_glue.glue_mask(),
             "sm_margin": pfk5_glue.sm_margin(),
             "calls": dict(pfk5_glue.CALLS),
+        }
+
+    def _add_pfk8_ag(self, state: Dict[str, Any]) -> None:
+        from sglang.srt.layers.cp import cp_mnnvl_comm
+
+        blocks, unroll = cp_mnnvl_comm.push_ag_config()
+        state["pfk8_ag"] = {
+            "enabled": int(cp_mnnvl_comm.push_ag_enabled()),
+            "blocks": blocks,
+            "unroll": unroll,
+            "calls": dict(cp_mnnvl_comm.PUSH_CALLS),
         }
 
     def _add_topology(self, state: Dict[str, Any]) -> None:
@@ -305,6 +317,7 @@ class SchedulerInternalStateController:
             "pfk5_glue": _UpdateHandler(
                 self._validate_pfk5_glue, self._apply_pfk5_glue
             ),
+            "pfk8_ag": _UpdateHandler(self._validate_pfk8_ag, self._apply_pfk8_ag),
             "prefill_share_small_tokens": _UpdateHandler(
                 self._validate_prefill_share, self._apply_prefill_share
             ),
@@ -759,6 +772,65 @@ class SchedulerInternalStateController:
             f"{key}: {before} -> {int(value)}; target prefill graphs recaptured in "
             f"{time.perf_counter() - t0:.1f} s; fused calls while capturing: "
             f"{dict(pfk5_glue.CALLS)}"
+        )
+        return None
+
+    def _validate_pfk8_ag(self, key: str, value: Any) -> None:
+        """pfk-8 measurement switch for paired same-server A/Bs: 1 routes the CP MoE fp8 hidden
+        AllGather through the zero-copy push slab (needs SGLANG_PFK8_AG_SLOT_MB at boot), 0 restores
+        the stock path, U*1000 + B (U in 1/2/4/8, B in 1..128) turns it on with B blocks and unroll U;
+        then releases and recaptures the target's prefill CUDA graphs. Idle only."""
+        ok = isinstance(value, int) and not isinstance(value, bool)
+        if ok and value not in (0, 1):
+            ok = value // 1000 in (1, 2, 4, 8) and 1 <= value % 1000 <= 128
+        if not ok:
+            raise UpdateRejected(
+                f"{key} must be 0, 1 or unroll*1000 + blocks (unroll 1/2/4/8, blocks 1..128), got {value!r}."
+            )
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_pfk8_ag(self, key: str, value: Any) -> None:
+        import gc
+        import time
+
+        import torch
+
+        from sglang.srt.layers.cp import cp_mnnvl_comm
+
+        v = int(value)
+        before = cp_mnnvl_comm.set_push_ag_enabled(
+            v != 0, blocks=v % 1000 if v > 1 else 0, unroll=v // 1000 if v > 1 else 0
+        )
+        self.scheduler.wait_for_launched_forward()
+        runner = self.scheduler.tp_worker.model_runner
+        old = runner.prefill_cuda_graph_runner
+        if old is None or old is runner.eager_runner:
+            logger.info(f"{key}: {int(before)} -> {int(value)}; eager prefill, nothing to recapture")
+            return None
+        cp_mnnvl_comm.PUSH_CALLS["push"] = 0
+        t0 = time.perf_counter()
+        torch.cuda.synchronize()
+        old.backend.cleanup()
+        runner.prefill_cuda_graph_runner = None
+        del old
+        torch.cuda.synchronize()
+        frozen = gc.get_freeze_count() > 0
+        gc.unfreeze()
+        try:
+            gc.collect()
+            runner.init_prefill_cuda_graph()
+            torch.cuda.synchronize()
+        finally:
+            if frozen:
+                gc.freeze()
+        logger.info(
+            f"{key}: {int(before)} -> {int(value)} (blocks, unroll {cp_mnnvl_comm.push_ag_config()}); "
+            f"target prefill graphs recaptured in {time.perf_counter() - t0:.1f} s; push calls while "
+            f"capturing: {dict(cp_mnnvl_comm.PUSH_CALLS)}"
         )
         return None
 
