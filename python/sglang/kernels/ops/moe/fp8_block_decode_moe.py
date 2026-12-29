@@ -820,6 +820,7 @@ def _jit_k2b_module(
         cuda_files=["moe/fp8_block_decode/router_k2b.cuh"],
         cuda_wrappers=[
             ("run_k2b", f"FP8BlockDecodeMoEK2b<{cls}, {rargs}>::run"),
+            ("k2b_wave_ctas", f"FP8BlockDecodeMoEK2b<{cls}, {rargs}>::wave_ctas"),
             ("workspace_bytes", f"{cls}::workspace_bytes"),
         ],
     )

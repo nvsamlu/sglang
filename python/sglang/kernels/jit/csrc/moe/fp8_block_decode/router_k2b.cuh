@@ -8,6 +8,7 @@
 
 #include "../../gemm/tiny_gemm/mma.cuh"
 #include "moe_fp8_block.cuh"
+#include <cstdlib>
 
 namespace sglang {
 
@@ -20,32 +21,66 @@ struct RouterAuxParams {
   uint8_t* x_sf;
   uint32_t num_tokens;
   uint32_t aux_ctas_per_row;
+  // 0: token t's quant is job 1 + t, a load -> quant -> store loop. 1 + p (aux split, SGLANG_K2B_AUX_SPLIT): it is
+  // 2^p jobs 1 + (t << p) + part, each loading all of its vectors before its first quant / store (same bytes).
+  uint32_t split;
 };
+
+// Part `part` of token t's quant (kParts parts): the vectors (part * kPer + k) * kThreads + tid, k < kPer, i.e. the
+// stock loop's iterations part * kPer .. part * kPer + kPer - 1 of thread tid; the loads all issue first (the x8
+// stores may alias x for the compiler, so a load-quant-store loop pays an L2 round trip per iteration).
+template <class S, uint32_t kThreads, uint32_t kParts>
+SGL_DEVICE void aux_quant_part(const RouterAuxParams& aux, uint32_t t, uint32_t part, uint32_t tid) {
+  constexpr uint32_t kPer = S::kHidden / 8 / kThreads / kParts;
+  const uint32_t* const xr = aux.x + size_t(t) * (S::kHidden / 2);
+  uint8_t* const x8 = aux.x8 + size_t(t) * S::kHidden;
+  uint8_t* const sf = aux.x_sf + size_t(t) * (S::kHidden / 32);
+  AlignedVector<uint32_t, 4> v[kPer];
+#pragma unroll
+  for (uint32_t k = 0; k < kPer; ++k) {
+    v[k].load(xr, (part * kPer + k) * kThreads + tid);
+  }
+#pragma unroll
+  for (uint32_t k = 0; k < kPer; ++k) {
+    quant_mx8(v[k], (part * kPer + k) * kThreads + tid, x8, sf);
+  }
+}
 
 template <class S, typename Trait, uint32_t kMTiles, bool kHalfM, bool kUsePDL>
 __global__ __launch_bounds__(Trait::kBlockSize, Trait::kCTAsPerSM) void tiny_mma_sigmoid_bias_packed_aux_kernel(
     const __grid_constant__ TinyGEMMSigmoidBiasParams params, const __grid_constant__ RouterAuxParams aux) {
   constexpr uint32_t kNumCTAs = Trait::kNumTiles * Trait::kClusterSize;
   constexpr uint32_t kThreads = Trait::kBlockSize;
+  constexpr uint32_t kIters = S::kHidden / 8 / kThreads;
   static_assert((S::kHidden / 8) % kThreads == 0, "quant_mx8 needs full warps on every iteration");
   if (blockIdx.x >= kNumCTAs) {
     // whole clusters of aux CTAs: no cluster barrier here, none in the MMA CTAs' clusters waits for these
     PDLWaitPrimary<kUsePDL>();
     PDLTriggerSecondary<kUsePDL>();
     const uint32_t tid = threadIdx.x;
-    const uint32_t num_jobs = 1u + aux.num_tokens;
+    const uint32_t log2_parts = aux.split > 0u ? aux.split - 1u : 0u;
+    const uint32_t num_jobs = 1u + (aux.num_tokens << log2_parts);
     const uint32_t stride = aux.aux_ctas_per_row * gridDim.y;
     for (uint32_t j = (blockIdx.x - kNumCTAs) + blockIdx.y * aux.aux_ctas_per_row; j < num_jobs; j += stride) {
       if (j == 0) {
         for (uint32_t i = tid; i < S::kMxCounterWords; i += kThreads) {
           aux.counters[i] = 0u;
         }
-      } else {
+      } else if (aux.split == 0u) {
         const uint32_t t = j - 1;
         for (uint32_t i = tid; i < S::kHidden / 8; i += kThreads) {
           AlignedVector<uint32_t, 4> v;
           v.load(aux.x + size_t(t) * (S::kHidden / 2), i);
           quant_mx8(v, i, aux.x8 + size_t(t) * S::kHidden, aux.x_sf + size_t(t) * (S::kHidden / 32));
+        }
+      } else {
+        const uint32_t t = (j - 1) >> log2_parts, part = (j - 1) & ((1u << log2_parts) - 1u);
+        if (log2_parts == 0u) {
+          aux_quant_part<S, kThreads, 1>(aux, t, part, tid);
+        } else if (log2_parts == 1u) {
+          if constexpr (kIters % 2 == 0) aux_quant_part<S, kThreads, 2>(aux, t, part, tid);
+        } else {
+          if constexpr (kIters % 4 == 0) aux_quant_part<S, kThreads, 4>(aux, t, part, tid);
         }
       }
     }
@@ -66,6 +101,21 @@ struct FP8BlockDecodeMoEK2b {
 
   template <uint32_t kMTiles, bool kHalfM>
   static constexpr auto kernel = device::fp8_block_moe::tiny_mma_sigmoid_bias_packed_aux_kernel<Sh, Trait, kMTiles, kHalfM, kUsePDL>;
+
+  // SGLANG_K2B_AUX_SPLIT (default 0): the aux CTAs' MXFP8 quant of x split over up to 4 jobs per token with hoisted
+  // loads, so it no longer outlasts the MMA CTAs on the MoE's path. Same bytes. Read at every host launch (a toggle
+  // takes effect at the next (re)capture).
+  static bool k2b_aux_split() {
+    const char* s = std::getenv("SGLANG_K2B_AUX_SPLIT");
+    return s != nullptr && *s != '\0' && std::strtol(s, nullptr, 10) != 0;
+  }
+
+  // the grid's co-resident CTAs (the split's one-wave bound), for tests and benches
+  static int64_t wave_ctas() {
+    int device_id = 0;
+    CHECK_CUDA(cudaGetDevice(&device_id));
+    return static_cast<int64_t>(Router::s_wave_ctas(device_id));
+  }
 
   static void
   run(const tvm::ffi::TensorView x,
@@ -120,9 +170,25 @@ struct FP8BlockDecodeMoEK2b {
         m_tiles = div_ceil(num_m_tiles, rows);
         grid_y = div_ceil(num_m_tiles, m_tiles);
       }
-      const uint32_t jobs_per_row = div_ceil(1u + num_tokens, grid_y);
-      const uint32_t aux_ctas_per_row = div_ceil(jobs_per_row, kClusterSize) * kClusterSize;
-      const device::fp8_block_moe::RouterAuxParams aux{counters, x_words, x8, x_sf, num_tokens, aux_ctas_per_row};
+      // aux CTAs per grid row for (1 + num_tokens << log2_parts) jobs, whole clusters
+      const auto aux_ctas = [&](uint32_t log2_parts) {
+        return div_ceil(div_ceil(1u + (num_tokens << log2_parts), grid_y), kClusterSize) * kClusterSize;
+      };
+      // aux split (SGLANG_K2B_AUX_SPLIT): the most parts (4, 2, then 1) whose grid still fits one wave; every part
+      // loads its vectors before its first quant. Off: the stock jobs (one per token, a load-quant-store loop).
+      uint32_t split = 0;
+      if (k2b_aux_split()) {
+        constexpr uint32_t kIters = Sh::kHidden / 8 / Trait::kBlockSize;
+        const uint32_t wave = Router::s_wave_ctas(device.device_id);
+        uint32_t log2_parts = 2;
+        for (; log2_parts > 0; --log2_parts) {
+          if (kIters % (1u << log2_parts) == 0 && grid_y * (Router::kNumCTAs + aux_ctas(log2_parts)) <= wave) break;
+        }
+        split = 1u + log2_parts;
+      }
+      const uint32_t aux_ctas_per_row = aux_ctas(split > 0 ? split - 1 : 0);
+      const device::fp8_block_moe::RouterAuxParams aux{
+          counters, x_words, x8, x_sf, num_tokens, aux_ctas_per_row, split};
       const dim3 grid(Router::kNumCTAs + aux_ctas_per_row, grid_y);
       using Fn = void (*)(TinyGEMMSigmoidBiasParams, device::fp8_block_moe::RouterAuxParams);
       Fn fn = nullptr;
