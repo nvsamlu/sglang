@@ -43,12 +43,35 @@ def _cu_wait_value32():
 _FLAGS = 4096  # transfer-layer ids
 
 
-def _ipc_export(t: torch.Tensor) -> tuple[bytes, int]:
-    """(IPC handle of the allocation holding ``t``, byte offset of ``t`` in it)."""
-    storage = t.untyped_storage()
-    shared = storage._share_cuda_()
-    handle, storage_offset = shared[1], int(shared[3])
-    return bytes(handle), storage_offset + t.storage_offset() * t.element_size()
+_CU = None
+
+
+def _cu():
+    global _CU
+    if _CU is None:
+        lib = ctypes.CDLL("libcuda.so.1")
+        fn = lib.cuMemGetAddressRange_v2
+        fn.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_size_t), ctypes.c_uint64]
+        fn.restype = ctypes.c_int
+        _CU = fn
+    return _CU
+
+
+def _ipc_export(rt, t: torch.Tensor) -> tuple[bytes, int]:
+    """(cudaIpcMemHandle of the cudaMalloc allocation holding ``t``, byte offset of ``t`` in it)."""
+    from sglang.srt.mem_cache.mla_host_dedup_p2p import _CudaIpcHandle
+
+    ptr = int(t.data_ptr())
+    base, size = ctypes.c_uint64(), ctypes.c_size_t()
+    err = _cu()(ctypes.byref(base), ctypes.byref(size), ptr)
+    if err != 0:
+        raise RuntimeError(f"cuMemGetAddressRange failed: {err}")
+    h = _CudaIpcHandle()
+    err = rt.cudaIpcGetMemHandle(ctypes.byref(h), ctypes.c_void_p(base.value))
+    if err != 0:
+        rt.cudaGetLastError()
+        raise RuntimeError(f"cudaIpcGetMemHandle failed: {err}")
+    return bytes(h), ptr - int(base.value)
 
 
 class MlaDedupPull:
@@ -117,14 +140,15 @@ class MlaDedupPull:
             exports = {}
             for key, t in bufs.items():
                 self.row_bytes[key] = t[0].numel() * t.element_size()
-                exports[key] = _ipc_export(t)
+                exports[key] = _ipc_export(self.rt, t)
             for key, t in (("flags", self.flags), ("ring", self.ring), ("pring", self.pring)):
-                exports[key] = _ipc_export(t)
+                exports[key] = _ipc_export(self.rt, t)
             local_ptrs = {key: int(t.data_ptr()) for key, t in bufs.items()}
             local_ptrs.update(flags=self.flags.data_ptr(), ring=self.ring.data_ptr(), pring=self.pring.data_ptr())
             payload = (exports, local_ptrs)
         except Exception as exc:  # noqa: BLE001
             ok, err = False, exc
+            self.rt.cudaGetLastError()
         oks: list = [None] * dedup_size
         torch.distributed.all_gather_object(oks, ok, group=init_group)
         if not all(oks):
@@ -163,6 +187,7 @@ class MlaDedupPull:
             ok = True
         except Exception as exc:  # noqa: BLE001
             ok, err = False, exc
+            self.rt.cudaGetLastError()
         torch.distributed.all_gather_object(oks, ok, group=init_group)
         if not all(oks):
             logger.warning("MLA dedup pull: mapping failed (%s); keeping the P2P CE chain", err or "peer failed")
