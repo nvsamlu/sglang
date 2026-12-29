@@ -729,6 +729,8 @@ class LogitsProcessor(nn.Module):
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
         self.sharded_draft_topk1 = False
+        # mtpk-1 fused draft tail (kernel_plugins/nvidia/mtpk_draft_tail_binding.py), bound on the draft model only
+        self.mtpk_tail = None
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -887,7 +889,9 @@ class LogitsProcessor(nn.Module):
         # Extract MIS / setwise indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None
         token_indices_to_pool = None
+        mtpk_tail_ok = False
         if isinstance(logits_metadata, ForwardBatch):
+            mtpk_tail_ok = getattr(logits_metadata, "mtpk_tail_ok", False)
             multi_item_delimiter_indices = logits_metadata.multi_item_delimiter_indices
             token_indices_to_pool = logits_metadata.token_indices_to_pool
             verify_vocab_shards = self._batch_vocab_shards(logits_metadata)
@@ -982,6 +986,26 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
+            tail = self.mtpk_tail
+            if (
+                tail is not None
+                and mtpk_tail_ok
+                and logits_metadata.forward_mode.is_decode()
+                and tail.eligible(pruned_states, lm_head)
+            ):
+                from sglang.srt.kernel_plugins.nvidia import mtpk_draft_tail_binding
+
+                if mtpk_draft_tail_binding.requested():
+                    # The draft step's consumer (eagle_worker_v2.draft_forward) runs the fused tail on the
+                    # LM-head input: next_token_logits carries the [1, hidden] row, not logits.
+                    out = LogitsProcessorOutput(
+                        next_token_logits=pruned_states,
+                        hidden_states=hidden_states_to_store,
+                        last_hidden_states=last_hidden_states_to_store,
+                        mm_input_embeds=logits_metadata.mm_input_embeds,
+                    )
+                    out.mtpk_tail = tail
+                    return out
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is None:
                 vocab_shard = self._draft_vocab_shard(lm_head, logits_metadata)
