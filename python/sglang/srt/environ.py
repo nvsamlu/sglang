@@ -1778,6 +1778,17 @@ class Envs:
     # Default "row" (campaign: TP8 K5 C1 -0.137 ms/verify step on fresh servers, real AL and
     # arith unchanged).
     SGLANG_NEXTN_EH_PROJ_TP = EnvStr("row")
+    # mtpk-2 (campaign, M4 C): with SGLANG_NEXTN_EH_PROJ_TP=row, all-reduce the eh_proj
+    # partials with the push plane's 1-shot kernel (ar_fusion.all_reduce_plain) instead of
+    # tensor_model_parallel_all_reduce (FlashInfer MNNVL: two-shot from 6 rows at TP16, i.e.
+    # every K5 draft extend). Same fp32 rank-order chain as FlashInfer's two-shot, so bitwise
+    # up to the sign of an exact-zero sum. Engages only where the TP push plane is registered
+    # and the rows fit its slot; read at every call (a draft recapture flips captured graphs;
+    # set_internal_state key mtpk2_eh_push). Value = max rows (0 = off = stock); it engages
+    # only at row counts where FlashInfer's AUTO picks two-shot (rows * hidden * tp * 2 > 1 MiB,
+    # 6+ rows at TP16 hidden 6144): one-shot FlashInfer sums the ranks as (0-7) + (8-15), so the
+    # 1-row draft steps stay on it (bitwise policy). Suggested value 16.
+    SGLANG_MTPK2_EH_PUSH_AR = EnvInt(0)
     # Call sglang.srt.layers.moe.decode_prelude.moe_decode_prelude (a plugin seam:
     # MoE router prediction / expert prefetch) in each sparse decoder layer's
     # decode/verify step. Off: the seam is never called.

@@ -370,6 +370,9 @@ class SchedulerInternalStateController:
                 )
             },
             "dftd": _UpdateHandler(self._validate_dftd, self._apply_dftd),
+            "mtpk2_eh_push": _UpdateHandler(
+                self._validate_mtpk2_eh_push, self._apply_mtpk2_eh_push
+            ),
             "h64fb": _UpdateHandler(self._validate_h64fb, self._apply_h64fb),
             "dftd_eplb_stat": _UpdateHandler(
                 self._validate_dftd_eplb_stat, self._apply_dftd_eplb_stat
@@ -1146,6 +1149,59 @@ class SchedulerInternalStateController:
         logger.info(
             f"{key}: {before} -> {int(value)}; reload_forgotten_tokens so far "
             f"{tracker.counters.reload_forgotten_tokens}"
+        )
+        return None
+
+    def _validate_mtpk2_eh_push(self, key: str, value: Any) -> None:
+        """mtpk-2 (M4 C) measurement switch for same-server A/Bs, never in a recipe: sets
+        SGLANG_MTPK2_EH_PUSH_AR (max rows, 0 = stock), then recaptures the draft decode /
+        draft-extend graphs, where the eh_proj all-reduce is decided. Idle only."""
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 1024:
+            raise UpdateRejected(f"{key} must be an integer in [0, 1024], got {value!r}.")
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_mtpk2_eh_push(self, key: str, value: Any) -> None:
+        import time
+
+        from sglang.srt.models import deepseek_nextn
+
+        before = envs.SGLANG_MTPK2_EH_PUSH_AR.get()
+        envs.SGLANG_MTPK2_EH_PUSH_AR.set(int(value))
+        self.scheduler.wait_for_launched_forward()
+        deepseek_nextn.mtpk2_eh_push_calls = 0
+        t0 = time.perf_counter()
+        spec = self.scheduler.draft_worker
+        dw = getattr(spec, "_draft_worker", None)
+        draft_done = False
+        selftest = None
+        if dw is not None and hasattr(dw, "_capture_cuda_graphs"):
+            from sglang.srt.configs.model_execution import draft_model_scope
+            from sglang.srt.speculative.spec_utils import (
+                draft_pp_context,
+                draft_tp_context,
+            )
+
+            # As EagleDraftWorker.init_cuda_graphs (and _apply_dftd).
+            with (
+                draft_pp_context(),
+                draft_tp_context(dw.parallel_layout),
+                draft_model_scope(),
+            ):
+                if int(value) > 0:
+                    # every TP rank runs the same eager collectives (stock vs push)
+                    selftest = deepseek_nextn.mtpk2_eh_push_selftest(
+                        int(self.scheduler.model_config.hidden_size)
+                    )
+                dw._capture_cuda_graphs()
+            draft_done = True
+        logger.info(
+            f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} in "
+            f"{time.perf_counter() - t0:.1f} s; mtpk2 eh_proj push all-reduce calls while "
+            f"capturing: {deepseek_nextn.mtpk2_eh_push_calls}; mtpk2 selftest {selftest}"
         )
         return None
 

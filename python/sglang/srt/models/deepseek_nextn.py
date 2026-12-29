@@ -139,6 +139,115 @@ def _eh_proj_tp_mode() -> str:
     return mode
 
 
+# mtpk-2 (campaign, M4 C): eh_proj all-reduces served by the push plane since the last
+# reset (set_internal_state mtpk2_eh_push logs it after a draft recapture).
+mtpk2_eh_push_calls = 0
+
+
+# FlashInfer MNNVL AUTO picks one-shot up to this many bytes of tokens * hidden * tp * elem.
+_FI_MNNVL_ONE_SHOT_BYTES = 64 * 1024 * 8 * 2
+
+
+def _eh_proj_all_reduce(partial: torch.Tensor) -> torch.Tensor:
+    """All-reduce of the row-parallel eh_proj partials. SGLANG_MTPK2_EH_PUSH_AR=N (> 0):
+    the push plane's plain 1-shot kernel at <= N rows where FlashInfer would run its
+    two-shot (same fp32 rank-order chain), when the TP plane is registered and the rows
+    fit one slot. Every check is rank-invariant (env, group size, shape, dtype). Else
+    stock tensor_model_parallel_all_reduce."""
+    global mtpk2_eh_push_calls
+    max_rows = envs.SGLANG_MTPK2_EH_PUSH_AR.get()
+    if (
+        max_rows > 0
+        and partial.is_cuda
+        and partial.dtype == torch.bfloat16
+        and partial.ndim == 2
+        and 0 < partial.shape[0] <= max_rows
+        and partial.is_contiguous()
+    ):
+        from sglang.srt.layers.communication import ar_fusion
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            can_fuse_all_reduce,
+        )
+
+        world_size = get_parallel().tp_size
+        rows, hidden = partial.shape
+        if (
+            rows * hidden * world_size * partial.element_size()
+            > _FI_MNNVL_ONE_SHOT_BYTES
+            and ar_fusion.is_registered(world_size)
+            and can_fuse_all_reduce(rows, hidden)
+        ):
+            mtpk2_eh_push_calls += 1
+            return ar_fusion.all_reduce_plain(world_size, partial)
+    return tensor_model_parallel_all_reduce(partial)
+
+
+def mtpk2_eh_push_selftest(hidden: int, rows_list=(6, 8, 12, 16), seed: int = 20261229):
+    """In-server bitwise check (eager, every TP rank, idle): stock all-reduce (FlashInfer
+    two-shot at these sizes) vs the push plane's plain kernel on the same per-rank bf16
+    partials: gaussians at 3 scales, exact zeros, +-cancelling rows (exact-zero sums) and
+    one large-magnitude row. Returns, summed over ranks: elements compared, bit mismatches,
+    value mismatches (zero-sign excluded), zero-sign-only mismatches, and the rows tried
+    or skipped (does not fit / not registered)."""
+    import torch.distributed as dist
+
+    from sglang.srt.distributed.parallel_state import get_tp_group
+    from sglang.srt.layers.communication import ar_fusion
+    from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+        can_fuse_all_reduce,
+    )
+
+    group = get_tp_group()
+    world, rank = group.world_size, group.rank_in_group
+    dev = torch.device("cuda", torch.cuda.current_device())
+    stats = torch.zeros(4, dtype=torch.int64)
+    tried, skipped = [], []
+    if world <= 1 or not ar_fusion.is_registered(world):
+        return {"world": world, "registered": False, "tried": tried, "skipped": list(rows_list)}
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(seed + 7919 * rank)
+    sign = 1.0 if rank % 2 == 0 else -1.0
+    for rows in rows_list:
+        if not can_fuse_all_reduce(rows, hidden):
+            skipped.append(rows)
+            continue
+        tried.append(rows)
+        x = torch.randn(rows, hidden, generator=gen, device=dev, dtype=torch.float32)
+        scales = torch.tensor([1.0, 1e-3, 30.0], device=dev)
+        x = x * scales[torch.arange(rows, device=dev) % 3].unsqueeze(1)
+        if rows >= 4:
+            x[1].zero_()  # all ranks: exact-zero sums
+            # +-cancelling: same values on every rank, sign by rank parity (world even -> 0)
+            g2 = torch.Generator(device=dev)
+            g2.manual_seed(seed + rows)
+            x[2] = sign * torch.randn(hidden, generator=g2, device=dev)
+            x[3] = x[3] * 3.0e4  # large magnitude, bf16 range
+        xb = x.to(torch.bfloat16).contiguous()
+        ref = group.all_reduce(xb.clone())
+        out = ar_fusion.all_reduce_plain(world, xb.clone())
+        torch.cuda.synchronize()
+        rb, ob = ref.view(torch.int16), out.view(torch.int16)
+        bit = rb != ob
+        rf, of = ref.float(), out.float()
+        val = (rf != of) & ~(torch.isnan(rf) & torch.isnan(of))
+        zero_sign = bit & (rf == 0) & (of == 0)
+        stats += torch.tensor(
+            [rb.numel(), int(bit.sum()), int(val.sum()), int(zero_sign.sum())],
+            dtype=torch.int64,
+        )
+    dist.all_reduce(stats, group=group.cpu_group)
+    return {
+        "world": world,
+        "registered": True,
+        "elements": int(stats[0]),
+        "bit_mismatch": int(stats[1]),
+        "value_mismatch": int(stats[2]),
+        "zero_sign_only": int(stats[3]),
+        "tried": tried,
+        "skipped": skipped,
+    }
+
+
 class DeepseekModelNextN(nn.Module):
     def __init__(
         self,
@@ -423,7 +532,7 @@ class DeepseekModelNextN(nn.Module):
             # sequence-parallel reduce-scatter path here.
             with get_forward().scoped(sp_active=False):
                 partial, _ = self.eh_proj(eh_input, skip_all_reduce=True)
-            hidden_states = tensor_model_parallel_all_reduce(partial)
+            hidden_states = _eh_proj_all_reduce(partial)
         elif isinstance(self.eh_proj, ColumnParallelLinear):
             with get_forward().scoped(sp_active=False):
                 hidden_states, _ = self.eh_proj(eh_input)
