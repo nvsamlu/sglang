@@ -32,6 +32,8 @@ import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional
 
+import os
+
 import torch
 
 from sglang.kernels.ops._cuda_arch_guard import SM100_SM103_CAPABILITIES
@@ -1347,6 +1349,9 @@ def build_window_slots(
     return torch.where(valid_rows.reshape(-1, 1), slots, 0)
 
 
+_VALID_ROWS_ONCE = os.environ.get("SGLANG_GLM_LOOP_VALID_ROWS_ONCE", "0") == "1"
+
+
 def valid_query_rows(forward_batch: ForwardBatch, num_rows: int) -> torch.Tensor:
     """Rows that hold a real query; graph and DP padding rows read slot 0.
 
@@ -1354,10 +1359,37 @@ def valid_query_rows(forward_batch: ForwardBatch, num_rows: int) -> torch.Tensor
     ``mem_cache/allocator/token.py``), so it is never a real token's slot and
     reading it cannot leak another request's keys.
     """
-    valid = local_query_rows(forward_batch, forward_batch.out_cache_loc).ne(0)
+    loc = forward_batch.out_cache_loc
+    # One mask per forward (SGLANG_GLM_LOOP_VALID_ROWS_ONCE=1): the DSA backend's metadata
+    # hooks put a fresh dict on the batch at the start of every forward (eager, and each
+    # warmup / capture pass of a graph runner), so a mask is reused only within the forward
+    # that computed it. Without a stamp (a runner that skips the hooks) every call computes.
+    memo = forward_batch.__dict__.get("_valid_rows_memo")
+    key = None
+    if memo is not None and loc is not None:
+        key = (
+            num_rows,
+            loc.data_ptr(),
+            loc.numel(),
+            torch.cuda.is_current_stream_capturing(),
+        )
+        hit = memo.get(key)
+        if hit is not None:
+            return hit
+    valid = local_query_rows(forward_batch, loc).ne(0)
     if valid.numel() < num_rows:
-        return torch.nn.functional.pad(valid, (0, num_rows - valid.numel()))
-    return valid[:num_rows]
+        valid = torch.nn.functional.pad(valid, (0, num_rows - valid.numel()))
+    else:
+        valid = valid[:num_rows]
+    if key is not None:
+        memo[key] = valid
+    return valid
+
+
+def stamp_valid_rows_memo(forward_batch: ForwardBatch) -> None:
+    """Start a forward's ``valid_query_rows`` memo (see there); opt-in by env."""
+    if _VALID_ROWS_ONCE:
+        forward_batch._valid_rows_memo = {}
 
 
 def local_query_rows(forward_batch: ForwardBatch, per_token: torch.Tensor):

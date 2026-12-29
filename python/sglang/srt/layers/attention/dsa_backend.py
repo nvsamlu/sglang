@@ -2092,6 +2092,7 @@ class DeepseekSparseAttnBackend(
         replay reads the live ``out_cache_loc`` buffer on GPU while eliminating
         redundant per-SWA-layer ``full_to_swa_index_mapping[loc]`` gathers.
         """
+        dsa_loop.stamp_valid_rows_memo(forward_batch)
         if not self._has_static_swa_window_pool():
             return
         if not torch.cuda.is_current_stream_capturing():
@@ -2215,6 +2216,7 @@ class DeepseekSparseAttnBackend(
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
+        dsa_loop.stamp_valid_rows_memo(forward_batch)
         batch_size = forward_batch.batch_size
         device = forward_batch.seq_lens.device
 
