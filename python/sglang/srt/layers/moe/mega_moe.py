@@ -1295,12 +1295,17 @@ def _fused_route_pre_dispatch(
     return True
 
 
+# MMA kinds whose MegaMoE kernel counts the EPLB load in-kernel. fp8xfp8 runs the
+# same SM100 fp8_fp4 kernel (MmaKind::MXFP8FP4) as fp8xfp4, with the same counter.
+_EPLB_KERNEL_STATS_MMA_TYPES = ("fp8xfp4", "fp8xfp8")
+
+
 def _local_eplb_load_row(moe: DeepseekV2MoE) -> Optional[torch.Tensor]:
     # MegaMoE adds the rows each local expert receives to this rank's slice of the
     # physical count row; the cross-rank sum at dump time gives the global counts.
     if (
         _device_sm == 90
-        or _mega_moe_mma_type(moe.experts) != "fp8xfp4"
+        or _mega_moe_mma_type(moe.experts) not in _EPLB_KERNEL_STATS_MMA_TYPES
         # Per-rank shared slots are physical experts EPLB does not know about.
         or moe.num_fused_shared_experts > 0
     ):
