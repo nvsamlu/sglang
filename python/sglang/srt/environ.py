@@ -1829,6 +1829,15 @@ class Envs:
     # it, a 300k-990k-token prefill commits its whole rest and blocks every small
     # request with a long cached prefix for its whole prefill (tens of seconds).
     SGLANG_PREFILL_SMALL_FIRST_OVERCOMMIT = EnvBool(False)
+    # A small request that admission refuses (no KV for it now, e.g. a long host
+    # prefix to load back next to a large prefill) no longer ends the scan: later
+    # small requests (shorter load-backs, device-resident prefixes) are still tried,
+    # up to 8 refusals per pass. The stock scan stops at the first refusal, so one
+    # unloadable small at the head of the queue held every queued request for a
+    # large prefill's whole duration (d14 replay: 15 s, ~50 requests).
+    SGLANG_PREFILL_SMALL_FIRST_PASS_REFUSED = EnvBool(False)
+    # Debug (bench only): log the first refused small request of each pass.
+    SGLANG_PREFILL_SMALL_FIRST_DEBUG = EnvBool(False)
     # Multi-node (MNNVL) TP groups, e.g. TP16 over 4 GB300 trays: the push-plane boundary
     # row cap (unset: the model's 64; 0 sends every boundary to FlashInfer's MNNVL
     # all-reduce + norm fusion) and the row count from which the push all-reduce runs

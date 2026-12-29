@@ -281,6 +281,7 @@ class SchedulerInternalStateController:
                     "prefill_small_first_cap_tokens",
                     "prefill_small_first_cap_hold_passes",
                     "prefill_small_first_overcommit",
+                    "prefill_small_first_pass_refused",
                 )
             },
             "dftd": _UpdateHandler(self._validate_dftd, self._apply_dftd),
@@ -296,6 +297,7 @@ class SchedulerInternalStateController:
             "SGLANG_PREFILL_SMALL_FIRST_CAP_HOLD_PASSES"
         ),
         "prefill_small_first_overcommit": "SGLANG_PREFILL_SMALL_FIRST_OVERCOMMIT",
+        "prefill_small_first_pass_refused": "SGLANG_PREFILL_SMALL_FIRST_PASS_REFUSED",
     }
 
     def _validate_prefill_share(self, key: str, value: Any) -> None:

@@ -419,6 +419,60 @@ class TestHeldRowAdmission(CustomTestCase):
                     self.assertEqual(s._small_first_refused, {"small"})
                     self.assertEqual(s._small_first_refused_owner, "chunk")
 
+    def test_small_first_passes_over_a_refused_small_request(self):
+        """SGLANG_PREFILL_SMALL_FIRST_PASS_REFUSED: a small request admission
+        refuses (its own load-back does not fit) no longer ends the scan; the
+        small requests behind it are still tried."""
+
+        def adder_refusing(verdict):
+            class _RefuseAdder(_Adder):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.rem_chunk_tokens = 16384
+
+                def add_chunked_req(
+                    self, req, chunk_tokens, truncation_align_size=None
+                ):
+                    self._admit(req)
+                    self.rem_chunk_tokens -= chunk_tokens
+                    return req
+
+                def add_one_req(self, req, has_chunked_req, truncation_align_size):
+                    if req.rid == "head":
+                        return PrefillOutcome(admitted=False, scan_verdict=verdict)
+                    self._admit(req)
+                    return PrefillOutcome(
+                        admitted=True, scan_verdict=AddReqResult.CONTINUE
+                    )
+
+                def batch_is_full_after_no_token(self, req):
+                    return True
+
+            return _RefuseAdder
+
+        for verdict in (AddReqResult.NO_TOKEN, AddReqResult.OTHER):
+            for pass_refused in (False, True):
+                with self.subTest(verdict=verdict.name, pass_refused=pass_refused):
+                    chunk = _Req(holds_row=True, rid="chunk", input_len=64)
+                    head = _Req(holds_row=False, rid="head", input_len=4)
+                    after = _Req(holds_row=False, rid="after", input_len=4)
+                    s = self._small_first_scheduler(
+                        chunk, [head, after], adder_refusing(verdict)
+                    )
+                    s.schedule_planner.share_chunk_tokens.return_value = (
+                        8192,
+                        lambda req, rem: True,
+                    )
+                    rids = self._build(
+                        s,
+                        SGLANG_PREFILL_SMALL_FIRST_TOKENS=8192,
+                        SGLANG_PREFILL_SMALL_FIRST_PASS_REFUSED=pass_refused,
+                    )
+                    self.assertEqual(
+                        rids, ["chunk", "after"] if pass_refused else ["chunk"]
+                    )
+                    self.assertEqual(s._small_first_refused, {"head"})
+
     def test_small_first_caps_a_large_request_starting_in_a_small_pass(self):
         """A large request starting its chunk in a pass that carries a small one
         takes at most the cap, and its chunk closes the pass."""

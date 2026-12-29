@@ -534,6 +534,9 @@ else:
 
 logger = logging.getLogger(__name__)
 
+# Small-first: refused small requests a pass passes over before its scan ends.
+_SMALL_FIRST_REFUSED_SKIPS = 8
+
 # Cap on rids printed per --log-schedule-decisions line.
 _MAX_LOGGED_RIDS = 16
 
@@ -5989,6 +5992,10 @@ class Scheduler(
             and envs.SGLANG_PREFILL_SMALL_FIRST_OVERCOMMIT.get()
         )
         carried_small = False
+        pass_refused = (
+            small_first > 0 and envs.SGLANG_PREFILL_SMALL_FIRST_PASS_REFUSED.get()
+        )
+        refused_skips = 0
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -6101,13 +6108,24 @@ class Scheduler(
                     elif capped_start and adder.new_chunked_req is req:
                         # Its capped first chunk closes the short pass.
                         break
-                elif (
-                    is_small
-                    and chunk_share_allows is not None
-                    and outcome.scan_verdict == AddReqResult.NO_TOKEN
+                elif is_small and outcome.scan_verdict in (
+                    AddReqResult.NO_TOKEN,
+                    AddReqResult.OTHER,
                 ):
-                    # The shared pass allowed it; memory refused it.
-                    self._small_first_refused.add(req.rid)
+                    if chunk_share_allows is not None:
+                        # The shared pass allowed it; admission refused it.
+                        self._small_first_refused.add(req.rid)
+                    if envs.SGLANG_PREFILL_SMALL_FIRST_DEBUG.get():
+                        self._small_first_debug(req, outcome, adder, refused_skips)
+                    if pass_refused and refused_skips < _SMALL_FIRST_REFUSED_SKIPS:
+                        # Try the small requests behind it: the refusal is about
+                        # this request's own KV (its load-back), not the pass.
+                        refused_skips += 1
+                        if outcome.scan_verdict == AddReqResult.NO_TOKEN:
+                            self.prefill_admission_no_token = True
+                        if bounded_active:
+                            self.schedule_planner.mark_admission_skipped(req)
+                        continue
 
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                     # A cache may free capacity even when this request
@@ -6122,6 +6140,32 @@ class Scheduler(
 
         self._abort_unschedulable_prefills(unschedulable)
         return carried_small
+
+    def _small_first_debug(self, req: Req, outcome, adder, skips: int) -> None:
+        """SGLANG_PREFILL_SMALL_FIRST_DEBUG (bench only): one line per refused small."""
+        budget = adder.memory_budget
+        try:
+            avail = int(budget._available_and_evictable())
+        except Exception:  # noqa: BLE001
+            avail = -1
+        logger.info(
+            "small-first refused: rid=%s verdict=%s admitted=%s skips=%d prefix=%d "
+            "host_hit=%d fill=%d total_offset=%d chunk_rest=%d current_offset=%d "
+            "avail_evictable=%d chunked=%s budget=%s",
+            req.rid[-8:],
+            outcome.scan_verdict.name,
+            outcome.admitted,
+            skips,
+            req.prefix_len,
+            req.host_hit_length,
+            len(req.full_untruncated_fill_ids),
+            getattr(budget, "total_offset", -1),
+            getattr(budget, "chunk_rest_tokens", -1),
+            getattr(budget, "current_offset", -1),
+            avail,
+            self.chunked_req.rid[-8:] if self.chunked_req is not None else None,
+            type(budget).__name__,
+        )
 
     def _small_first_allows(self, small_first: int) -> Callable[[Req, int], bool]:
         """Admission filter of a capped pass with no shared room reserved: only
