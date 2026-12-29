@@ -78,7 +78,10 @@ class DftdPlane:
         self._mod = _module(self.world_size)
         self._logged = set()
 
-    def ag(self, local: torch.Tensor) -> Optional[torch.Tensor]:
+    def ag(self, local: torch.Tensor, min_rows: int = 0) -> Optional[torch.Tensor]:
+        """[R, H] -> [W * R, H] rank-major; with min_rows > W * R the returned buffer has
+        min_rows rows, the rows past W * R uninitialized (a consumer whose rows are
+        independent, e.g. a GEMM, may run on them and drop their results)."""
         rows, width = local.shape
         if (
             local.dtype != torch.bfloat16
@@ -89,12 +92,11 @@ class DftdPlane:
         local = local.contiguous()
         if local.data_ptr() % 16:
             local = local.clone()
-        out = torch.empty(
-            (self.world_size * rows, width), dtype=local.dtype, device=local.device
-        )
+        wr = self.world_size * rows
+        out = torch.empty((max(wr, min_rows), width), dtype=local.dtype, device=local.device)
         self._mod.ag(
             self.peers, self.counter, self.mc, self.slot_bytes, self.rank,
-            self.num_blocks, local, out,
+            self.num_blocks, local, out[:wr] if out.shape[0] != wr else out,
         )
         return out
 

@@ -83,11 +83,17 @@ def eh_col_forward(
         return None
     if not _rows_if_equal_padded(rows, world, forward_batch):
         return None
-    gathered = plane.ag(eh_input)
+    # cuBLAS runs M = 4 (DEP4, one row per rank) ~1.7x slower than M = 8 at this shape
+    # (dftd-ut4: 19.5 vs 13.9 us for the whole EHCOL), so the GEMM runs on >= 8 rows;
+    # the rows past W * R are scratch whose results are dropped.
+    wr = world * rows
+    gathered = plane.ag(eh_input, min_rows=8)
     if gathered is None:  # cannot happen after the fit checks (same shapes on every rank)
         raise RuntimeError("dftd EHCOL: plane all-gather refused a fitting block")
     r = plane.rank
     parts = torch.nn.functional.linear(gathered, weight[r * shard : (r + 1) * shard])
+    if parts.shape[0] != wr:
+        parts = parts[:wr]
     out = plane.a2a_bf16(parts, local_rows=rows)
     if out is None:
         raise RuntimeError("dftd EHCOL: plane all-to-all refused a fitting block")
