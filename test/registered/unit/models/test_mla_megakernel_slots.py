@@ -168,7 +168,10 @@ def _absorb_module(*, q_lora_rank=4, kv_lora_rank=3, rope=2):
         layer_id=0,
         fuse_bmm_without_q_lora=False,
         _fuse_rope_for_trtllm_mla=lambda forward_batch: False,
-        _qk_a_norm=lambda q, k: (q + 1, k + 1),  # the stock q_a / kv_a norms above
+        # the stock q_a / kv_a norms above; the q_b norm fold (SGLANG_GLM_LOOP_QB_NORM_FOLD) is never
+        # chosen here (eager, no capture): its config is None, as forward_mla._qb_norm_fold_config returns
+        _qk_a_norm=lambda q, k, fold_config=None: (q + 1, k + 1),
+        _qb_norm_fold_config=lambda q, k_nope, forward_batch, cp_overlap: None,
     )
 
 
