@@ -2823,8 +2823,10 @@ def _dftd_hidden_gather(group, local: torch.Tensor) -> torch.Tensor:
         # guarded inside: kernel when it fits, else NCCL all_gather(dim=-1); both give
         # [1, world * rows * H] rank-major
         return mm(flat).view(world * rows, width)
+    from sglang.srt.distributed.device_communicators.dftd_a2a import push_slot_rows
+
     gather = vocab_gather_for(
-        group, local_width=width, dtype=local.dtype, slot_rows=0
+        group, local_width=width, dtype=local.dtype, slot_rows=push_slot_rows()
     )
     return gather.gather_stacked(local)
 
@@ -2878,7 +2880,14 @@ def prebuild_dftd_gathers(model: nn.Module, *, dtype: torch.dtype) -> int:
             and not module.use_attn_tp_group
         ):
             group = get_parallel().tp_group
-            vocab_gather_for(group, local_width=width, dtype=dtype, slot_rows=0)
+            from sglang.srt.distributed.device_communicators.dftd_a2a import (
+                push_slot_rows,
+            )
+
+            # keyed as _dftd_hidden_gather keys it
+            vocab_gather_for(
+                group, local_width=width, dtype=dtype, slot_rows=push_slot_rows()
+            )
             built += 1
             if _dftd_prebuild_mmag(group, width, dtype):
                 built += 1

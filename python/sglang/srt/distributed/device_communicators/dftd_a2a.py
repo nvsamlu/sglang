@@ -9,7 +9,9 @@ the group sees the same shapes, so every rank takes the same branch.
 
 from __future__ import annotations
 
+import functools
 import logging
+import os
 from typing import Optional
 
 import torch
@@ -40,6 +42,38 @@ def _jit_module(world_size: int):
     return mod
 
 
+@functools.cache
+def push_slot_rows() -> int:
+    """Rows per rank the dftd LM-head push exchanges (the hidden gather and the logits
+    A2A) size their push slot for; larger row counts take NCCL.
+
+    ``SGLANG_DFTD_PUSH_SLOT_ROWS``: -1 (default) the per-rank decode batch cap (the
+    decode CUDA-graph max batch, capped by the request cap over the attention-DP
+    ranks), which covers every draft step's rows (verify's rows are batch x draft
+    tokens: they push up to a batch of cap / draft tokens); N >= 0 sizes for N rows
+    (0: the group's custom all-reduce slot only). The group's workspace holds
+    2 x world slots of the largest request, so the push plane costs about
+    4 x rows x vocab bytes per rank at any width (32 rows at vocab 154880: 19.8 MB).
+    Same values on every rank (server args), read once before the workspaces are
+    finalized; the exchanged data is the same on either transport."""
+    rows = int(os.environ.get("SGLANG_DFTD_PUSH_SLOT_ROWS", "-1"))
+    if rows >= 0:
+        return rows
+    try:
+        from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
+
+        cg = get_exec().graph.cuda_graph_config
+        rows = int((cg.decode.max_bs if cg is not None else 0) or 0)
+        cap = get_schedule().max_running_requests
+        dp = int(get_parallel().attn_dp_size or 1)
+        if cap:
+            per_rank = -(-int(cap) // dp)
+            rows = min(rows, per_rank) if rows else per_rank
+        return max(rows, 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def _push_gather(group, shard_width: int):
     """The NVLink vocab gather of the group (shares the group's push plane)."""
     from sglang.srt.distributed.device_communicators.vocab_exchange import (
@@ -50,7 +84,10 @@ def _push_gather(group, shard_width: int):
     )
 
     gather = vocab_gather_for(
-        group, local_width=shard_width, dtype=torch.bfloat16, slot_rows=0
+        group,
+        local_width=shard_width,
+        dtype=torch.bfloat16,
+        slot_rows=push_slot_rows(),
     )
     return gather if isinstance(gather, NVLinkVocabGather) else None
 
