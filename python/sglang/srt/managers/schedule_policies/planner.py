@@ -529,9 +529,7 @@ class SchedulePlanner:
         if not self.ranker.ranks_by_prefill_work or budget < 2 * page_size:
             return budget
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
-        chunked_rank = self.ranker.prefill_rank(
-            chunked_req, remaining, processed_tokens
-        )
+        chunked_rank = self._chunk_rank(chunked_req, remaining, processed_tokens)
         reserved = 0
         for req in waiting_queue:
             work = prefill_work(self.tree_cache, req)
@@ -552,6 +550,15 @@ class SchedulePlanner:
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
 
+    def _chunk_rank(self, chunked_req: Req, remaining: int, processed_tokens: int):
+        """The resumed chunked request's admission rank: it has started, so the
+        small-first starvation guard never lifts it."""
+        if isinstance(self.ranker, ShortestPrefillFirstRanker):
+            return self.ranker.prefill_rank(
+                chunked_req, remaining, processed_tokens, in_progress=True
+            )
+        return self.ranker.prefill_rank(chunked_req, remaining, processed_tokens)
+
     def share_chunk_tokens(
         self,
         chunked_req: Req,
@@ -562,6 +569,7 @@ class SchedulePlanner:
         processed_tokens: int,
         small_tokens: int,
         floor_tokens: int,
+        excluded: Optional[Set[str]] = None,
     ) -> tuple[int, Optional[Callable[[Req, int], bool]]]:
         """Size-class prefill chunk sharing (SGLANG_PREFILL_SHARE_SMALL_TOKENS).
 
@@ -576,7 +584,10 @@ class SchedulePlanner:
         `next_chunk_tokens`), and its whole prefill fits. Requests are taken in queue
         order, passing over the others; the chunk keeps at least ``floor_tokens``.
         Inputs are the queue order and uncached prefill sizes only, the same on every
-        rank of the attention group."""
+        rank of the attention group. ``excluded`` holds the rids admission refused for
+        memory while this chunked request runs (small-first): no room is reserved for
+        them, so the chunk is not cut for requests that cannot join it; they may
+        still join room the pass has left."""
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         if remaining <= budget:
             # Its last chunk: the rest of the pass admits in queue order as usual.
@@ -612,12 +623,13 @@ class SchedulePlanner:
                 self._match_for_ranking(r)
         ranked = self.ranker.ranks_by_prefill_work
         chunked_rank = (
-            self.ranker.prefill_rank(chunked_req, remaining, processed_tokens)
+            self._chunk_rank(chunked_req, remaining, processed_tokens)
             if ranked
             else None
         )
         sign = self._priority_fcfs.priority_sign
         chunked_tier = chunked_req.priority * sign if sign is not None else 0
+        excluded = excluded or ()
 
         def eligible(req: Req, work: int) -> bool:
             if work >= remaining:
@@ -641,7 +653,7 @@ class SchedulePlanner:
         reserved = 0
         for req in candidates:
             work = prefill_work(self.tree_cache, req)
-            if not eligible(req, work):
+            if req.rid in excluded or not eligible(req, work):
                 continue
             c = charge(req, work)
             if reserved + c <= room:
@@ -655,3 +667,10 @@ class SchedulePlanner:
 
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size, allows
+
+    def cap_chunk_tokens(self, chunk_tokens: int, cap_tokens: int, page_size: int) -> int:
+        """Small-first chunk cap: a large request's chunk in a pass that carries small
+        requests takes at most ``cap_tokens`` (page-aligned, at least one page)."""
+        if cap_tokens <= 0 or chunk_tokens <= cap_tokens:
+            return chunk_tokens
+        return max(page_size, cap_tokens // page_size * page_size)

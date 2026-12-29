@@ -115,6 +115,9 @@ class PrefillCost(msgspec.Struct, frozen=True, kw_only=True):
     step: KVDemand
     committed: KVDemand
     required: KVDemand
+    # The part of ``committed`` a chunked continuation charges for its unwritten
+    # rest; `PrefillBudget.without_chunk_rest` admits around it.
+    chunk_rest_tokens: int = 0
 
 
 def retained_window_tokens(

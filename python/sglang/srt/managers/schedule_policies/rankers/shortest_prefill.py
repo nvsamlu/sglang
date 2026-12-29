@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, List, Optional, Set
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_policies.rankers.base import (
     BaseRanker,
     QueueMatch,
@@ -40,13 +41,39 @@ class ShortestPrefillFirstRanker(BaseRanker):
     def _leader_key(self, r: Req) -> tuple[int, float]:
         return self._priority_tier(r), prefill_work(self.tree_cache, r)
 
+    def size_class(
+        self, r: Req, work: int, processed_tokens: int, *, in_progress: bool = False
+    ) -> int:
+        """Small-first class (SGLANG_PREFILL_SMALL_FIRST_TOKENS; 0 for every request
+        when off): 0 a large request past the starvation guard, 1 the small class
+        (at most N uncached tokens), 2 other large requests. ``in_progress``: the
+        resumed chunked request, which has started and is never guard-aged."""
+        small = envs.SGLANG_PREFILL_SMALL_FIRST_TOKENS.get()
+        if small <= 0:
+            return 0
+        if work <= small:
+            return 1
+        guard = envs.SGLANG_PREFILL_SMALL_FIRST_GUARD_TOKENS.get()
+        if (
+            not in_progress
+            and guard > 0
+            and processed_tokens - r.arrival_processed_tokens >= guard
+        ):
+            return 0
+        return 2
+
     def prefill_rank(
-        self, r: Req, work: int, processed_tokens: int
-    ) -> tuple[int, float]:
+        self, r: Req, work: int, processed_tokens: int, *, in_progress: bool = False
+    ) -> tuple[int, int, float]:
         # Aging lowers the rank by the prefill work done while the request
         # waited, bounding its wait to about work / factor processed tokens.
+        # Under small-first it orders requests within their size class only.
         waited_tokens = max(0, processed_tokens - r.arrival_processed_tokens)
-        return self._priority_tier(r), work - self.aging_factor * waited_tokens
+        return (
+            self._priority_tier(r),
+            self.size_class(r, work, processed_tokens, in_progress=in_progress),
+            work - self.aging_factor * waited_tokens,
+        )
 
     def sort(
         self,
@@ -57,12 +84,13 @@ class ShortestPrefillFirstRanker(BaseRanker):
         running_reqs: Optional[List[Req]] = None,
     ) -> None:
         def key(r: Req):
-            tier, rank = self.prefill_rank(
+            tier, size_class, rank = self.prefill_rank(
                 r, prefill_work(self.tree_cache, r), processed_tokens
             )
             return (
                 tier,
                 r.rid in temporary_deprioritized,
+                size_class,
                 rank,
                 r.time_stats.wait_queue_entry_time,
             )

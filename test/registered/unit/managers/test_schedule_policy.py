@@ -470,6 +470,173 @@ class TestSizeClassChunkShare(_ServerArgsTestCase):
             )
 
 
+class TestSmallFirst(_ServerArgsTestCase):
+    """SGLANG_PREFILL_SMALL_FIRST_*: the small class ranks ahead of larger requests
+    (aging orders within a class), a starvation guard lifts a long-waiting large
+    request first, the resumed chunk is never guard-aged, refused requests get no
+    shared room, and the chunk cap is page-aligned."""
+
+    PAGE = 256
+
+    def make_req(self, rid, uncached, *, cached=0, arrived=0, arrival_processed=0):
+        req = _make_req(rid, "", list(range(uncached + cached)))
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.num_matched_prefix_tokens = cached
+        req.prefix_len = cached
+        req.time_stats.wait_queue_entry_time = arrived
+        req.arrival_processed_tokens = arrival_processed
+        return req
+
+    def order(self, planner, queue, processed):
+        planner.ranker.sort(queue, set(), processed_tokens=processed)
+        return [r.rid for r in queue]
+
+    def test_off_is_the_stock_order(self):
+        planner = _make_planner(
+            "shortest-prefill-first", shortest_prefill_aging_factor=0.5
+        )
+        old_long = self.make_req("old_long", 20000)
+        fresh_small = self.make_req("fresh_small", 100, arrival_processed=100000)
+        with envs.SGLANG_PREFILL_SMALL_FIRST_TOKENS.override(0):
+            # rank = work - 0.5 * waited: the aged long request goes first.
+            self.assertEqual(
+                self.order(planner, [fresh_small, old_long], 100000),
+                ["old_long", "fresh_small"],
+            )
+            self.assertEqual(planner.ranker.size_class(old_long, 20000, 100000), 0)
+
+    def test_small_class_ranks_ahead_of_aged_large_requests(self):
+        planner = _make_planner(
+            "shortest-prefill-first", shortest_prefill_aging_factor=0.5
+        )
+        old_long = self.make_req("old_long", 20000)
+        old_mid = self.make_req("old_mid", 9000, arrived=1)
+        fresh_small = self.make_req("fresh_small", 8000, arrival_processed=100000)
+        fresh_tiny = self.make_req("fresh_tiny", 100, arrival_processed=100000)
+        with (
+            envs.SGLANG_PREFILL_SMALL_FIRST_TOKENS.override(8192),
+            envs.SGLANG_PREFILL_SMALL_FIRST_GUARD_TOKENS.override(0),
+        ):
+            self.assertEqual(
+                self.order(
+                    planner, [old_long, old_mid, fresh_small, fresh_tiny], 100000
+                ),
+                # smalls by size; larger ones by aged rank (9000 - 50000 first)
+                ["fresh_tiny", "fresh_small", "old_mid", "old_long"],
+            )
+
+    def test_the_guard_lifts_a_long_waiting_large_request(self):
+        planner = _make_planner(
+            "shortest-prefill-first", shortest_prefill_aging_factor=0.5
+        )
+        starved = self.make_req("starved", 500000)
+        small = self.make_req("small", 100, arrival_processed=1000000)
+        with (
+            envs.SGLANG_PREFILL_SMALL_FIRST_TOKENS.override(8192),
+            envs.SGLANG_PREFILL_SMALL_FIRST_GUARD_TOKENS.override(1500000),
+        ):
+            self.assertEqual(
+                self.order(planner, [small, starved], 1499999), ["small", "starved"]
+            )
+            self.assertEqual(
+                self.order(planner, [small, starved], 1500000), ["starved", "small"]
+            )
+            # The resumed chunk has started: never guard-aged.
+            self.assertEqual(
+                planner.ranker.size_class(
+                    starved, 400000, 2000000, in_progress=True
+                ),
+                2,
+            )
+
+    def test_a_small_request_is_ranked_ahead_of_the_aged_chunk(self):
+        planner = _make_planner(
+            "shortest-prefill-first", shortest_prefill_aging_factor=0.5
+        )
+        cont = self.make_req("continuation", 40000)
+        fresh = self.make_req("fresh", 1000, arrival_processed=2000000)
+        with envs.SGLANG_PREFILL_SMALL_FIRST_TOKENS.override(8192):
+            # The policy's own cap now reserves for it (off: 4096, see
+            # TestSizeClassChunkShare), even with the chunk past the guard.
+            self.assertEqual(
+                planner.next_chunk_tokens(
+                    cont, [fresh], 4096, self.PAGE, processed_tokens=2000000
+                ),
+                4096 - 1024,
+            )
+
+    def test_refused_requests_get_no_shared_room(self):
+        planner = _make_planner("shortest-prefill-first")
+        cont = self.make_req("continuation", 40000)
+        a = self.make_req("a", 1000)
+        b = self.make_req("b", 500)
+        kw = dict(processed_tokens=0, small_tokens=8192, floor_tokens=2048)
+        tokens, allows = planner.share_chunk_tokens(
+            cont, [a, b], 4096, self.PAGE, **kw
+        )
+        self.assertEqual(tokens, 4096 - 1024 - 512)
+        tokens, allows = planner.share_chunk_tokens(
+            cont, [a, b], 4096, self.PAGE, excluded={"a"}, **kw
+        )
+        self.assertEqual(tokens, 4096 - 512)
+        # No room is cut for it, but it may join room the pass has left.
+        self.assertTrue(allows(a, 1024))
+        self.assertTrue(allows(b, 512))
+        self.assertEqual(
+            planner.share_chunk_tokens(
+                cont, [a, b], 4096, self.PAGE, excluded={"a", "b"}, **kw
+            ),
+            (4096, None),
+        )
+
+    def test_chunk_cap(self):
+        planner = _make_planner("shortest-prefill-first")
+        self.assertEqual(planner.cap_chunk_tokens(16384, 0, self.PAGE), 16384)
+        self.assertEqual(planner.cap_chunk_tokens(4096, 8192, self.PAGE), 4096)
+        self.assertEqual(planner.cap_chunk_tokens(16384, 8192, self.PAGE), 8192)
+        self.assertEqual(planner.cap_chunk_tokens(16384, 8000, self.PAGE), 7936)
+        self.assertEqual(planner.cap_chunk_tokens(16384, 100, self.PAGE), self.PAGE)
+
+
+class TestChunkRestOvercommit(CustomTestCase):
+    """`PrefillBudget.without_chunk_rest`: admissions inside are priced without the
+    resumed chunk's committed rest; what they reserve stays charged."""
+
+    def budget(self):
+        from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+
+        b = PrefillBudget.__new__(PrefillBudget)
+        b.page_size = 64
+        b.total_offset = 0
+        b.current_offset = 0
+        b.pending_state_slots = 0
+        b.chunk_rest_tokens = 0
+        return b
+
+    def test_rest_is_lifted_inside_and_restored(self):
+        b = self.budget()
+        b.reserve(
+            4096,
+            0,
+            is_chunked_continuation=True,
+            unfinished_input_len=100000,
+            commit_unfinished=True,
+        )
+        rest = -(-100000 // 64) * 64
+        self.assertEqual(b.chunk_rest_tokens, rest)
+        total = b.total_offset
+        with b.without_chunk_rest():
+            self.assertEqual(b.total_offset, total - rest)
+            b.reserve(1024, 1)  # a small request admitted inside
+        self.assertEqual(b.total_offset, total + 1024 + 64 + 1)
+        self.assertEqual(b.chunk_rest_tokens, rest)
+
+    def test_a_new_request_commits_no_chunk_rest(self):
+        b = self.budget()
+        b.reserve(4096, 0, unfinished_input_len=100000, commit_unfinished=True)
+        self.assertEqual(b.chunk_rest_tokens, 0)
+
+
 class TestForcedChunkSkip(_ServerArgsTestCase):
     def skips(self, planner, passes):
         chunked = _make_req("chunked", "", list(range(64)))

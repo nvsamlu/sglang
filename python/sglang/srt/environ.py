@@ -1805,6 +1805,30 @@ class Envs:
     # {"prefill_share_small_tokens": N, "prefill_share_floor_tokens": F} on an idle server.
     SGLANG_PREFILL_SHARE_SMALL_TOKENS = EnvInt(0)
     SGLANG_PREFILL_SHARE_FLOOR_TOKENS = EnvInt(8192)
+    # Small-first prefill (shortest-prefill-first only; length-blind: uncached prefill
+    # sizes, queue state and processed-token ages only). 0: off. N > 0: a waiting
+    # request with at most N uncached tokens (the small class) ranks ahead of every
+    # larger one; aging orders within a class, so an aged large prompt no longer
+    # out-ranks fresh small ones. Implies chunk sharing at N (SHARE_FLOOR keeps the
+    # chunk's floor). Runtime switch: /set_internal_state {"prefill_small_first_tokens"}.
+    SGLANG_PREFILL_SMALL_FIRST_TOKENS = EnvInt(0)
+    # Starvation guard: a large request that has waited this many processed prefill
+    # tokens (all ranks count the same passes) ranks ahead of the small class.
+    # ~40 s at a CP4 prefill's ~36k tok/s. 0: no guard (aging only).
+    SGLANG_PREFILL_SMALL_FIRST_GUARD_TOKENS = EnvInt(1500000)
+    # While a pass carries small requests, a large request's chunk in it takes at most
+    # this many tokens, so the pass (and the small requests' TTFT) is short. 0: no cap.
+    SGLANG_PREFILL_SMALL_FIRST_CAP_TOKENS = EnvInt(0)
+    # Keep the cap for this many passes after a pass that carried small requests (a
+    # request arriving while one pass runs joins the pass after the next one).
+    SGLANG_PREFILL_SMALL_FIRST_CAP_HOLD_PASSES = EnvInt(0)
+    # Small requests admit during a large request's chunked prefill against a KV budget
+    # without that request's not-yet-written rest (their KV is held for one pass plus
+    # the transfer, then cached and evictable). The chunk's next part still needs room
+    # at once; when it has none the pass closes and the small requests drain. Without
+    # it, a 300k-990k-token prefill commits its whole rest and blocks every small
+    # request with a long cached prefix for its whole prefill (tens of seconds).
+    SGLANG_PREFILL_SMALL_FIRST_OVERCOMMIT = EnvBool(False)
     # Multi-node (MNNVL) TP groups, e.g. TP16 over 4 GB300 trays: the push-plane boundary
     # row cap (unset: the model's 64; 0 sends every boundary to FlashInfer's MNNVL
     # all-reduce + norm fusion) and the row count from which the push all-reduce runs

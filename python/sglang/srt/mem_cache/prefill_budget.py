@@ -240,6 +240,22 @@ class PrefillBudget:
         self.total_offset = num_mixed_decode_tokens
         self.current_offset = num_mixed_decode_tokens
         self.swa_offset = 0
+        # The part of `total_offset` a resumed chunked request committed for its
+        # rest (later passes write it); `without_chunk_rest` admits around it.
+        self.chunk_rest_tokens = 0
+
+    @contextmanager
+    def without_chunk_rest(self):
+        """Price the admissions inside against a total without the resumed chunked
+        request's unwritten rest (small-first overcommit). What they reserve stays
+        charged; the rest is charged again on exit. Immediate (`current_offset`)
+        checks are unchanged, so what they write now must still fit."""
+        rest = self.chunk_rest_tokens
+        self.total_offset -= rest
+        try:
+            yield
+        finally:
+            self.total_offset += rest
 
         self._pricing_match: Optional[MatchScope] = None
         self._total_window: Optional[str] = None
@@ -500,11 +516,13 @@ class PrefillBudget:
         )
         step = KVDemand(storage + overhead, _NO_WINDOWS, write.state_slots)
         future = write.max_new_tokens
+        rest = 0
         if write.commit_unfinished:
-            future += (
+            rest = (
                 self.ceil_paged_tokens(write.unfinished_input_len)
                 + write.deferred_max_new_tokens
             )
+            future += rest
         committed = (
             KVDemand(step.full_tokens + future, _NO_WINDOWS, write.state_slots)
             if future
@@ -517,7 +535,12 @@ class PrefillBudget:
                 _NO_WINDOWS,
                 write.state_slots,
             )
-        return PrefillCost(step=step, committed=committed, required=required)
+        return PrefillCost(
+            step=step,
+            committed=committed,
+            required=required,
+            chunk_rest_tokens=rest if write.is_chunked_continuation else 0,
+        )
 
     def can_allocate_prefill(self, cost: PrefillCost) -> bool:
         demand = cost.required
@@ -555,6 +578,7 @@ class PrefillBudget:
         self.current_offset += cost.step.full_tokens
         self.pending_state_slots += cost.step.state_slots
         self.pending_request_rows += cost.step.request_rows
+        self.chunk_rest_tokens += cost.chunk_rest_tokens
 
     def block_release_pending(self) -> bool:
         """Whether a forward or cache transfer could release rows before a retry."""
@@ -833,6 +857,7 @@ class SWAPrefillBudget(PrefillBudget):
                 full.committed, window + rest, rest if self.all_swa else 0
             ),
             required=with_window(full.required, check),
+            chunk_rest_tokens=full.chunk_rest_tokens,
         )
 
     def can_allocate_prefill(self, cost: PrefillCost) -> bool:
@@ -1560,7 +1585,15 @@ class ChainPrefillBudget(PrefillBudget):
                 cached_tokens=write.cached_tokens,
                 credited_window_tokens=write.credited_window_tokens,
             )
-        return PrefillCost(step=step, committed=committed, required=required)
+        chunk_rest = 0
+        if write.is_chunked_continuation and write.unfinished_input_len > 0:
+            chunk_rest = max(0, committed.full_tokens - step.full_tokens)
+        return PrefillCost(
+            step=step,
+            committed=committed,
+            required=required,
+            chunk_rest_tokens=chunk_rest,
+        )
 
     def can_allocate_prefill(self, cost: PrefillCost) -> bool:
         return self._admits(cost.required)

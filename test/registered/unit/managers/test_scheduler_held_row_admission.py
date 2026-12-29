@@ -284,6 +284,177 @@ class TestHeldRowAdmission(CustomTestCase):
                     # Stock scan: queue order, nothing passed over.
                     self.assertEqual(built.exception.args[0][:2], ["chunk", "big"])
 
+    def _small_first_scheduler(self, chunk, waiting, adder_class):
+        s = self._scheduler(
+            running=[], final_chunk=chunk, waiting=waiting, adder_class=adder_class
+        )
+        s._small_first_refused = set()
+        s._small_first_refused_owner = None
+        s._small_first_cap_hold = 0
+        return s
+
+    def _build(self, s, **envs_):
+        from contextlib import ExitStack
+
+        from sglang.srt.environ import envs
+
+        def capture(can_run_list, *_args, **_kwargs):
+            raise _BatchBuilt([r.rid for r in can_run_list])
+
+        with ExitStack() as stack:
+            for name, value in envs_.items():
+                stack.enter_context(getattr(envs, name).override(value))
+            stack.enter_context(
+                get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS)
+            )
+            stack.enter_context(
+                patch.object(ScheduleBatch, "init_new", side_effect=capture)
+            )
+            stack.enter_context(patch("sglang.srt.managers.scheduler.set_time_batch"))
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+        return built.exception.args[0]
+
+    def test_small_first_caps_the_shared_chunk_and_sets_the_hold(self):
+        """SGLANG_PREFILL_SMALL_FIRST_CAP_TOKENS: a resumed chunk sharing its pass
+        with small requests takes at most the cap; the pass sets the cap's hold."""
+        seen = {}
+
+        class _CapAdder(_Adder):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.rem_chunk_tokens = 16384
+
+            def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
+                seen["chunk_tokens"] = chunk_tokens
+                self._admit(req)
+                self.rem_chunk_tokens -= chunk_tokens
+                return req  # unfinished
+
+        for cap in (0, 4096):
+            with self.subTest(cap=cap):
+                chunk = _Req(holds_row=True, rid="chunk", input_len=64)
+                small = _Req(holds_row=False, rid="small", input_len=4)
+                s = self._small_first_scheduler(chunk, [small], _CapAdder)
+                s.schedule_planner.share_chunk_tokens.return_value = (
+                    14336,
+                    lambda req, rem: rem >= 4,
+                )
+                s.schedule_planner.cap_chunk_tokens = lambda t, c, p: min(t, c)
+                rids = self._build(
+                    s,
+                    SGLANG_PREFILL_SMALL_FIRST_TOKENS=8192,
+                    SGLANG_PREFILL_SMALL_FIRST_CAP_TOKENS=cap,
+                    SGLANG_PREFILL_SMALL_FIRST_CAP_HOLD_PASSES=2,
+                )
+                self.assertEqual(rids, ["chunk", "small"])
+                self.assertEqual(seen["chunk_tokens"], 4096 if cap else 14336)
+                kwargs = s.schedule_planner.share_chunk_tokens.call_args.kwargs
+                self.assertEqual(kwargs["small_tokens"], 8192)
+                self.assertEqual(kwargs["excluded"], set())
+                self.assertEqual(s._small_first_cap_hold, 2)
+
+    def test_small_first_overcommit_admits_small_requests_without_the_rest(self):
+        """SGLANG_PREFILL_SMALL_FIRST_OVERCOMMIT: a small request is priced inside
+        `without_chunk_rest`; without it memory refuses it and the scheduler
+        remembers the refusal for the rest of this chunked request."""
+        from contextlib import contextmanager
+
+        class _Budget:
+            has_state_slots = False
+            lifted = False
+
+            @contextmanager
+            def without_chunk_rest(self):
+                self.lifted = True
+                try:
+                    yield
+                finally:
+                    self.lifted = False
+
+        class _MemAdder(_Adder):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.memory_budget = _Budget()
+                self.rem_chunk_tokens = 16384
+
+            def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
+                self._admit(req)
+                self.rem_chunk_tokens -= chunk_tokens
+                return req  # unfinished: its rest is committed
+
+            def add_one_req(self, req, has_chunked_req, truncation_align_size):
+                if not self.memory_budget.lifted:
+                    return PrefillOutcome(
+                        admitted=False, scan_verdict=AddReqResult.NO_TOKEN
+                    )
+                self._admit(req)
+                return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
+
+            def batch_is_full_after_no_token(self, req):
+                return False
+
+        for overcommit in (False, True):
+            with self.subTest(overcommit=overcommit):
+                chunk = _Req(holds_row=True, rid="chunk", input_len=64)
+                small = _Req(holds_row=False, rid="small", input_len=4)
+                s = self._small_first_scheduler(chunk, [small], _MemAdder)
+                s.schedule_planner.share_chunk_tokens.return_value = (
+                    8192,
+                    lambda req, rem: True,
+                )
+                rids = self._build(
+                    s,
+                    SGLANG_PREFILL_SMALL_FIRST_TOKENS=8192,
+                    SGLANG_PREFILL_SMALL_FIRST_OVERCOMMIT=overcommit,
+                )
+                if overcommit:
+                    self.assertEqual(rids, ["chunk", "small"])
+                    self.assertEqual(s._small_first_refused, set())
+                else:
+                    self.assertEqual(rids, ["chunk"])
+                    self.assertEqual(s._small_first_refused, {"small"})
+                    self.assertEqual(s._small_first_refused_owner, "chunk")
+
+    def test_small_first_caps_a_large_request_starting_in_a_small_pass(self):
+        """A large request starting its chunk in a pass that carries a small one
+        takes at most the cap, and its chunk closes the pass."""
+        seen = {}
+
+        class _StartAdder(_Adder):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.rem_chunk_tokens = 16384
+
+            def add_one_req(self, req, has_chunked_req, truncation_align_size):
+                self._admit(req)
+                if req.rid == "big":
+                    seen["limit"] = self.rem_chunk_tokens
+                    self.new_chunked_req = req
+                    self.rem_chunk_tokens = 0  # the chunk takes its whole limit
+                else:
+                    self.rem_chunk_tokens -= len(req.origin_input_ids)
+                return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
+
+        # The final chunk finishes in this pass, so a new chunk may start.
+        chunk = _Req(holds_row=True, rid="chunk", input_len=64)
+        small = _Req(holds_row=False, rid="small", input_len=4)
+        big = _Req(holds_row=False, rid="big", input_len=50000)
+        after = _Req(holds_row=False, rid="after", input_len=4)
+        s = self._small_first_scheduler(chunk, [small, big, after], _StartAdder)
+        s.schedule_planner.cap_chunk_tokens = lambda t, c, p: min(t, c)
+        rids = self._build(
+            s,
+            SGLANG_PREFILL_SMALL_FIRST_TOKENS=8192,
+            SGLANG_PREFILL_SMALL_FIRST_CAP_TOKENS=4096,
+        )
+        self.assertEqual(rids, ["chunk", "small", "big"])
+        self.assertEqual(seen["limit"], 4096)
+        self.assertEqual(list(s.waiting_queue), [after])
+
 
 if __name__ == "__main__":
     unittest.main()

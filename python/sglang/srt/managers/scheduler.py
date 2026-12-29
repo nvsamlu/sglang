@@ -672,6 +672,13 @@ class Scheduler(
         self.watchdog_heartbeats: int = 0
         # Prefill tokens processed so far; used as the aging axis for the HRRN scheduling policy. Reqs snapshot this at waiting_queue entry.
         self.processed_tokens_counter: int = 0
+        # Small-first prefill (SGLANG_PREFILL_SMALL_FIRST_*): the rids admission
+        # refused for memory while the chunked request `_small_first_refused_owner`
+        # runs (no share is reserved for them again), and the passes the chunk cap
+        # still holds after a pass that carried small requests.
+        self._small_first_refused: set = set()
+        self._small_first_refused_owner: Optional[str] = None
+        self._small_first_cap_hold: int = 0
         self.cur_batch_for_debug: Optional[ScheduleBatch] = None
         self.init_soft_watchdog()
 
@@ -5699,11 +5706,21 @@ class Scheduler(
         # Size-class chunk sharing (SGLANG_PREFILL_SHARE_SMALL_TOKENS): the waiting
         # requests that may join this pass ahead of the chunk's next part.
         share_allows = None
+        # Small-first prefill (SGLANG_PREFILL_SMALL_FIRST_TOKENS): the small class
+        # bound (0: off).
+        small_first = envs.SGLANG_PREFILL_SMALL_FIRST_TOKENS.get()
+        if small_first > 0:
+            owner = resumed_req.rid if resumed_req is not None else None
+            if owner != self._small_first_refused_owner:
+                self._small_first_refused.clear()
+                self._small_first_refused_owner = owner
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             chunk_tokens = adder.chunk_budget(resumed_req)
             if adder.has_chunk_budget:
                 share_small = envs.SGLANG_PREFILL_SHARE_SMALL_TOKENS.get()
+                if small_first > 0:
+                    share_small = max(share_small, small_first)
                 if share_small > 0:
                     chunk_tokens, share_allows = (
                         self.schedule_planner.share_chunk_tokens(
@@ -5714,8 +5731,25 @@ class Scheduler(
                             processed_tokens=self.processed_tokens_counter,
                             small_tokens=share_small,
                             floor_tokens=envs.SGLANG_PREFILL_SHARE_FLOOR_TOKENS.get(),
+                            excluded=(
+                                self._small_first_refused if small_first > 0 else None
+                            ),
                         )
                     )
+                    cap = envs.SGLANG_PREFILL_SMALL_FIRST_CAP_TOKENS.get()
+                    if (
+                        small_first > 0
+                        and cap > 0
+                        and chunk_tokens > cap
+                        and (share_allows is not None or self._small_first_cap_hold > 0)
+                    ):
+                        # A short pass for the small requests joining it (or, while
+                        # the hold lasts, for the ones arriving during it).
+                        chunk_tokens = self.schedule_planner.cap_chunk_tokens(
+                            chunk_tokens, cap, self.page_size
+                        )
+                        if share_allows is None:
+                            share_allows = self._small_first_allows(small_first)
                 else:
                     chunk_tokens = self.schedule_planner.next_chunk_tokens(
                         resumed_req,
@@ -5744,14 +5778,28 @@ class Scheduler(
         with self.tree_cache.prefill_scan(
             adder.memory_budget, num_candidates=len(self.waiting_queue)
         ) as scan:
-            self._scan_waiting_queue(
+            carried_small = self._scan_waiting_queue(
                 adder=adder,
                 running_batch=running_batch,
                 scan=scan,
                 waiting_held_rows=waiting_held_rows,
                 running_loras=running_loras,
                 chunk_share_allows=share_allows,
+                small_first=small_first,
+                chunk_rest_open=(
+                    small_first > 0
+                    and resumed_req is not None
+                    and resumed_req is self.chunked_req
+                    and not adder.chunked_req_waits
+                ),
             )
+        if small_first > 0:
+            if carried_small:
+                self._small_first_cap_hold = (
+                    envs.SGLANG_PREFILL_SMALL_FIRST_CAP_HOLD_PASSES.get()
+                )
+            elif self._small_first_cap_hold > 0:
+                self._small_first_cap_hold -= 1
 
         return self._finish_prefill_batch(
             adder=adder,
@@ -5902,10 +5950,20 @@ class Scheduler(
         waiting_held_rows: int,
         running_loras: Optional[set[Optional[str]]],
         chunk_share_allows: Optional[Callable[[Req, int], bool]] = None,
-    ) -> None:
+        small_first: int = 0,
+        chunk_rest_open: bool = False,
+    ) -> bool:
         """Admit compatible waiting requests and abort permanently unschedulable ones.
         With ``chunk_share_allows`` (size-class chunk sharing), only the requests it
-        allows join the resumed chunk's pass; the others are passed over."""
+        allows join the resumed chunk's pass; the others are passed over.
+
+        Small-first (``small_first`` > 0, SGLANG_PREFILL_SMALL_FIRST_*): a large
+        request starting a chunk in a pass that carries small requests takes at most
+        the cap, and ends the scan; with overcommit and ``chunk_rest_open`` (the
+        resumed chunk committed its rest in this pass), small requests are priced
+        without that rest; a small request the shared pass allowed but memory
+        refused is remembered, so later passes do not cut the chunk for it.
+        Returns whether the pass carries small requests (for the cap's hold)."""
         if (
             adder.chunked_req_waits
             and self.disaggregation_mode == DisaggregationMode.PREFILL
@@ -5924,6 +5982,13 @@ class Scheduler(
         )
         enable_mis = get_exec().features.enable_mis
         passed_over = 0
+        cap = envs.SGLANG_PREFILL_SMALL_FIRST_CAP_TOKENS.get() if small_first else 0
+        overcommit = (
+            small_first > 0
+            and chunk_rest_open
+            and envs.SGLANG_PREFILL_SMALL_FIRST_OVERCOMMIT.get()
+        )
+        carried_small = False
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5978,7 +6043,25 @@ class Scheduler(
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
 
-            with scan.match(req) as scope:
+            is_small = (
+                small_first > 0 and prefill_work(self.tree_cache, req) <= small_first
+            )
+            # Small-first chunk cap for a large request starting its chunk in a pass
+            # that carries small requests (or while the cap's hold lasts).
+            capped_start = (
+                cap > 0
+                and not is_small
+                and self.chunked_req is None
+                and adder.has_chunk_budget
+                and (carried_small or self._small_first_cap_hold > 0)
+                and adder.rem_chunk_tokens > cap
+            )
+            with ExitStack() as admission_scope:
+                if overcommit and is_small:
+                    admission_scope.enter_context(
+                        adder.memory_budget.without_chunk_rest()
+                    )
+                scope = admission_scope.enter_context(scan.match(req))
                 if adder.should_defer(req):
                     break
                 if self.enable_hicache_storage and not self._prepare_matched_prefetch(
@@ -5988,18 +6071,43 @@ class Scheduler(
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
 
-                outcome = adder.add_one_req(
-                    req,
-                    match=scope,
-                    has_chunked_req=(self.chunked_req is not None),
-                    truncation_align_size=self.truncation_align_size,
-                )
+                if capped_start:
+                    uncapped = adder.rem_chunk_tokens
+                    adder.rem_chunk_tokens = self.schedule_planner.cap_chunk_tokens(
+                        uncapped, cap, self.page_size
+                    )
+                    limit = adder.rem_chunk_tokens
+                try:
+                    outcome = adder.add_one_req(
+                        req,
+                        match=scope,
+                        has_chunked_req=(self.chunked_req is not None),
+                        truncation_align_size=self.truncation_align_size,
+                    )
+                finally:
+                    if capped_start:
+                        adder.rem_chunk_tokens = uncapped - (
+                            limit - adder.rem_chunk_tokens
+                        )
                 if outcome.scan_verdict == AddReqResult.UNSCHEDULABLE:
                     # No holder can free enough memory for a later retry.
                     unschedulable.append(req)
                     continue
-                if outcome.admitted and running_loras is not None:
-                    running_loras.add(req.lora_id)
+                if outcome.admitted:
+                    if running_loras is not None:
+                        running_loras.add(req.lora_id)
+                    if is_small:
+                        carried_small = True
+                    elif capped_start and adder.new_chunked_req is req:
+                        # Its capped first chunk closes the short pass.
+                        break
+                elif (
+                    is_small
+                    and chunk_share_allows is not None
+                    and outcome.scan_verdict == AddReqResult.NO_TOKEN
+                ):
+                    # The shared pass allowed it; memory refused it.
+                    self._small_first_refused.add(req.rid)
 
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                     # A cache may free capacity even when this request
@@ -6012,6 +6120,23 @@ class Scheduler(
                 if outcome.scan_verdict != AddReqResult.CONTINUE:
                     break
 
+        self._abort_unschedulable_prefills(unschedulable)
+        return carried_small
+
+    def _small_first_allows(self, small_first: int) -> Callable[[Req, int], bool]:
+        """Admission filter of a capped pass with no shared room reserved: only
+        small requests whose whole prefill fits the rest of the pass."""
+
+        def allows(req: Req, rem_chunk_tokens: int) -> bool:
+            work = prefill_work(self.tree_cache, req)
+            return (
+                work <= small_first
+                and -(-work // self.page_size) * self.page_size <= rem_chunk_tokens
+            )
+
+        return allows
+
+    def _abort_unschedulable_prefills(self, unschedulable: List[Req]) -> None:
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
                 # As a queued abort: the sender goes before the KV it reads.
