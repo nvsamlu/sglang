@@ -71,7 +71,12 @@ def _in_capture_mode() -> bool:
 def norm_trigger_at_start(rows: int) -> bool:
     """Whether a flagged input norm of ``rows`` rows triggers PDL at its start: the
     calls the front can follow (captured, <= 32 rows)."""
-    return mode() >= 1 and 1 <= rows <= MAX_ROWS and _in_capture_mode()
+    return (
+        mode() >= 1
+        and bool(envs.SGLANG_GLM54_DEP_FRONT_TAS.get())
+        and 1 <= rows <= MAX_ROWS
+        and _in_capture_mode()
+    )
 
 
 def _note(what: str) -> None:
@@ -515,7 +520,8 @@ def _selftest(attn, hidden_states, positions, prep: DepFrontPrep) -> None:
         q_new = torch.empty_like(prep.q)
         args = list(prep._args)
         args[13], args[14], args[15] = loc, kv_new, q_new
-        fq.glm54_front_full(*args, **prep._kw)
+        # The reference stores every row (skip_loc -1): so does the front here.
+        fq.glm54_front_full(*args, **{**prep._kw, "skip_loc": -1})
         torch.cuda.synchronize(dev)
         qe = (q_new.view(torch.uint8) == q_ref.view(torch.uint8)).float().mean().item()
         ke = (kv_new == kv_ref).float().mean().item()

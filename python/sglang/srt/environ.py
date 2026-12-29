@@ -1783,6 +1783,9 @@ class Envs:
     # it) and the slot's input norm triggers PDL at its start. 0: stock. 2: also compare each
     # layer's first engaged call against stock (log only). kernel_plugins/nvidia/glm54_dep_front.py.
     SGLANG_GLM54_DEP_FRONT = EnvInt(0)
+    # With SGLANG_GLM54_DEP_FRONT: whether the front slots' input norm triggers PDL at its start
+    # (the front's weight prologue then overlaps the norm and the MoE tail). False: at its end.
+    SGLANG_GLM54_DEP_FRONT_TAS = EnvBool(True)
     # mk-2 (campaign) K2b: on the packed MXFP8 decode MoE path (<= 32 rows), one router grid
     # computes the gate keys, zeroes the MoE counters and quantizes x in extra post-PDL-wait
     # CTAs; the MoE routes in its prologue (no route grid, one PDL boundary fewer). Bit-exact
