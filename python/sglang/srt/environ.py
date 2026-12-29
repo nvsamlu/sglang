@@ -1776,6 +1776,13 @@ class Envs:
     # kv_a norms, q_b, the W_UK absorb, MRoPE and the e4m3 KV row write in one launch.
     # 0: stock. kernel_plugins/nvidia/glm_loop_front_binding.py.
     SGLANG_GLM54_MEGA_FRONT = EnvInt(0)
+    # depk-3 (campaign) R3: GLM-5.4 attention-TP1 (64 local heads, DEP) decode front in one
+    # non-persistent launch: qkv_a (split-K) + q_a / kv_a RMSNorms (q_a MXFP8 as stock) + q_b
+    # + W_UK + MRoPE + e4m3 q and KV row, on the captured target verify / decode slots whose
+    # indexer does not run, <= 32 rows. It runs as the fused 64-head decode's prep (PDL into
+    # it) and the slot's input norm triggers PDL at its start. 0: stock. 2: also compare each
+    # layer's first engaged call against stock (log only). kernel_plugins/nvidia/glm54_dep_front.py.
+    SGLANG_GLM54_DEP_FRONT = EnvInt(0)
     # mk-2 (campaign) K2b: on the packed MXFP8 decode MoE path (<= 32 rows), one router grid
     # computes the gate keys, zeroes the MoE counters and quantizes x in extra post-PDL-wait
     # CTAs; the MoE routes in its prologue (no route grid, one PDL boundary fewer). Bit-exact

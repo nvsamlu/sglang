@@ -335,6 +335,48 @@ def _mega_front_prepare(
     )
 
 
+def _dep_front_prepare(
+    module,
+    hidden_states,
+    positions,
+    forward_batch,
+    prev_topk_indices,
+    *,
+    stock_query_path: bool,
+):
+    """depk-3 SGLANG_GLM54_DEP_FRONT: a ``DepFrontPrep`` (kernel_plugins/nvidia/
+    glm54_dep_front.py) for a captured 64-head GLM-5.4 slot whose indexer does not run;
+    the fused 64-head decode launches it right before itself. None runs stock.
+    ``stock_query_path`` as for ``_mega_front_prepare``."""
+    if envs.SGLANG_GLM54_DEP_FRONT.get() < 1:
+        return None
+    if not (
+        stock_query_path
+        and getattr(module, "_dep_front_ready", False)
+        and module.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+        and module.rotary_emb is not None
+        and not module.needs_unfused_mla_qkv
+        and not module.use_deep_gemm_bmm
+        and not is_batch_invariant_mode_enabled()
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and kv_b_lora_correction(module) is None
+        and not getattr(module, "_kimi_split_gguf_kv_b", False)
+        and not module.is_dcp_q_replicate_phase(forward_batch)
+        and get_forward().megakernel_slots is None
+    ):
+        return None
+    from sglang.srt.kernel_plugins.nvidia import glm54_dep_front
+
+    return glm54_dep_front.prepare(
+        module,
+        hidden_states,
+        positions,
+        forward_batch,
+        prev_topk_indices,
+        backend=get_attn_backend(),
+    )
+
+
 def _mega_back_fold_request(module, forward_batch, attention_output_gate) -> bool:
     """SGLANG_GLM54_MEGA_BACK=2: offer W_UV to sgl-nvidia-mega's back unit for this
     attention call when forward_absorb_core would itself turn the bf16 attention output
@@ -1100,6 +1142,8 @@ class DeepseekMLAForwardMixin:
         self._loop_mrope_deferred = False
         # SGLANG_GLM_LOOP_H64_FUSED_WUK: W_UK left for FusedH64Prep's kernel (dsa_loop.DeferredWuk).
         self._deferred_wuk = None
+        # SGLANG_GLM54_DEP_FRONT: the slot's front launch, handed to the fused decode.
+        self._dep_front_prep = None
         self._kv_cache_saved_early = False
         self._k_norm_pending = None
         attention_output_gate = (
@@ -1142,20 +1186,54 @@ class DeepseekMLAForwardMixin:
         fusion_plan: Optional[MlaBmmFusionPlan] = None
         fuse_rope_for_trtllm_mla = self._fuse_rope_for_trtllm_mla(forward_batch)
         if self.q_lora_rank is not None:
+            stock_query_path = (
+                not fuse_bmm_attention
+                and not q_replicate_active
+                and cp_overlap is None
+                and llama_4_scaling is None
+                and attention_output_gate is None
+                and not fuse_rope_for_trtllm_mla
+            )
+            dep_front = _dep_front_prepare(
+                self,
+                hidden_states,
+                positions,
+                forward_batch,
+                prev_topk_indices,
+                stock_query_path=stock_query_path,
+            )
+            if dep_front is not None:
+                # The fused 64-head decode launches the front (qkv_a .. W_UK, MRoPE,
+                # e4m3 query and KV rows) right before itself; nothing is left to store.
+                self._dep_front_prep = dep_front
+                self._kv_cache_saved_early = True
+                topk_indices = maybe_capture_indexer_topk(
+                    self.layer_id, prev_topk_indices
+                )
+                return (
+                    None,
+                    None,
+                    dep_front.q,
+                    None,
+                    forward_batch,
+                    zero_allocator,
+                    positions,
+                    topk_indices,
+                    llama_4_scaling,
+                    None,
+                    *(
+                        (attention_output_gate,)
+                        if hasattr(self, "prepare_attention_output_gate")
+                        else ()
+                    ),
+                )
             front = _mega_front_prepare(
                 self,
                 hidden_states,
                 positions,
                 forward_batch,
                 prev_topk_indices,
-                stock_query_path=(
-                    not fuse_bmm_attention
-                    and not q_replicate_active
-                    and cp_overlap is None
-                    and llama_4_scaling is None
-                    and attention_output_gate is None
-                    and not fuse_rope_for_trtllm_mla
-                ),
+                stock_query_path=stock_query_path,
             )
             if front is not None:
                 # sgl-nvidia-mega's front unit ran qkv_a .. W_UK absorb + MRoPE and
@@ -1886,7 +1964,11 @@ class DeepseekMLAForwardMixin:
             if getattr(self, "learnable_sink_param", None) is not None:
                 extra_args["attn_sink"] = self.learnable_sink_param
             _deferred_wuk = getattr(self, "_deferred_wuk", None)
-            if getattr(self, "_loop_mrope_deferred", False):
+            _dep_front_prep = getattr(self, "_dep_front_prep", None)
+            self._dep_front_prep = None
+            if _dep_front_prep is not None:
+                extra_args["loop_mrope"] = _dep_front_prep
+            elif getattr(self, "_loop_mrope_deferred", False):
                 extra_args["loop_mrope"] = (
                     (self.rotary_emb, positions)
                     if _deferred_wuk is None

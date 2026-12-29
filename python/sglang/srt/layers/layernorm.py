@@ -420,6 +420,14 @@ def _forward_with_allreduce_fusion_quant_per_group(
 _PDL_EARLY_TRIGGER = os.environ.get("SGLANG_PDL_EARLY_TRIGGER", "0") == "1"
 
 
+def _dep_front_tas_call(x: torch.Tensor) -> bool:
+    """depk-3: whether this input-norm call precedes a GLM-5.4 DEP decode front launch
+    (a captured call of at most the front's 32 rows)."""
+    from sglang.srt.kernel_plugins.nvidia import glm54_dep_front
+
+    return glm54_dep_front.norm_trigger_at_start(x.shape[0])
+
+
 def _megakernel_pdl_trigger_at_start(norm: "RMSNorm") -> bool:
     """Whether a covered megakernel step lets the kernel after this fused add +
     RMSNorm launch when the norm starts."""
@@ -491,6 +499,10 @@ class RMSNorm(BaseFusedOp):
     _attach_mxfp8_g32: bool = False
     _skip_bf16_out: bool = False
     _mega_prequant_provider: Optional[Callable[[int], Optional[tuple]]] = None
+    # depk-3: the input norm of a GLM-5.4 slot the DEP decode front serves
+    # (SGLANG_GLM54_DEP_FRONT); its captured <= 32-row fused add + MXFP8 call triggers
+    # PDL at its start so the front's weight prologue overlaps it.
+    _dep_front_tas: bool = False
 
     def __init__(
         self,
@@ -721,6 +733,9 @@ class RMSNorm(BaseFusedOp):
                         self.weight.data,
                         self.variance_epsilon,
                         skip_bf16_out=skip_bf16,
+                        pdl_trigger_at_start=(
+                            self._dep_front_tas and _dep_front_tas_call(x)
+                        ),
                     )
                     attach_mxfp8_input(x, Mxfp8SwizzledInput(q, sf))
                 else:

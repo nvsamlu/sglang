@@ -674,6 +674,10 @@ def rotate_deferred_mrope(loop_mrope, q_rope, k_rope):
     does not run ``FusedH64Prep`` (which also runs a deferred W_UK first)."""
     if loop_mrope is None:
         return q_rope, k_rope
+    if getattr(loop_mrope, "front_prep", False):
+        raise RuntimeError(
+            "the GLM-5.4 DEP front's prep reached a decode that is not the fused 64-head one"
+        )
     wuk = _deferred_wuk(loop_mrope)
     if wuk is not None:
         wuk.flush()

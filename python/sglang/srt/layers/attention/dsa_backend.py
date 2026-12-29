@@ -243,6 +243,10 @@ def _check_loop_padded_query(
     """
     if not layer.loop_padded_query or q_rope is not None:
         return False
+    if q.dtype == torch.float8_e4m3fn and dsa_impl == "trtllm":
+        # depk-3: a merged e4m3 query (the GLM-5.4 DEP front's) for the trtllm
+        # route, which the bf16 padded buffer never is.
+        return False
     if dsa_impl != "flashmla_sparse" or attn_sink is not None:
         raise RuntimeError(
             "a head-padded GLM LoopLM query is read by flashmla_sparse without "
@@ -6141,7 +6145,17 @@ class DeepseekSparseAttnBackend(
             k_scale=k_scale,
         )
         prep = None
-        if loop_mrope is not None:
+        if getattr(loop_mrope, "front_prep", False):
+            # depk-3 SGLANG_GLM54_DEP_FRONT: forward_mla's prep runs the slot's whole
+            # query side (qkv_a .. W_UK, MRoPE) and stores its KV rows, launched by the
+            # fused 64-head decode right before it.
+            if not fused_h64 or save_kv_cache or q.data_ptr() != loop_mrope.q.data_ptr():
+                raise RuntimeError(
+                    f"layer {layer.layer_id}: the GLM-5.4 DEP front's query reached a "
+                    "call that is not its fused 64-head decode"
+                )
+            prep = loop_mrope
+        elif loop_mrope is not None:
             if fused_h64 and save_kv_cache:
                 prep = dsa_loop.FusedH64Prep.try_create(
                     self,

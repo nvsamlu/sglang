@@ -455,7 +455,11 @@ def fused_add_rmsnorm_mxfp8_g32(
     *,
     addend: Optional[torch.Tensor] = None,
     skip_bf16_out: bool = False,
+    pdl_trigger_at_start: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``pdl_trigger_at_start``: the kernel launched next with PDL may start when this one
+    starts; it must not read input, residual or the MXFP8 output before its
+    griddepcontrol.wait (depk-3: the GLM-5.4 DEP decode front)."""
     q, sf = empty_mxfp8_g32(input.size(0), input.size(-1), input.device)
     dispatch = precompile_rmsnorm(
         input.size(-1),
@@ -465,6 +469,7 @@ def fused_add_rmsnorm_mxfp8_g32(
         addend=addend is not None,
         mxfp8_g32=True,
         skip_bf16_out=skip_bf16_out,
+        pdl_trigger_at_start=pdl_trigger_at_start,
     )
     dispatch(input.size(0)).rmsnorm_ext(
         input, weight, None, residual, None, eps, addend, q, sf

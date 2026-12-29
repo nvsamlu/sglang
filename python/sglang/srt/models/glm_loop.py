@@ -1227,6 +1227,11 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
                 )
         if mega_prequant_layers:
             precompile_rmsnorm_mega_g32(self.config.hidden_size)
+        # depk-3 SGLANG_GLM54_DEP_FRONT: flag and pack the slots the DEP decode front
+        # serves (after the MXFP8 norm opts above, which it requires).
+        from sglang.srt.kernel_plugins.nvidia import glm54_dep_front
+
+        glm54_dep_front.setup_model(self)
 
     def _check_damp_gates(self, weight_names: Iterable[str]) -> None:
         if self.loop_layout.cycles <= 1:
