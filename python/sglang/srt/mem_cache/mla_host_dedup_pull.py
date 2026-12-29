@@ -2,7 +2,7 @@
 
 The P2P CE transport moves each loaded layer owner -> slot ring -> peers under per-chunk CPU handshakes, all issued
 from the scheduler thread before the forward can launch, so a host hit pays the whole CPU issue cost serially
-(~37 ms at 143k tokens). Here every rank maps every peer's pool layer buffers once (CUDA IPC), the owner releases a
+(~37 ms at 143k tokens). Here every rank maps every peer's pool layer buffers once (CUDA IPC, or fabric handles for cuMemCreate pools), the owner releases a
 per-transfer-layer flag after the layer's H2D on its h2d stream, and each receiver enqueues ONE pull kernel per layer
 on the load stream (thread 0 acquires the owner's flag, then the CTAs copy rows owner_pool[owner_idx] ->
 pool[idx]). The load is enqueued in a few ms and the forward's per-layer event waits overlap it. Bit-exact copies.
@@ -54,19 +54,97 @@ _FLAGS = 4096  # transfer-layer ids
 _CU = None
 
 
-def _cu():
-    global _CU
-    if _CU is None:
+class _CuVmm:
+    """libcuda VMM entry points for pools that come from cuMemCreate (mooncake's NVLINK custom mem pool), which
+    cudaIpcGetMemHandle refuses (error 1): those are shared through fabric handles instead."""
+
+    FABRIC = 0x8  # CU_MEM_HANDLE_TYPE_FABRIC
+    _sigs = {
+        "cuMemGetAddressRange_v2": [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_size_t), ctypes.c_uint64],
+        "cuMemRetainAllocationHandle": [ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p],
+        "cuMemExportToShareableHandle": [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int, ctypes.c_uint64],
+        "cuMemImportFromShareableHandle": [ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p, ctypes.c_int],
+        "cuMemAddressReserve": [
+            ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64
+        ],
+        "cuMemMap": [ctypes.c_uint64, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64],
+        "cuMemSetAccess": [ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t],
+        "cuMemUnmap": [ctypes.c_uint64, ctypes.c_size_t],
+        "cuMemAddressFree": [ctypes.c_uint64, ctypes.c_size_t],
+        "cuMemRelease": [ctypes.c_uint64],
+    }
+
+    def __init__(self):
         lib = ctypes.CDLL("libcuda.so.1")
-        fn = lib.cuMemGetAddressRange_v2
-        fn.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_size_t), ctypes.c_uint64]
-        fn.restype = ctypes.c_int
-        _CU = fn
-    return _CU
+        for name, argtypes in self._sigs.items():
+            fn = getattr(lib, name)
+            fn.argtypes = argtypes
+            fn.restype = ctypes.c_int
+            setattr(self, name.replace("_v2", ""), fn)
+
+    @staticmethod
+    def check(err: int, op: str) -> None:
+        if err != 0:
+            raise RuntimeError(f"{op} failed: CUresult {err}")
+
+    def export_fabric(self, ptr: int) -> bytes:
+        h = ctypes.c_uint64()
+        self.check(self.cuMemRetainAllocationHandle(ctypes.byref(h), ctypes.c_void_p(ptr)), "cuMemRetainAllocationHandle")
+        try:
+            fh = (ctypes.c_char * 64)()
+            self.check(self.cuMemExportToShareableHandle(fh, h.value, self.FABRIC, 0), "cuMemExportToShareableHandle(fabric)")
+        finally:
+            self.cuMemRelease(h.value)
+        return bytes(fh)
+
+    def import_fabric(self, fh: bytes, size: int, device: int) -> tuple[int, int]:
+        """Map a peer allocation (fabric handle, ``size`` bytes) read-write for ``device``: (va, generic handle)."""
+        h = ctypes.c_uint64()
+        buf = ctypes.create_string_buffer(fh, 64)
+        self.check(self.cuMemImportFromShareableHandle(ctypes.byref(h), buf, self.FABRIC), "cuMemImportFromShareableHandle(fabric)")
+        va = ctypes.c_uint64()
+        try:
+            self.check(self.cuMemAddressReserve(ctypes.byref(va), size, 0, 0, 0), "cuMemAddressReserve")
+            try:
+                self.check(self.cuMemMap(va.value, size, 0, h.value, 0), "cuMemMap")
+                desc = (ctypes.c_int * 3)(1, device, 3)  # {DEVICE, id}, PROT_READWRITE
+                err = self.cuMemSetAccess(va.value, size, desc, 1)
+                if err != 0:
+                    self.cuMemUnmap(va.value, size)
+                    self.check(err, "cuMemSetAccess")
+            except Exception:
+                self.cuMemAddressFree(va.value, size)
+                raise
+        except Exception:
+            self.cuMemRelease(h.value)
+            raise
+        return int(va.value), int(h.value)
+
+    def unmap(self, va: int, size: int, h: int) -> None:
+        self.cuMemUnmap(va, size)
+        self.cuMemAddressFree(va, size)
+        self.cuMemRelease(h)
 
 
-def _ipc_export(rt, t: torch.Tensor) -> tuple[bytes, int]:
-    """(cudaIpcMemHandle of the cudaMalloc allocation holding ``t``, byte offset of ``t`` in it)."""
+_VMM: Optional[_CuVmm] = None
+
+
+def _vmm() -> _CuVmm:
+    global _VMM
+    if _VMM is None:
+        _VMM = _CuVmm()
+    return _VMM
+
+
+def _cu():
+    return _vmm().cuMemGetAddressRange
+
+
+def _ipc_export(rt, t: torch.Tensor) -> tuple:
+    """How a peer maps the allocation holding ``t``: (kind, handle, allocation base, allocation bytes, offset of ``t``).
+
+    ``ipc``: a cudaMalloc allocation (cudaIpcMemHandle). ``fabric``: a cuMemCreate allocation with a fabric handle
+    (mooncake's NVLINK custom mem pool, SGLANG_MOONCAKE_CUSTOM_MEM_POOL), which cudaIpcGetMemHandle refuses."""
     from sglang.srt.mem_cache.mla_host_dedup_p2p import _CudaIpcHandle
 
     ptr = int(t.data_ptr())
@@ -76,10 +154,14 @@ def _ipc_export(rt, t: torch.Tensor) -> tuple[bytes, int]:
         raise RuntimeError(f"cuMemGetAddressRange failed: {err}")
     h = _CudaIpcHandle()
     err = rt.cudaIpcGetMemHandle(ctypes.byref(h), ctypes.c_void_p(base.value))
-    if err != 0:
-        rt.cudaGetLastError()
-        raise RuntimeError(f"cudaIpcGetMemHandle failed: {err}")
-    return bytes(h), ptr - int(base.value)
+    if err == 0:
+        return "ipc", bytes(h), int(base.value), int(size.value), ptr - int(base.value)
+    rt.cudaGetLastError()
+    try:
+        fh = _vmm().export_fabric(int(base.value))
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"cudaIpcGetMemHandle failed: {err}; no fabric handle either ({exc})") from exc
+    return "fabric", fh, int(base.value), int(size.value), ptr - int(base.value)
 
 
 class MlaDedupPull:
@@ -181,25 +263,32 @@ class MlaDedupPull:
         alls: list = [None] * dedup_size
         torch.distributed.all_gather_object(alls, payload, group=init_group)
         try:
+            dev = torch.device(device).index if device is not None else None
+            if dev is None:
+                dev = torch.cuda.current_device()
             for r, (exports, local_ptrs) in enumerate(alls):
-                for key, (handle, off) in exports.items():
+                for key, (kind, handle, rbase, rsize, off) in exports.items():
                     if r == dedup_rank:
                         ptr = local_ptrs[key]
                     else:
-                        base = self._opened.get(handle)
-                        if base is None:
-                            from sglang.srt.mem_cache.mla_host_dedup_p2p import _CudaIpcHandle
+                        opened = self._opened.get((r, rbase))
+                        if opened is None:
+                            if kind == "ipc":
+                                from sglang.srt.mem_cache.mla_host_dedup_p2p import _CudaIpcHandle
 
-                            raw = ctypes.c_void_p()
-                            p2p._check(
-                                self.rt.cudaIpcOpenMemHandle(
-                                    ctypes.byref(raw), _CudaIpcHandle.from_buffer_copy(handle), 1
-                                ),
-                                f"cudaIpcOpenMemHandle(pull peer={r})",
-                            )
-                            base = int(raw.value)
-                            self._opened[handle] = base
-                        ptr = base + off
+                                raw = ctypes.c_void_p()
+                                p2p._check(
+                                    self.rt.cudaIpcOpenMemHandle(
+                                        ctypes.byref(raw), _CudaIpcHandle.from_buffer_copy(handle), 1
+                                    ),
+                                    f"cudaIpcOpenMemHandle(pull peer={r})",
+                                )
+                                opened = ("ipc", int(raw.value), 0, 0)
+                            else:
+                                va, gh = _vmm().import_fabric(handle, rsize, dev)
+                                opened = ("fabric", va, rsize, gh)
+                            self._opened[(r, rbase)] = opened
+                        ptr = opened[1] + off
                     self.peer.setdefault(key, [0] * dedup_size)[r] = ptr
             from sglang.kernels.jit.utils import load_jit
 
@@ -218,9 +307,10 @@ class MlaDedupPull:
             self.destroy()
             return None
         logger.info(
-            "MLA dedup pull ready: rank %d/%d, %d pool buffers mapped from %d peer allocations, %d CTAs/pull, "
-            "stream wait-value %s, watchdog %d ms",
-            dedup_rank, dedup_size, len(self.row_bytes), len(self._opened), self.ctas, self._wait is not None,
+            "MLA dedup pull ready: rank %d/%d, %d pool buffers mapped from %d peer allocations (%d fabric), "
+            "%d CTAs/pull, stream wait-value %s, watchdog %d ms",
+            dedup_rank, dedup_size, len(self.row_bytes), len(self._opened),
+            sum(1 for o in self._opened.values() if o[0] == "fabric"), self.ctas, self._wait is not None,
             self.timeout_ms,
         )
         LIVE.append(self)
@@ -388,9 +478,12 @@ class MlaDedupPull:
     def destroy(self) -> None:
         if self in LIVE:
             LIVE.remove(self)
-        for base in self._opened.values():
+        for kind, va, size, gh in self._opened.values():
             try:
-                self.rt.cudaIpcCloseMemHandle(ctypes.c_void_p(base))
+                if kind == "ipc":
+                    self.rt.cudaIpcCloseMemHandle(ctypes.c_void_p(va))
+                else:
+                    _vmm().unmap(va, size, gh)
             except Exception:  # noqa: BLE001
                 pass
         self._opened.clear()
