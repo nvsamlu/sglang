@@ -1608,7 +1608,13 @@ class LogitsProcessor(nn.Module):
             use_logits_buffer=use_logits_buffer,
         )
         if fast is not None:
-            return fast
+            from sglang.srt.utils import dftd_flags
+
+            if not dftd_flags.on(dftd_flags.SELFTEST):
+                return fast
+            # dftd SELFTEST (measurement only): run the stock path too, count bitwise
+            # and value mismatches on device (graph-safe), serve the stock logits.
+            fast = fast.clone()
         logits, local_hidden_states = self._lm_head_shard_logits(
             hidden_states,
             lm_head,
@@ -1616,13 +1622,18 @@ class LogitsProcessor(nn.Module):
             embedding_bias=embedding_bias,
             use_logits_buffer=use_logits_buffer,
         )
-        return self._gather_vocab_logits(
+        out = self._gather_vocab_logits(
             logits,
             local_hidden_states,
             lm_head,
             logits_metadata,
             use_logits_buffer=use_logits_buffer,
         )
+        if fast is not None:
+            from sglang.srt.utils import dftd_flags
+
+            dftd_flags.selftest_accumulate(fast, out)
+        return out
 
     def _dftd_tp_head_rows(
         self, hidden_states: torch.Tensor, lm_head, logits_metadata: LogitsMetadata
@@ -2804,6 +2815,7 @@ def prebuild_dftd_gathers(model: nn.Module, *, dtype: torch.dtype) -> int:
                     built += 1
             break
     if built:
+        dftd_flags.selftest_state(torch.device("cuda", torch.cuda.current_device()))
         logger.info(
             f"dftd: prebuilt {built} LM-head push gather(s) (hidden {width}, {dtype})."
         )

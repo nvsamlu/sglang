@@ -14,6 +14,11 @@ noted.
      one pass after the all-to-all.
   4  A2A: with LMHEAD, the logits all-to-all is a Lamport push over the group's
      NVLink workspace instead of NCCL, fused with the unstack + FP32 cast.
+  8  SELFTEST (measurement only, with LMHEAD): run the stock LM-head path as well,
+     serve its logits, and count (on device, inside CUDA graphs too) the calls, the
+     elements whose bits differ, the elements whose values differ (-0.0 == +0.0),
+     and the largest absolute difference. ``selftest_report`` reads and resets them;
+     the ``dftd`` set_internal_state handler logs it on every switch.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import os
 GLUE = 1
 LMHEAD = 2
 A2A = 4
+SELFTEST = 8
 
 
 def _parse(value) -> int:
@@ -50,3 +56,51 @@ def set_flags(value: int) -> int:
 
 def on(bit: int) -> bool:
     return bool(_flags & bit)
+
+
+# SELFTEST counters, allocated before graph capture (prebuild_dftd_gathers) so captured
+# graphs accumulate into the same storage on every replay.
+_selftest = None
+
+
+def selftest_state(device):
+    global _selftest
+    if _selftest is None:
+        import torch
+
+        _selftest = {
+            "n": torch.zeros(3, dtype=torch.int64, device=device),
+            "max": torch.zeros(1, dtype=torch.float32, device=device),
+        }
+    return _selftest
+
+
+def selftest_accumulate(fast, stock) -> None:
+    import torch
+
+    st = selftest_state(fast.device)
+    a, b = fast.float(), stock.float()
+    if a.shape != b.shape:  # never expected: count every element as a mismatch
+        st["n"][0].add_(1)
+        st["n"][1].add_(max(a.numel(), b.numel()))
+        st["n"][2].add_(max(a.numel(), b.numel()))
+        return
+    bits = (a.view(torch.int32) != b.view(torch.int32)).sum()
+    vals = ((a != b) & ~(torch.isnan(a) & torch.isnan(b))).sum()
+    st["n"][0].add_(1)
+    st["n"][1].add_(bits)
+    st["n"][2].add_(vals)
+    finite = torch.isfinite(a) & torch.isfinite(b)
+    d = torch.where(finite, (a - b).abs(), torch.zeros_like(a)).amax()
+    torch.maximum(st["max"], d.reshape(1), out=st["max"])
+
+
+def selftest_report(reset: bool = True):
+    if _selftest is None:
+        return None
+    n = _selftest["n"].tolist()
+    mx = float(_selftest["max"].item())
+    if reset:
+        _selftest["n"].zero_()
+        _selftest["max"].zero_()
+    return {"calls": n[0], "bit_mismatch": n[1], "value_mismatch": n[2], "max_abs_diff": mx}

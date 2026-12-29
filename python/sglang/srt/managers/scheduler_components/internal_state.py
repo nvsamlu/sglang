@@ -527,8 +527,9 @@ class SchedulerInternalStateController:
 
         from sglang.srt.utils import dftd_flags
 
-        before = dftd_flags.set_flags(int(value))
         self.scheduler.wait_for_launched_forward()
+        report = dftd_flags.selftest_report(reset=True)
+        before = dftd_flags.set_flags(int(value))
         t0 = time.perf_counter()
         spec = self.scheduler.draft_worker
         dw = getattr(spec, "_draft_worker", None)
@@ -550,6 +551,9 @@ class SchedulerInternalStateController:
             draft_done = True
         t1 = time.perf_counter()
         self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: selftest over mask {before}: {report}"
+        )
         logger.info(
             f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} "
             f"in {t1 - t0:.1f} s, target decode/verify graphs in "
