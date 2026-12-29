@@ -285,6 +285,12 @@ class SchedulerInternalStateController:
                 )
             },
             "dftd": _UpdateHandler(self._validate_dftd, self._apply_dftd),
+            "dftd_eplb_stat": _UpdateHandler(
+                self._validate_dftd_eplb_stat, self._apply_dftd_eplb_stat
+            ),
+            "dftd_eplb_place": _UpdateHandler(
+                self._validate_dftd_eplb_place, self._apply_dftd_eplb_place
+            ),
         }
 
     _PREFILL_SHARE_ENVS = {
@@ -595,6 +601,96 @@ class SchedulerInternalStateController:
             f"{key}: {before} -> {int(value)}; draft graphs recaptured={draft_done} "
             f"in {t1 - t0:.1f} s, target decode/verify graphs in "
             f"{time.perf_counter() - t1:.1f} s"
+        )
+        return None
+
+    # dftd-1 EPLB measurement switches (same-server A/Bs only; default-off, never in a recipe).
+    def _validate_dftd_eplb_stat(self, key: str, value: Any) -> None:
+        """1: MegaMoE counts the EPLB load in-kernel for fp8xfp4 and fp8xfp8 (the
+        fix); 0: fp8xfp4 only (stock; fp8xfp8 layers use the recorder's top-k
+        count). Recaptures the graphs as the dftd switch does. Idle only."""
+        if isinstance(value, bool) or value not in (0, 1):
+            raise UpdateRejected(f"{key} must be 0 or 1, got {value!r}.")
+        self._validate_dftd("dftd", 0)
+
+    def _apply_dftd_eplb_stat(self, key: str, value: Any) -> None:
+        import time
+
+        from sglang.srt.layers.moe import mega_moe
+
+        self.scheduler.wait_for_launched_forward()
+        before = mega_moe._EPLB_KERNEL_STATS_MMA_TYPES
+        mega_moe._EPLB_KERNEL_STATS_MMA_TYPES = (
+            ("fp8xfp4", "fp8xfp8") if int(value) else ("fp8xfp4",)
+        )
+        t0 = time.perf_counter()
+        spec = self.scheduler.draft_worker
+        dw = getattr(spec, "_draft_worker", None)
+        if dw is not None and hasattr(dw, "_capture_cuda_graphs"):
+            from sglang.srt.configs.model_execution import draft_model_scope
+            from sglang.srt.speculative.spec_utils import (
+                draft_pp_context,
+                draft_tp_context,
+            )
+
+            with (
+                draft_pp_context(),
+                draft_tp_context(dw.parallel_layout),
+                draft_model_scope(),
+            ):
+                dw._capture_cuda_graphs()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: {before} -> {mega_moe._EPLB_KERNEL_STATS_MMA_TYPES}; graphs "
+            f"recaptured in {time.perf_counter() - t0:.1f} s"
+        )
+        return None
+
+    def _validate_dftd_eplb_place(self, key: str, value: Any) -> None:
+        """1: run the engine's own EPLB rebalance now (placement from its live
+        recorder window, as the periodic trigger does); 0: restore the default
+        (trivial) placement. Weights move as in a periodic rebalance, so requests
+        may be in flight; every rank must take it in the same iteration."""
+        if isinstance(value, bool) or value not in (0, 1):
+            raise UpdateRejected(f"{key} must be 0 or 1, got {value!r}.")
+        if self.scheduler.tp_worker.model_runner.eplb_manager is None:
+            raise UpdateRejected(f"{key} needs --enable-eplb.")
+        from sglang.srt.runtime_context import is_control_broadcast_local
+
+        if is_control_broadcast_local():
+            raise UpdateRejected(
+                f"Updating {key} needs control requests broadcast over the TP group; "
+                "start without --enable-dp-attention-local-control-broadcast."
+            )
+
+    def _apply_dftd_eplb_place(self, key: str, value: Any) -> None:
+        import time
+
+        import torch
+
+        from sglang.srt.eplb.expert_location import ExpertLocationMetadata
+        from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
+            init_lplb_solvers,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        self.scheduler.wait_for_launched_forward()
+        mgr = self.scheduler.tp_worker.model_runner.eplb_manager
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        if int(value):
+            for _ in mgr.rebalance():
+                pass
+        else:
+            meta = ExpertLocationMetadata.init_trivial(
+                mgr._model_config, get_parallel().moe_ep_rank
+            )
+            for chunk in mgr._compute_update_layer_ids_chunks():
+                mgr._update_chunk(meta, chunk, init_lplb_solvers, flat=False)
+        torch.cuda.synchronize()
+        logger.info(
+            f"{key}: -> {int(value)} ({'engine rebalance' if int(value) else 'trivial'}) "
+            f"in {(time.perf_counter() - t0) * 1e3:.1f} ms"
         )
         return None
 
