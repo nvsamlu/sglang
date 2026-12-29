@@ -28,13 +28,15 @@ _D_LATENT = 512
 
 
 @cache_once
-def _jit_module(splits: int, tile_keys: int, stages: int, use_pdl: bool) -> Module:
+def _jit_module(
+    splits: int, tile_keys: int, stages: int, use_pdl: bool, early_trigger: bool = False
+) -> Module:
     arch = current_arch()
     if not (arch.is_sm(10, 0) or arch.is_sm(10, 3) or arch.is_sm(10, 7)):
         raise RuntimeError(
             "glm_loop_fp8_dual_bank_decode_h64 needs SM100 / SM103 / SM107"
         )
-    args = make_cpp_args(splits, tile_keys, stages, use_pdl)
+    args = make_cpp_args(splits, tile_keys, stages, use_pdl, early_trigger)
     return load_jit(
         "glm_loop_fp8_dual_bank_decode_h64",
         *args,
@@ -76,6 +78,7 @@ def sparse_mla_dual_bank_decode_fp8_h64(
     stages: int = 4,
     out: Optional[torch.Tensor] = None,
     use_pdl: bool = False,
+    early_trigger: bool = False,
 ) -> torch.Tensor:
     """``[rows, 64, 512]`` bf16: softmax(q . k * sm_scale) . v over bank A's ``idx_a`` slots and
     bank B's ``idx_b`` slots (-1 masked). ``q`` is ``[rows, 64, 576]`` e4m3; ``kv_*`` are
@@ -83,14 +86,15 @@ def sparse_mla_dual_bank_decode_fp8_h64(
 
     ``use_pdl`` launches it with PDL behind the previous kernel on the stream, which may
     write ``q`` and the KV rows of bank B (of bank A too on a single-bank call), but
-    none of the slot lists, ``valid_rows`` or a later cycle's bank A."""
+    none of the slot lists, ``valid_rows`` or a later cycle's bank A. ``early_trigger``
+    lets the next kernel launch at this one's entry (PDL), not at its exit."""
     rows = q.shape[0]
     if out is None:
         out = torch.empty(
             (rows, _HEADS, _D_LATENT), dtype=torch.bfloat16, device=q.device
         )
     partial_o, partial_max_sum = _partials(rows, splits, q.device)
-    _jit_module(splits, tile_keys, stages, use_pdl).run(
+    _jit_module(splits, tile_keys, stages, use_pdl, early_trigger).run(
         q,
         kv_a.reshape(kv_a.shape[0], -1),
         idx_a,

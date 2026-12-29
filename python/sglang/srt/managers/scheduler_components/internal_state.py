@@ -270,6 +270,9 @@ class SchedulerInternalStateController:
             ),
             "moek_c1": _UpdateHandler(self._validate_moek_c1, self._apply_moek_c1),
             "moek2_t1": _UpdateHandler(self._validate_moek_c1, self._apply_moek2_t1),
+            "depmk_back": _UpdateHandler(
+                self._validate_depmk_back, self._apply_depmk_back
+            ),
             "prefill_share_small_tokens": _UpdateHandler(
                 self._validate_prefill_share, self._apply_prefill_share
             ),
@@ -631,6 +634,45 @@ class SchedulerInternalStateController:
             f"{time.perf_counter() - t0:.1f} s; K2b calls while capturing: "
             f"{flashinfer_trtllm.mk2_k2b_engaged_calls}, of which n_tok guard: "
             f"{flashinfer_trtllm.moek2_t1_engaged_calls}"
+        )
+        return None
+
+    def _validate_depmk_back(self, key: str, value: Any) -> None:
+        """depmk-1 measurement switch for paired same-server A/Bs: sets SGLANG_DEPMK_BACK (0 stock, 1 the
+        DEP back pair = W_UV + MXFP8 + o_proj in one persistent kernel, 2 the pair + the h64 attention's PDL
+        trigger at entry), then recaptures the target's decode / verify CUDA graphs. Draft graphs stay as booted.
+        Idle only; needs control requests broadcast over the TP group (the recapture runs collectives on every
+        rank)."""
+        if isinstance(value, bool) or value not in (0, 1, 2):
+            raise UpdateRejected(f"{key} must be the integer 0, 1 or 2, got {value!r}.")
+        from sglang.srt.runtime_context import is_control_broadcast_local
+
+        if is_control_broadcast_local():
+            raise UpdateRejected(
+                f"Updating {key} needs control requests broadcast over the TP group; "
+                "start without --enable-dp-attention-local-control-broadcast."
+            )
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_depmk_back(self, key: str, value: Any) -> None:
+        import time
+
+        from sglang.srt.kernel_plugins.nvidia import depmk_back_binding
+
+        before = envs.SGLANG_DEPMK_BACK.get()
+        envs.SGLANG_DEPMK_BACK.set(int(value))
+        self.scheduler.wait_for_launched_forward()
+        depmk_back_binding.engaged_calls = 0
+        t0 = time.perf_counter()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; target decode/verify graphs recaptured in "
+            f"{time.perf_counter() - t0:.1f} s; DEP back calls while capturing: "
+            f"{depmk_back_binding.engaged_calls}"
         )
         return None
 

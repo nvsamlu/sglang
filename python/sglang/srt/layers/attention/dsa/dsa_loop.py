@@ -924,8 +924,18 @@ def forward_fused_h64_decode(
         tile_keys=tile_keys,
         stages=stages,
         use_pdl=prep is not None,
+        early_trigger=_depmk_early_trigger(num_rows),
     )
     return out.view(num_rows, 1, FUSED_H64_HEADS, -1)
+
+
+def _depmk_early_trigger(num_rows: int) -> bool:
+    """depmk-1 (campaign): SGLANG_DEPMK_BACK=2 lets the DepBack pair launch at the h64 attention's entry."""
+    if not envs.SGLANG_DEPMK_BACK.get():
+        return False
+    from sglang.srt.kernel_plugins.nvidia import depmk_back_binding
+
+    return depmk_back_binding.early_trigger(num_rows)
 
 
 def _split_decode_call(

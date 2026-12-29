@@ -1802,6 +1802,11 @@ class Envs:
     # 0: stock. 2: also compare each
     # layer's first engaged call against stock (log only). kernel_plugins/nvidia/glm54_dep_front.py.
     SGLANG_GLM54_DEP_FRONT = EnvInt(0)
+    # depmk-1 (campaign) DEP-S2: GLM-5.4 attention-TP1 (DEP, 64 heads) captured decode / verify, 1-16 rows, FlashInfer
+    # CuTe-DSL MXFP8 o_proj: W_UV + MXFP8 + o_proj as one persistent kernel (sgl-nvidia-mega persist/dep_back) in
+    # place of bf16_bmm_small_m_mxfp8 (or bmm + quantize) -> split-K GEMM; served weights read in place; bit-identical
+    # at <= 8 rows. kernel_plugins/nvidia/depmk_back_binding.py; the depmk_back set_internal_state key recaptures.
+    SGLANG_DEPMK_BACK = EnvInt(0)
     # With SGLANG_GLM54_DEP_FRONT: whether the front slots' input norm triggers PDL at its start
     # (the front's weight prologue then overlaps the norm and the MoE tail). Default off: at DEP4
     # it slowed every target-forward MegaMoE by +22-38 us (depk3 dfab1/dfab2, two servers), a

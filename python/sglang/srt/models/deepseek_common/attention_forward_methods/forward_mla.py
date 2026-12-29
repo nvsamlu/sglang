@@ -2234,6 +2234,12 @@ class DeepseekMLAForwardMixin:
                 )
                 if fused_out is not None:
                     return _absorb_output_tail(self, fused_out, topk_indices)
+            if envs.SGLANG_DEPMK_BACK.get():
+                from sglang.srt.kernel_plugins.nvidia import depmk_back_binding
+
+                fused_out = depmk_back_binding.run(self, attn_output, forward_batch)
+                if fused_out is not None:
+                    return _absorb_output_tail(self, fused_out, topk_indices)
             if (
                 get_is_capture_mode()
                 and not is_batch_invariant_mode_enabled()

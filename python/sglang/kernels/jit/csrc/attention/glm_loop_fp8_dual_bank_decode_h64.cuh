@@ -925,10 +925,13 @@ struct Cta {
   }
 };
 
-template <int kSplits, int kTileKeys, int kStages, bool kUsePDL>
+template <int kSplits, int kTileKeys, int kStages, bool kUsePDL, bool kEarlyTrigger>
 __global__ void __launch_bounds__(kThreads, 1)
     fp8_dual_bank_decode_h64_kernel(const __grid_constant__ Params params, const __grid_constant__ TensorMaps maps) {
   using CtaT = Cta<kSplits, kTileKeys, kStages, kUsePDL>;
+  // depmk-1 (campaign): trigger the dependent at entry, so a PDL consumer that streams weights before its
+  // griddepcontrol.wait (the DepBack pair) fills the SMs this grid leaves idle. Off: the implicit trigger at exit.
+  if constexpr (kEarlyTrigger) device::PDLTriggerSecondary<true>();
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   auto& smem = *reinterpret_cast<typename CtaT::Shared*>(smem_raw);
   const uint32_t tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -1047,12 +1050,12 @@ __global__ void __launch_bounds__(kThreads, 1)
  * \tparam kUsePDL launch with PDL: the setup and the key slot loads overlap the previous kernel, which must not
  *         write the slots; Q and any KV row it may write are read after it completes.
  */
-template <int kSplits, int kTileKeys = 64, int kStages = 4, bool kUsePDL = false>
+template <int kSplits, int kTileKeys = 64, int kStages = 4, bool kUsePDL = false, bool kEarlyTrigger = false>
 struct GlmLoopFp8DualBankDecodeH64 {
   static_assert(kSplits >= 1 && kSplits <= 16);
   static constexpr int kMaxSlots = device::glm_loop_fp8_h64::kMaxSlotsForSplits<kSplits>;
   static constexpr auto kKernel =
-      device::glm_loop_fp8_h64::fp8_dual_bank_decode_h64_kernel<kSplits, kTileKeys, kStages, kUsePDL>;
+      device::glm_loop_fp8_h64::fp8_dual_bank_decode_h64_kernel<kSplits, kTileKeys, kStages, kUsePDL, kEarlyTrigger>;
   static constexpr std::size_t kSmemBytes =
       sizeof(device::glm_loop_fp8_h64::SharedStorage<kTileKeys, kStages, kMaxSlots>);
   static constexpr bool kOversizedSmem = kSmemBytes > 232448;  // over 227 KB: SM107's oversized mode
