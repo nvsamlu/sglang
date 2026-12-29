@@ -516,6 +516,19 @@ class SchedulerInternalStateController:
         draft-extend graphs and the target decode / verify graphs. Idle only."""
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 512:
             raise UpdateRejected(f"{key} must be an integer mask in [0, 512), got {value!r}.")
+        from sglang.srt.runtime_context import is_control_broadcast_local
+
+        if is_control_broadcast_local():
+            # The switch recaptures graphs (GPU + gloo collectives), so every rank must
+            # take it in the same scheduler iteration. With local control broadcast each
+            # DP group receives control requests on its own, a rank can start the
+            # recapture while the others sit in the per-iteration DP sync, and both hang
+            # (dftd-ab3 / dftd-ab32, 12-29 02:28Z). Every rank sees the same setting, so
+            # every rank rejects.
+            raise UpdateRejected(
+                f"Updating {key} needs control requests broadcast over the TP group; "
+                "start without --enable-dp-attention-local-control-broadcast."
+            )
         if not self.scheduler.is_fully_idle():
             raise UpdateRejected(
                 f"Updating {key} is rejected while requests are in flight; retry "
