@@ -291,6 +291,10 @@ class SchedulerInternalStateController:
             "dftd_eplb_place": _UpdateHandler(
                 self._validate_dftd_eplb_place, self._apply_dftd_eplb_place
             ),
+            "dg_mega_moe_wide_tile": _UpdateHandler(
+                self._validate_dg_mega_moe_wide_tile,
+                self._apply_dg_mega_moe_wide_tile,
+            ),
         }
 
     _PREFILL_SHARE_ENVS = {
@@ -646,6 +650,47 @@ class SchedulerInternalStateController:
         )
         return None
 
+    # engine-1 measurement switch (same-server A/Bs only; never in a recipe).
+    def _validate_dg_mega_moe_wide_tile(self, key: str, value: Any) -> None:
+        """Sets DG_MEGA_MOE_DECODE_WIDE_TILE (DeepGEMM MegaMoE decode BLOCK_M rule for
+        MXFP8FP4 at <= 16 local experts: 1 on, the default; 0 the mean-sized tile) in
+        every rank's process, then recaptures the graphs as the dftd switch does. The
+        MegaMoE buffers are sized for every candidate BLOCK_M. Idle only."""
+        if isinstance(value, bool) or value not in (0, 1):
+            raise UpdateRejected(f"{key} must be 0 or 1, got {value!r}.")
+        self._validate_dftd("dftd", 0)
+
+    def _apply_dg_mega_moe_wide_tile(self, key: str, value: Any) -> None:
+        import os
+        import time
+
+        self.scheduler.wait_for_launched_forward()
+        before = os.environ.get("DG_MEGA_MOE_DECODE_WIDE_TILE", "1")
+        os.environ["DG_MEGA_MOE_DECODE_WIDE_TILE"] = str(int(value))
+        probe = _dg_decode_block_m_probe()
+        t0 = time.perf_counter()
+        spec = self.scheduler.draft_worker
+        dw = getattr(spec, "_draft_worker", None)
+        if dw is not None and hasattr(dw, "_capture_cuda_graphs"):
+            from sglang.srt.configs.model_execution import draft_model_scope
+            from sglang.srt.speculative.spec_utils import (
+                draft_pp_context,
+                draft_tp_context,
+            )
+
+            with (
+                draft_pp_context(),
+                draft_tp_context(dw.parallel_layout),
+                draft_model_scope(),
+            ):
+                dw._capture_cuda_graphs()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; DeepGEMM decode BLOCK_M now {probe}; "
+            f"graphs recaptured in {time.perf_counter() - t0:.1f} s"
+        )
+        return None
+
     def _validate_dftd_eplb_place(self, key: str, value: Any) -> None:
         """1: run the engine's own EPLB rebalance now (placement from its live
         recorder window, as the periodic trigger does); 0: restore the default
@@ -759,6 +804,33 @@ class _UpdateHandler:
         self.validate = validate
         self.apply = apply
         self.accepts_none = accepts_none
+
+
+def _dg_decode_block_m_probe() -> str:
+    """BLOCK_M DeepGEMM picks now for fp8xfp8 MegaMoE at 256 experts / top-8 over the
+    ranks' EP width, at 13 / 16 / 19 rows x 8 tokens per rank (DEP16 B13-19 at K7):
+    shows the env switch took effect in this process."""
+    try:
+        import deep_gemm
+
+        from sglang.srt.runtime_context import get_parallel
+
+        ranks = int(get_parallel().moe_ep_size or 1)
+        out = []
+        for b in (13, 16, 19):
+            n = b * 8
+            block_m = deep_gemm.get_block_m_for_mega_moe(
+                num_ranks=ranks,
+                num_experts=256,
+                num_max_tokens_per_rank=8192,
+                num_tokens=n,
+                num_topk=8,
+                mma_type="fp8xfp8",
+            )
+            out.append(f"B{b}:{block_m}")
+        return f"EP{ranks} " + " ".join(out)
+    except Exception as e:  # noqa: BLE001
+        return f"probe failed: {e!r}"
 
 
 def _override(key: str, value: Any) -> Dict[str, Any]:
