@@ -53,12 +53,14 @@ struct DftdA2AParams {
 
 inline constexpr uint32_t kDftdA2ACTASize = 1024;
 
-template <bool kUsePDL, uint32_t kWorldSize, bool kOutBF16 = false>
+// kVecBytes 16 (shard % 8 == 0) or 8 (shard % 4 == 0, e.g. DEP64's 154880 / 64 = 2420).
+template <bool kUsePDL, uint32_t kWorldSize, bool kOutBF16 = false, uint32_t kVecBytes = 16>
 __global__ __launch_bounds__(kDftdA2ACTASize, 1) void dftd_a2a_push_kernel(
     const __grid_constant__ DftdA2AParams<kWorldSize> params) {
   using namespace device;
   using T = bf16_t;
-  constexpr uint32_t kVecSize = 16 / sizeof(T);  // 8 BF16 per 16-byte vector
+  static_assert(kVecBytes == 16 || kVecBytes == 8);
+  constexpr uint32_t kVecSize = kVecBytes / sizeof(T);  // 8 (or 4) BF16 per vector
   using vec_t = device::AlignedVector<packed_t<T>, kVecSize / 2>;
   using Lamport = distributed::LamportTrait<T, kVecSize, /*kAtom=*/4>;
 
@@ -77,7 +79,11 @@ __global__ __launch_bounds__(kDftdA2ACTASize, 1) void dftd_a2a_push_kernel(
     vec_t vec;
     vec.load(params.input, vid);
     Lamport::clear_pos_zero(vec.data());
-    ptx::st_relaxed_16B(vec, epoch.slot_ptr(dst, params.rank), within);
+    if constexpr (kVecBytes == 16) {
+      ptx::st_relaxed_16B(vec, epoch.slot_ptr(dst, params.rank), within);
+    } else {
+      ptx::st_relaxed_8B(vec, epoch.slot_ptr(dst, params.rank), within);
+    }
   }
 
   const auto poll_base = epoch.slot_ptr(params.rank);
@@ -91,10 +97,17 @@ __global__ __launch_bounds__(kDftdA2ACTASize, 1) void dftd_a2a_push_kernel(
     const auto [src, within] = math::div(vid, params.block_div);
     const auto [row, cvec] = math::div(within, params.row_div);
     vec_t vec;
-    do {
-      ptx::ld_relaxed_16B(vec, poll_base, src * slot_vecs + within);
-    } while (Lamport::has_pos_zero(vec.data()));
-    ptx::st_global_16B(pos_zero_vec, poll_base, src * slot_vecs + within);
+    if constexpr (kVecBytes == 16) {
+      do {
+        ptx::ld_relaxed_16B(vec, poll_base, src * slot_vecs + within);
+      } while (Lamport::has_pos_zero(vec.data()));
+      ptx::st_global_16B(pos_zero_vec, poll_base, src * slot_vecs + within);
+    } else {
+      do {
+        ptx::ld_relaxed_8B(vec, poll_base, src * slot_vecs + within);
+      } while (Lamport::has_pos_zero(vec.data()));
+      ptx::st_relaxed_8B(pos_zero_vec, poll_base, src * slot_vecs + within);
+    }
     const auto col = src * params.shard + cvec * kVecSize;
     if constexpr (kOutBF16) {
       // BF16 out (EHCOL): every shard is full width, the vector lands as received
@@ -112,8 +125,10 @@ __global__ __launch_bounds__(kDftdA2ACTASize, 1) void dftd_a2a_push_kernel(
     }
     if (col + kVecSize <= params.vocab) {
       auto* d4 = reinterpret_cast<float4*>(dst_row + col);
-      d4[0] = make_float4(vals[0], vals[1], vals[2], vals[3]);
-      d4[1] = make_float4(vals[4], vals[5], vals[6], vals[7]);
+#pragma unroll
+      for (uint32_t q = 0; q < kVecSize / 4; ++q) {
+        d4[q] = make_float4(vals[4 * q], vals[4 * q + 1], vals[4 * q + 2], vals[4 * q + 3]);
+      }
     } else {
 #pragma unroll
       for (uint32_t k = 0; k < kVecSize; ++k) {

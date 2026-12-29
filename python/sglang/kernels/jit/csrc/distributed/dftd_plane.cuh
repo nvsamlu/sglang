@@ -174,12 +174,14 @@ struct DftdPlane {
     const auto vocab = static_cast<uint32_t>(V.unwrap());
     const auto rows = static_cast<uint32_t>(R.unwrap());
     CHECK_HOST(RW.unwrap() == static_cast<int64_t>(rows) * kWorldSize);
-    CHECK_HOST(shard % 8 == 0);
+    CHECK_HOST(shard % 4 == 0) << "shard width " << shard << " must be a multiple of 4";
     CHECK_HOST(vocab <= shard * kWorldSize && vocab > shard * (kWorldSize - 1));
     CHECK_HOST(LD.unwrap() % 4 == 0);
     CHECK_HOST(reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(in.data_ptr()) % 16 == 0);
     CHECK_HOST(static_cast<int64_t>(rows) * shard * 2 <= slot_bytes);
-    const auto row_vecs = shard / 8;
+    // 16-byte vectors when the shard allows, else 8-byte (e.g. DEP64: 154880 / 64 = 2420)
+    const bool wide = shard % 8 == 0;
+    const auto row_vecs = shard / (wide ? 8 : 4);
     const auto block_vecs = rows * row_vecs;
     const auto num_vecs = block_vecs * kWorldSize;
     const auto params = DftdA2AParams<kWorldSize>{
@@ -196,8 +198,13 @@ struct DftdPlane {
         .ws = make_ws<kWorldSize>(peers, counter, mc, slot_bytes),
     };
     const auto blocks = static_cast<uint32_t>(num_blocks);
-    LaunchKernel(blocks, block_size_for(num_vecs, blocks), device_.unwrap())
-        .enable_pdl(kUsePDL)(dftd_a2a_push_kernel<kUsePDL, kWorldSize>, params);
+    if (wide) {
+      LaunchKernel(blocks, block_size_for(num_vecs, blocks), device_.unwrap())
+          .enable_pdl(kUsePDL)(dftd_a2a_push_kernel<kUsePDL, kWorldSize, false, 16>, params);
+    } else {
+      LaunchKernel(blocks, block_size_for(num_vecs, blocks), device_.unwrap())
+          .enable_pdl(kUsePDL)(dftd_a2a_push_kernel<kUsePDL, kWorldSize, false, 8>, params);
+    }
   }
 
   // EHCOL: column-shard outputs [W * R, S] (BF16) -> this rank's [R, W * S] (BF16, contiguous), no cast.

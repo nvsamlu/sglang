@@ -109,7 +109,7 @@ class DftdPlane:
             local_logits.dtype != torch.bfloat16
             or local_logits.dim() != 2
             or local_logits.shape[0] != local_rows * w
-            or local_logits.shape[1] % 8
+            or local_logits.shape[1] % 4  # 16-byte vectors at % 8, else 8-byte (DEP64)
             or local_rows * local_logits.shape[1] * 2 > self.slot_bytes
         ):
             return None
