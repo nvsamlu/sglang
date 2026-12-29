@@ -56,10 +56,20 @@ def test_h64_wuk_matches_stock_bmm(m, warps, monkeypatch):
     ref = torch.einsum("mhk,hkn->mhn", x.float(), w.float())
     assert out.shape == (m, H, N) and out.dtype == torch.bfloat16
 
-    # At most 1 bf16 ulp from the stock bmm, and rarely.
+    # Q2: both accumulate the same bf16 products in fp32, in another order. The fp32 results differ by at most the
+    # reorder bound K * 2^-24 * sum|x||w| (absolute: large next to an output that nearly cancels), and each is then
+    # rounded to bf16 (one bf16 ulp of the output). Differences stay rare.
     diff = (out.float() - stock.float()).abs()
-    ulp = torch.finfo(torch.bfloat16).eps * stock.float().abs().clamp_min(1e-30)
-    assert bool((diff <= ulp * 1.0001 + 1e-30).all()), float((diff / ulp).max())
+    mag = torch.maximum(out.float().abs(), stock.float().abs())
+    ulp = torch.finfo(torch.bfloat16).eps * mag
+    reorder = K * 2.0**-24 * torch.einsum("mhk,hkn->mhn", x.float().abs(), w.float().abs())
+    tol = ulp * 1.0001 + reorder
+    worst = int((diff - tol).argmax())
+    assert bool((diff <= tol).all()), (
+        float(diff.flatten()[worst]), float(tol.flatten()[worst]), float(stock.flatten()[worst]),
+    )
+    print(f"m={m} warps={warps}: differing {float((diff > 0).float().mean()):.5f}, max diff/ulp "
+          f"{float((diff / ulp.clamp_min(1e-30)).max()):.2f}, max diff/tol {float((diff / tol).max()):.3f}")
     assert float((diff > 0).float().mean()) < 0.02
 
     # As close to fp32 as the stock path.
