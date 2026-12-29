@@ -260,6 +260,10 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # from its frontend (see ``IntakeCounter``)
     total_received_reqs: int = 0
     total_received_tokens: int = 0
+    # Generation requests (health checks excluded) this rank took in from its
+    # data-parallel controller, cumulative; 0 unless SGLANG_DP_BUDGET_INFLIGHT
+    # (the controller's DPBudget subtracts it from what it sent the rank).
+    total_dpc_received_reqs: int = 0
     # Cumulative L3 storage-prefetch tokens: storage-hit tokens L3 queries
     # returned, and those that did not become a usable prefetch, by reason
     # (sglang:storage_prefetch_*_tokens_total). None without storage metrics.

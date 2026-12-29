@@ -69,6 +69,8 @@ class SchedulerLoadInquirer:
     ) = None
     # The requests taken in from the frontend (``SchedulerRequestReceiver``).
     get_received: Callable[[], IntakeCounter] | None = None
+    # SGLANG_DP_BUDGET_INFLIGHT: the requests taken in from the DP controller.
+    get_dpc_received: Callable[[], IntakeCounter] | None = None
     get_storage_metrics_collector: (
         Callable[[], StorageMetricsCollector | None] | None
     ) = None
@@ -332,6 +334,9 @@ class SchedulerLoadInquirer:
             total_prefill_busy_us=self.get_total_prefill_busy_us(),
             total_received_reqs=received.reqs,
             total_received_tokens=received.tokens,
+            total_dpc_received_reqs=(
+                self.get_dpc_received().reqs if self.get_dpc_received is not None else 0
+            ),
             total_storage_prefetch_hit_tokens=storage_hit_tokens,
             total_storage_prefetch_unfulfilled_tokens=storage_unfulfilled_tokens,
             total_backuped_tokens=backuped_tokens,

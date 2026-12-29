@@ -38,6 +38,7 @@ from sglang.srt.managers.io_struct import (
     tokenized_requests,
 )
 from sglang.srt.managers.load_snapshot import IntakeCounter
+from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.managers.mm_utils import (
     discard_shm_features,
     has_shm_features,
@@ -113,6 +114,10 @@ class SchedulerRequestReceiver:
     # The generation requests taken in from a TokenizerManager, for the load
     # snapshot; in rust_server_mode the ``RustServer`` counts them instead.
     received: IntakeCounter = field(default_factory=IntakeCounter)
+    # SGLANG_DP_BUDGET_INFLIGHT: every generation request taken in from the
+    # data-parallel controller (health checks excluded), for its DPBudget.
+    dpc_received: IntakeCounter = field(default_factory=IntakeCounter)
+    _count_dpc: bool = field(init=False)
     use_multimodal_ipc: bool = field(default_factory=lambda: uses_multimodal_ipc())
     batch_wire: Any = field(init=False)
     _broadcast_wire: dict[str, Any] = field(init=False)
@@ -127,6 +132,7 @@ class SchedulerRequestReceiver:
             wire = pickle
             broadcast_wire = {}
         object.__setattr__(self, "batch_wire", wire)
+        object.__setattr__(self, "_count_dpc", envs.SGLANG_DP_BUDGET_INFLIGHT.get())
         object.__setattr__(self, "_broadcast_wire", broadcast_wire)
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
@@ -241,10 +247,13 @@ class SchedulerRequestReceiver:
         rank, or all with one rank. On the rank that publishes the load
         snapshot, before anything can hold or drop them."""
         count_all = get_parallel().num_dp_ranks == 1
+        count_dpc = self._count_dpc and not count_all
         for recv_req in recv_reqs:
             for req in tokenized_requests(recv_req):
                 if count_all or req.routed_dp_rank is not None:
                     self.received.add(num_input_tokens(req))
+                if count_dpc and not is_health_check_generate_req(req):
+                    self.dpc_received.add(num_input_tokens(req))
 
     def _broadcast_reqs_across_ranks(
         self, recv_reqs: Optional[List], local_reqs: Optional[List] = None

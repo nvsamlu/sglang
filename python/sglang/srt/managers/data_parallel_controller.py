@@ -130,6 +130,13 @@ class DPBudget:
         # KV capacity per rank (tokens) from the load snapshot; 0 = unknown
         self.max_total_tokens = [0] * num_dp_ranks
         self.kv_headroom_frac = envs.SGLANG_DP_BALANCE_KV_HEADROOM_FRAC.get()
+        # SGLANG_DP_BUDGET_INFLIGHT: requests sent per rank (cumulative) and the
+        # rank's own received count in its last snapshot; their difference is
+        # still in flight and counts on top of the snapshot's running + waiting.
+        self.inflight = envs.SGLANG_DP_BUDGET_INFLIGHT.get()
+        self.dispatched = [0] * num_dp_ranks
+        self.received = [0] * num_dp_ranks
+        self._tie_start = 0
 
     def update_budget(self, loads):
         """Update budget from shm snapshots, skipping stale reads."""
@@ -140,6 +147,14 @@ class DPBudget:
             self.total_requests[load.dp_rank] = (
                 load.num_running_reqs + load.num_waiting_reqs
             )
+            if self.inflight:
+                rank = load.dp_rank
+                received = int(load.total_dpc_received_reqs or 0)
+                if received < self.received[rank]:
+                    # The rank's counter restarted: assume nothing in flight.
+                    self.dispatched[rank] = received
+                self.received[rank] = received
+                self.total_requests[rank] += max(0, self.dispatched[rank] - received)
             self.total_tokens[load.dp_rank] = load.num_total_tokens
             self.max_total_tokens[load.dp_rank] = max(0, int(load.max_total_num_tokens or 0))
 
@@ -155,27 +170,42 @@ class DPBudget:
             or self.total_tokens[i] + estimated_tokens <= keep * self.max_total_tokens[i]
         ]
 
+    def note_sent(self, rank: int) -> None:
+        """A request was sent to ``rank`` (any route the rank's receiver counts)."""
+        if self.inflight:
+            self.dispatched[rank] += 1
+
+    def _tie(self, i: int) -> int:
+        # Ties go to the first rank at or after a start that moves past each pick
+        # (stock: the lowest rank, which stacks bursts on the low ranks).
+        return (i - self._tie_start) % self.num_dp_ranks if self.inflight else i
+
     def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
         room = self._kv_room_ranks(estimated_tokens)
         if room is not None and not room:
             # Every rank is short of KV: the one with the fewest KV tokens frees first
             target_rank = min(
                 range(self.num_dp_ranks),
-                key=lambda i: (self.total_tokens[i], self.total_requests[i]),
+                key=lambda i: (self.total_tokens[i], self.total_requests[i], self._tie(i)),
             )
         elif method == LoadBalanceMethod.TOTAL_REQUESTS:
-            if room is None:
+            if room is None and not self.inflight:
                 target_rank = self.total_requests.index(min(self.total_requests))
             else:
-                target_rank = min(room, key=lambda i: (self.total_requests[i], i))
+                target_rank = min(
+                    range(self.num_dp_ranks) if room is None else room,
+                    key=lambda i: (self.total_requests[i], self._tie(i)),
+                )
         elif method == LoadBalanceMethod.TOTAL_TOKENS:
             # Use total_requests as a tie-breaker when total_tokens are equal
             target_rank = min(
                 range(self.num_dp_ranks) if room is None else room,
-                key=lambda i: (self.total_tokens[i], self.total_requests[i]),
+                key=lambda i: (self.total_tokens[i], self.total_requests[i], self._tie(i)),
             )
         else:
             return None
+        if self.inflight:
+            self._tie_start = (target_rank + 1) % self.num_dp_ranks
 
         # Increment the load of that worker by one as a heuristic
         self.total_requests[target_rank] += 1
@@ -1043,6 +1073,7 @@ class DataParallelController:
                 raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
             sock_send(self.workers[rank], req)
+            self.dp_budget.note_sent(rank)
             return True
         return False
 
@@ -1098,7 +1129,9 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_REQUESTS,
             estimated_tokens=self._estimated_prompt_tokens(req),
         )
-        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+        slot = self._redirect_if_draining(target_worker)
+        sock_send(self.workers[slot], req)
+        self.dp_budget.note_sent(slot)
 
     def total_tokens_scheduler(self, req: Req):
         self._maybe_drop_routed_dp_rank(req)
@@ -1111,7 +1144,9 @@ class DataParallelController:
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
-        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+        slot = self._redirect_if_draining(target_worker)
+        sock_send(self.workers[slot], req)
+        self.dp_budget.note_sent(slot)
 
     def _redirect_if_draining(self, slot: int) -> int:
         """Move a pick from the full worker set off a draining slot, round-robin."""

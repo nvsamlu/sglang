@@ -987,6 +987,11 @@ class Envs:
     # plus this controller's placements since) would exceed (1 - frac) of capacity with the request's prompt; if no rank
     # fits, take the one with the fewest KV tokens. Unset or negative: off (stock behaviour).
     SGLANG_DP_BALANCE_KV_HEADROOM_FRAC = EnvFloat(-1.0)
+    # DP balancing (total_requests / total_tokens): also count the requests this controller sent to a rank that the
+    # rank's last load snapshot has not received yet (dispatched - received, per rank; a snapshot otherwise overwrites
+    # every placement since it was taken, so a burst stacks on the ranks that looked idle), and break ties from a
+    # rotating start rank instead of the lowest one. Off: stock.
+    SGLANG_DP_BUDGET_INFLIGHT = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
     # Highest PD control-plane header version to advertise and speak; 0 falls
     # back to every backend's legacy frames. Unset: all the backend supports.

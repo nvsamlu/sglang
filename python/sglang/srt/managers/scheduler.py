@@ -3528,6 +3528,7 @@ class Scheduler(
                 if self.rust_server is not None
                 else self.request_receiver.received
             ),
+            get_dpc_received=lambda: self.request_receiver.dpc_received,
             get_storage_metrics_collector=lambda: (
                 self.tree_cache.storage_metrics_collector
             ),
