@@ -196,6 +196,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
         self.ep_fp8_block_max_tokens = model_ep_fp8_block_max_tokens(model_runner.model)
         self.max_num_token = self.max_bs * self.captured_req_width
+        from sglang.srt.speculative.draft_pad_mask import make_draft_pad_mask
+
+        self.draft_pad_mask = make_draft_pad_mask(model_runner.device)
 
         # Attention backend init
         self.draft_attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
@@ -529,6 +532,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         num_seqs = size  # EAGLE legacy name
         buffers = self.buffers
         num_tokens = num_seqs * self.captured_req_width
+        if self.draft_pad_mask is not None:
+            self.draft_pad_mask.fill_(num_tokens)
 
         # Graph inputs
         req_pool_indices = buffers.req_pool_indices[:num_seqs]
@@ -633,6 +638,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             capture_hidden_mode=(
                 spec_info.capture_hidden_mode if spec_info else CaptureHiddenMode.NULL
             ),
+            num_token_non_padded=self.draft_pad_mask,
         )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
         if (
@@ -878,7 +884,12 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     buffers.dsa_seed_topk[:raw_bs].copy_(seed)
             else:
                 buffers.dsa_seed_topk[:raw_bs].zero_()
-        # TODO(ch-wan): support num_token_non_padded
+        if self.draft_pad_mask is not None:
+            from sglang.srt.speculative.draft_pad_mask import draft_live_rows
+
+            self.draft_pad_mask.fill_(
+                draft_live_rows(forward_batch, raw_bs * self.captured_req_width)
+            )
         if self.require_gathered_buffer:
             buffers.global_num_tokens_gpu.fill_(bs * self.captured_req_width)
             buffers.global_num_tokens_for_logprob_gpu.fill_(

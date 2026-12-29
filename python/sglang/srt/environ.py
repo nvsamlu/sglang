@@ -1807,6 +1807,11 @@ class Envs:
     # place of bf16_bmm_small_m_mxfp8 (or bmm + quantize) -> split-K GEMM; served weights read in place; bit-identical
     # at <= 8 rows. kernel_plugins/nvidia/depmk_back_binding.py; the depmk_back set_internal_state key recaptures.
     SGLANG_DEPMK_BACK = EnvInt(0)
+    # engine-2 (campaign) v7.6g: EAGLE draft decode / extend graphs carry num_token_non_padded under
+    # attention TP 1 + EP, so their padded rows (an idle DP rank: all rows) route to no expert in the
+    # draft layer's MoE, as the target's graphs do. speculative/draft_pad_mask.py. Default off until
+    # a DEP A/B; live rows are unchanged.
+    SGLANG_OPT_DRAFT_MOE_PAD_MASK = EnvBool(False)
     # With SGLANG_GLM54_DEP_FRONT: whether the front slots' input norm triggers PDL at its start
     # (the front's weight prologue then overlaps the norm and the MoE tail). Default off: at DEP4
     # it slowed every target-forward MegaMoE by +22-38 us (depk3 dfab1/dfab2, two servers), a
