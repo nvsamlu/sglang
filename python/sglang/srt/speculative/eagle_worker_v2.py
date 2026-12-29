@@ -159,15 +159,26 @@ _is_xpu = is_xpu()
 logger = logging.getLogger(__name__)
 
 # draft-glue D: fold the per-step mrope_positions.add_(1) into the topk=1 finalize.
-_FOLD_DRAFT_MROPE_ADD = __import__("os").environ.get(
-    "SGLANG_OPT_FOLD_DRAFT_MROPE_ADD", "0"
-).lower() in ("1", "true", "yes")
+# Unset: on only under the SGLANG_DFTD GLUE bit. "1": on. An explicit "0" turns it off even
+# under GLUE (the fold only acts on the greedy top-1 draft branch, so recipes may keep it off).
+_FOLD_DRAFT_MROPE_ADD_ENV = (
+    __import__("os").environ.get("SGLANG_OPT_FOLD_DRAFT_MROPE_ADD", "").strip().lower()
+)
+_FOLD_DRAFT_MROPE_ADD = _FOLD_DRAFT_MROPE_ADD_ENV in ("1", "true", "yes")
+_FOLD_DRAFT_MROPE_ADD_OFF = _FOLD_DRAFT_MROPE_ADD_ENV in ("0", "false", "no")
 
 
 def _dftd_glue() -> bool:
     from sglang.srt.utils import dftd_flags
 
     return dftd_flags.on(dftd_flags.GLUE)
+
+
+def _fold_draft_mrope_add() -> bool:
+    """Whether the greedy top-1 draft finalize also advances the MRoPE rows (bit-exact either way)."""
+    if _FOLD_DRAFT_MROPE_ADD_OFF:
+        return False
+    return _FOLD_DRAFT_MROPE_ADD or _dftd_glue()
 
 
 def _select_spec_graph_runner_cls(
@@ -1087,7 +1098,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     elif _is_cuda or _is_hip:
                         fold_mrope = (
                             mrope_commit
-                            if _FOLD_DRAFT_MROPE_ADD or _dftd_glue()
+                            if _fold_draft_mrope_add()
                             else None
                         )
                         topk_p, topk_index = draft_topk1_postprocess(
