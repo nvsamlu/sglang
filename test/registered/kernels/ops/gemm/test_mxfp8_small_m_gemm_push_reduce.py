@@ -100,8 +100,8 @@ def test_push_reduce_env_gate(monkeypatch):
         with field.override(value):
             assert mod.default_push_reduce() is want, value
     monkeypatch.setattr(ps, "model_parallel_is_initialized", lambda: True)
-    # (TP world size, attention TP size): TP4 / TP8 / TP16, DEP16 / DEP32 (attention DP), TP32 with attention DP 2
-    for world, attn_tp, want in ((4, 4, False), (8, 8, False), (16, 16, True), (16, 1, False), (32, 1, False), (32, 16, True)):
+    # (TP world size, attention TP size): TP2 / TP4 / TP8 / TP16, DEP4 / DEP16 / DEP32 (attention DP), TP32 with attention DP 2
+    for world, attn_tp, want in ((2, 2, False), (4, 4, False), (8, 8, False), (16, 16, True), (4, 1, True), (16, 1, True), (32, 1, True), (32, 16, True)):
         monkeypatch.setattr(ps, "get_tensor_model_parallel_world_size", lambda world=world: world)
         monkeypatch.setattr(rc, "get_parallel", lambda attn_tp=attn_tp: types.SimpleNamespace(attn_tp_size=attn_tp))
         with field.override("auto"):

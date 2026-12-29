@@ -29,17 +29,15 @@ _SM100_SMALL_M_CONFIGS_LE16: dict[tuple[int, int], tuple[int, int, int]] = {
 }
 
 
-# SGLANG_MXFP8_SMALL_M_PUSH_REDUCE=auto: push from this ATTENTION tensor-parallel size up (in-server A/Bs, tpmk 12-29:
-# TP16 K5 B1/B2 decode cycles won; TP8 K3 B1 did not clear >= 0 against routing-content noise). Keyed on the attention
-# TP width, not the TP world size, so attention-DP layouts (DEP16 / DEP32: world 16 / 32, attention TP 1) are not
-# pushed by an unset env on a topology nobody measured; their recipes set the env explicitly.
+# auto: push where it was measured to win. Attention TP >= 16 (TP16: -0.21..-0.32 ms/cycle) and attention TP 1
+# (DEP: eng-dep4-v76b2 non-MoE -0.06 B1 / -0.12 B2 at DEP4 K7); attention TP 4 / 8 pull (TP8 K3 B1 +0.32 with push).
 _PUSH_REDUCE_AUTO_MIN_TP = 16
 
 
 def default_push_reduce() -> bool:
     """SGLANG_MXFP8_SMALL_M_PUSH_REDUCE: the split-K st.async push reduce of the small-M kernels (mxfp8_small_m_gemm,
     mxfp8_small_m_gemm_push) instead of the cluster-barrier pull reduce; bit-identical outputs. "1" / "0" force it;
-    "auto" (default) pushes at attention tensor-parallel size >= _PUSH_REDUCE_AUTO_MIN_TP, and outside a server (no
+    "auto" (default) pushes at attention tensor-parallel size >= _PUSH_REDUCE_AUTO_MIN_TP or == 1 (DEP), and outside a server (no
     TP group: kernel tests, tools) takes the kernel default, push."""
     from sglang.srt.environ import envs
 
@@ -54,7 +52,8 @@ def default_push_reduce() -> bool:
         return True
     from sglang.srt.runtime_context import get_parallel
 
-    return get_parallel().attn_tp_size >= _PUSH_REDUCE_AUTO_MIN_TP
+    attn_tp = get_parallel().attn_tp_size
+    return attn_tp >= _PUSH_REDUCE_AUTO_MIN_TP or attn_tp == 1
 
 
 def is_supported_arch() -> bool:
