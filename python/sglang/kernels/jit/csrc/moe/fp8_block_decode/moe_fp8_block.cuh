@@ -1602,7 +1602,10 @@ SGL_DEVICE void moe_kernel_impl(
   // moek-3 CM state (uniform over the grid: every CTA routed the same keys). cm: the cluster mode is on for this launch;
   // cm_live: this CTA's cluster has a virtual expert (cm_v); cm_rank = 2 cm_tile + cm_half; FC1 stages [fc1_st0, fc1_st1)
   // cmx-1 CM-3 (kG 3): rank t < 2 = FC1 tile t, K stages [0, 2/3); rank 2 (cm_k3) = the last third of both tiles
-  [[maybe_unused]] const bool cm = kCM && num_v <= gridDim.x / kG;
+  // cmx-1 P5: CM-3 engages at num_v <= gridDim.x / 3 - 1 = 45. At 46 working clusters some launches place a working
+  // cluster late (only 44-45 of the 46 co-resident 3-clusters are placed at launch: +12 us on those launches); 46 then
+  // takes the stock fallback that num_v >= 47 already takes (the same numerics as stock)
+  [[maybe_unused]] const bool cm = kCM && num_v + (kCM3 ? 1u : 0u) <= gridDim.x / kG;
   [[maybe_unused]] const uint32_t cm_rank = kCM ? cm_cluster_rank() : 0u;
   [[maybe_unused]] const uint32_t cm_v = blockIdx.x / kG;
   [[maybe_unused]] const bool cm_live = cm && cm_v < num_v;
