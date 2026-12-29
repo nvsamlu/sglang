@@ -154,6 +154,15 @@ struct Params {
   // Heads that exist (TP16: 4 < kHeads = 8). Group heads at or past it read a real head's query
   // (their scores stay finite) and store nothing.
   int valid_heads;
+  // Lamport output (kMode >= 1, 8-head kernel only; campaign a1-lite): `out` is the base of two halves
+  // `lamport_half` elements apart, and the half is bit 0 of the 32-bit word at `lamport_phase` (the high word of the
+  // consumer's phase counter), read after the PDL wait. The output words are the stock bf16x2 values, stored with
+  // st.relaxed.gpu so a consumer polling the half (0xFFFFFFFF = empty) sees each word land; a word is never
+  // 0xFFFFFFFF (bf16 RN yields the canonical NaN 0x7FFF, and the store maps an all-ones word to 0x7FFFFFFF anyway).
+  const uint32_t* lamport_phase;
+  int64_t lamport_half;
+  // kMode 2 (deadlock fuzz only): per-CTA delay in ns, [blockIdx.z * kCluster + cluster rank], before the stores.
+  const int32_t* skew_ns;
 };
 
 namespace ptx {
@@ -256,6 +265,22 @@ SGL_DEVICE void barrier_cluster_wait() {
   asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
 }
 
+SGL_DEVICE uint32_t ld_relaxed_gpu_u32(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
+SGL_DEVICE void st_relaxed_gpu_u32(void* p, uint32_t v) {
+  asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+SGL_DEVICE uint64_t globaltimer() {
+  uint64_t t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+
 SGL_DEVICE void cp_async_commit_group() {
   asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -332,8 +357,8 @@ static_assert(
     kDv * sizeof(float) * 16 <= sizeof(SharedStorage<16, 16>::kv_tile[0]), "the partial must fit in the KV tile");
 
 // A CTA's coordinates plus the steps both kernels share: barrier init, Q staging, KV tile loads
-// and the cluster merge.
-template <int kHeads, uint32_t kCluster>
+// and the cluster merge. kMode: 0 stock (plain output stores), 1 Lamport output half, 2 = 1 + fuzz skew.
+template <int kHeads, uint32_t kCluster, int kMode = 0>
 struct CtaContext {
   using Storage = SharedStorage<kHeads, kCluster>;
   static constexpr int kSliceDims = Storage::kSliceDims;
@@ -348,6 +373,7 @@ struct CtaContext {
   int lane_group;     // lane / 4, PTX's groupID in MMA fragments
   int lane_in_group;  // lane % 4, PTX's threadID_in_group
   int num_tiles;
+  bf16_t* lamport_out = nullptr;  // kMode >= 1: this call's half (set after the PDL wait)
 
   SGL_DEVICE CtaContext(const Params& p, Storage& s) : params(p), smem(s) {
     rank = static_cast<int>(ptx::cluster_ctarank());
@@ -492,6 +518,12 @@ struct CtaContext {
   // every rank waits for all bytes addressed to it, so no CTA exits while a push to it is in flight.
   SGL_DEVICE void merge_and_store() {
     ptx::mbar_wait(&smem.recv_bar, 0);
+    if constexpr (kMode == 2) {
+      const uint64_t delay = static_cast<uint32_t>(params.skew_ns[blockIdx.z * kCluster + rank]);
+      const uint64_t t0 = ptx::globaltimer();
+      while (ptx::globaltimer() - t0 < delay) {
+      }
+    }
     // An even power of two that divides kSliceDims, so a thread's dims stay in one head and
     // pair into bf16x2.
     constexpr int kDimsPerThread = kHeads * kSliceDims / kThreads >= 4 ? 4 : 2;
@@ -516,11 +548,24 @@ struct CtaContext {
           weighted_out[e] += weight * smem.recv_out[src][head][slice_dim + e];
       }
       const float inv = (row_ok && weight_sum > 0.f) ? 1.f / weight_sum : 0.f;
-      bf16_t* out = params.out + row * params.out_row_stride + (head_begin + head) * params.out_head_stride +
-                    rank * kSliceDims + slice_dim;
+      if constexpr (kMode == 0) {
+        bf16_t* out = params.out + row * params.out_row_stride + (head_begin + head) * params.out_head_stride +
+                      rank * kSliceDims + slice_dim;
 #pragma unroll
-      for (int e = 0; e < kDimsPerThread; e += 2)
-        *reinterpret_cast<bf16x2_t*>(out + e) = __floats2bfloat162_rn(weighted_out[e] * inv, weighted_out[e + 1] * inv);
+        for (int e = 0; e < kDimsPerThread; e += 2)
+          *reinterpret_cast<bf16x2_t*>(out + e) =
+              __floats2bfloat162_rn(weighted_out[e] * inv, weighted_out[e + 1] * inv);
+      } else {
+        bf16_t* out = lamport_out + row * params.out_row_stride + (head_begin + head) * params.out_head_stride +
+                      rank * kSliceDims + slice_dim;
+#pragma unroll
+        for (int e = 0; e < kDimsPerThread; e += 2) {
+          const bf16x2_t v = __floats2bfloat162_rn(weighted_out[e] * inv, weighted_out[e + 1] * inv);
+          uint32_t word = *reinterpret_cast<const uint32_t*>(&v);
+          word = word == 0xFFFFFFFFu ? 0x7FFFFFFFu : word;  // never the empty sentinel
+          ptx::st_relaxed_gpu_u32(out + e, word);
+        }
+      }
     }
   }
 };
@@ -532,10 +577,10 @@ struct CtaContext {
 //   P.V  A = V^T, 16 dims x 16 rows;            B = P^T, 16 rows x 8 heads  -> O^T [16 dims][8 heads]
 // so a lane's softmax state is heads 2 lane_in_group and 2 lane_in_group + 1 in both MMAs.
 // The heads are N because 8 heads as M would leave half of every 16-row MMA as padding.
-template <uint32_t kCluster>
+template <uint32_t kCluster, int kMode = 0>
 __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __grid_constant__ Params params) {
   constexpr int kHeads = 8;
-  using Context = CtaContext<kHeads, kCluster>;
+  using Context = CtaContext<kHeads, kCluster, kMode>;
   using Storage = typename Context::Storage;
   extern __shared__ __align__(128) uint8_t smem_raw[];
   Storage& smem = *reinterpret_cast<Storage*>(smem_raw);
@@ -547,6 +592,13 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h8_kernel(const __
   // then wait before touching global memory.
   cta.init_barriers();
   device::PDLWaitPrimary<true>();
+  if constexpr (kMode != 0) {
+    // The consumer flips the phase only after it has read every CTA's output, so this read (after the
+    // wait: the previous consumer is complete) sees this call's half; the value is used only by the stores.
+    const uint32_t phase = ptx::ld_relaxed_gpu_u32(params.lamport_phase) & 1u;
+    cta.lamport_out = params.out + static_cast<int64_t>(phase) * params.lamport_half;
+  }
+  // Unconditional: the consumer (BackTc) may launch only once every CTA here is resident.
   device::PDLTriggerSecondary<true>();
   const int slot0 = cta.num_tiles > 0 ? cta.load_slot(0) : -1;
   const int slot1 = cta.num_tiles > 1 ? cta.load_slot(1) : -1;
@@ -1015,15 +1067,18 @@ __global__ void __launch_bounds__(kThreads) fp8_sparse_decode_h16_kernel(const _
  *         head count must be a multiple of it.
  * \tparam kCluster       CTAs per (row, head group), 4, 8 or 16; each bank's Top-K count must be
  *         a multiple of it. Fewer CTAs each take more key tiles, and more clusters fit in a wave.
+ * \tparam kMode          0 stock (run); 1 Lamport output (run_lamport, 8 heads per group only); 2 = 1 plus a per-CTA
+ *         delay before the stores (deadlock fuzz only).
  */
-template <uint32_t kHeadsPerGroup, uint32_t kCluster>
+template <uint32_t kHeadsPerGroup, uint32_t kCluster, int kMode = 0>
 struct GlmLoopFp8SparseDecode {
   static_assert(kHeadsPerGroup == 8 || kHeadsPerGroup == 16);
   static_assert(kCluster == 4 || kCluster == 8 || kCluster == 16);
+  static_assert(kMode == 0 || (kHeadsPerGroup == 8 && (kMode == 1 || kMode == 2)), "Lamport output: 8-head kernel");
   // if constexpr, not ?:, so a module instantiates (and compiles) only its own kernel.
   static constexpr auto pick_kernel() {
     if constexpr (kHeadsPerGroup == 8) {
-      return device::glm_loop_fp8_decode::fp8_sparse_decode_h8_kernel<kCluster>;
+      return device::glm_loop_fp8_decode::fp8_sparse_decode_h8_kernel<kCluster, kMode>;
     } else {
       return device::glm_loop_fp8_decode::fp8_sparse_decode_h16_kernel<kCluster>;
     }
@@ -1054,6 +1109,48 @@ struct GlmLoopFp8SparseDecode {
       tvm::ffi::Optional<tvm::ffi::TensorView> valid_rows,
       tvm::ffi::TensorView out,
       double sm_scale) {
+    static_assert(kMode == 0, "run is the stock entry; Lamport modules export run_lamport");
+    launch(q, q_rope, kv_a, idx_a, kv_b, idx_b, valid_rows, out, tvm::ffi::Optional<tvm::ffi::TensorView>{},
+           tvm::ffi::Optional<tvm::ffi::TensorView>{}, sm_scale);
+  }
+
+  /**
+   * \brief The same attention, its output written as Lamport words into one half of a double buffer (campaign
+   * a1-lite: the fused back kernel polls the half instead of waiting for this grid to complete).
+   *
+   * \param att        [2, 16, H, 512] bf16, contiguous: half p holds rows 0..15 of the call at phase p
+   * \param phase_ctr  [1] int64, the consumer's phase counter; the half is bit 0 of its high 32-bit word, read after
+   *                   the PDL wait (the consumer flips it after reading every CTA's output)
+   * \param skew_ns    kMode 2 only: [rows * head groups * kCluster] int32 per-CTA delays (ns)
+   * Other arguments as run(); rows <= 16.
+   */
+  static void run_lamport(tvm::ffi::TensorView q,
+                          tvm::ffi::TensorView q_rope,
+                          tvm::ffi::TensorView kv_a,
+                          tvm::ffi::TensorView idx_a,
+                          tvm::ffi::Optional<tvm::ffi::TensorView> kv_b,
+                          tvm::ffi::Optional<tvm::ffi::TensorView> idx_b,
+                          tvm::ffi::Optional<tvm::ffi::TensorView> valid_rows,
+                          tvm::ffi::TensorView att,
+                          tvm::ffi::TensorView phase_ctr,
+                          tvm::ffi::Optional<tvm::ffi::TensorView> skew_ns,
+                          double sm_scale) {
+    static_assert(kMode != 0, "run_lamport needs a Lamport module (kMode 1 or 2)");
+    launch(q, q_rope, kv_a, idx_a, kv_b, idx_b, valid_rows, att, phase_ctr, skew_ns, sm_scale);
+  }
+
+ private:
+  static void launch(tvm::ffi::TensorView q,
+                     tvm::ffi::TensorView q_rope,
+                     tvm::ffi::TensorView kv_a,
+                     tvm::ffi::TensorView idx_a,
+                     tvm::ffi::Optional<tvm::ffi::TensorView> kv_b,
+                     tvm::ffi::Optional<tvm::ffi::TensorView> idx_b,
+                     tvm::ffi::Optional<tvm::ffi::TensorView> valid_rows,
+                     tvm::ffi::TensorView out,
+                     tvm::ffi::Optional<tvm::ffi::TensorView> phase_ctr,
+                     tvm::ffi::Optional<tvm::ffi::TensorView> skew_ns,
+                     double sm_scale) {
     using namespace host;
     namespace d = device::glm_loop_fp8_decode;
     auto R = SymbolicSize{"rows"};
@@ -1073,12 +1170,27 @@ struct GlmLoopFp8SparseDecode {
         .with_device(device_)
         .ensure_alignment(16)
         .verify(q_rope);
-    TensorMatcher({R, H, d::kDv})  //
-        .with_strides({-1, -1, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device_)
-        .ensure_alignment(4)
-        .verify(out);
+    if constexpr (kMode == 0) {
+      TensorMatcher({R, H, d::kDv})  //
+          .with_strides({-1, -1, 1})
+          .with_dtype<bf16_t>()
+          .with_device(device_)
+          .ensure_alignment(4)
+          .verify(out);
+    } else {
+      TensorMatcher({2, 16, H, d::kDv})  //
+          .with_strides({16 * H.unwrap() * d::kDv, H.unwrap() * d::kDv, d::kDv, 1})
+          .with_dtype<bf16_t>()
+          .with_device(device_)
+          .ensure_alignment(16)
+          .verify(out);
+      TensorMatcher({1})  //
+          .with_dtype<int64_t>()
+          .with_device(device_)
+          .ensure_alignment(8)
+          .verify(phase_ctr.value());
+      CHECK_HOST(R.unwrap() <= 16) << "glm_loop_fp8_sparse_decode Lamport output: " << R.unwrap() << " rows > 16";
+    }
     TensorMatcher({-1, d::kDkv})  //
         .with_strides({-1, 1})
         .with_dtype<fp8_e4m3_t>()
@@ -1121,12 +1233,28 @@ struct GlmLoopFp8SparseDecode {
         .keys_b = 0,
         .valid_rows = nullptr,
         .out = static_cast<bf16_t*>(out.data_ptr()),
-        .out_row_stride = out.stride(0),
-        .out_head_stride = out.stride(1),
+        .out_row_stride = kMode == 0 ? out.stride(0) : out.stride(1),
+        .out_head_stride = kMode == 0 ? out.stride(1) : out.stride(2),
         .head_groups = static_cast<int>(head_groups),
         .scale_log2 = static_cast<float>(sm_scale * 1.4426950408889634),
         .valid_heads = static_cast<int>(heads),
+        .lamport_phase = nullptr,
+        .lamport_half = 0,
+        .skew_ns = nullptr,
     };
+    if constexpr (kMode != 0) {
+      // The high 32-bit word of the little-endian int64 counter.
+      params.lamport_phase = static_cast<const uint32_t*>(phase_ctr.value().data_ptr()) + 1;
+      params.lamport_half = out.stride(0);
+    }
+    if constexpr (kMode == 2) {
+      CHECK_HOST(skew_ns.has_value()) << "glm_loop_fp8_sparse_decode: kMode 2 needs skew_ns";
+      TensorMatcher({z * kCluster})  //
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(skew_ns.value());
+      params.skew_ns = static_cast<const int32_t*>(skew_ns.value().data_ptr());
+    }
     if (kv_b.has_value()) {
       auto Kb = SymbolicSize{"topk_b"};
       TensorMatcher({-1, d::kDkv})  //

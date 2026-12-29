@@ -32,7 +32,9 @@ import triton.language as tl
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.glm_loop_fp8_sparse_decode import (
     fp8_sparse_decode_supported,
+    lamport_take,
     sparse_mla_decode_fp8,
+    sparse_mla_decode_fp8_lamport,
 )
 from sglang.kernels.ops.kvcache.dsa_fp4 import (
     DSA_FP4_ROPE_OFFSET,
@@ -795,6 +797,23 @@ def sparse_mla_decode(
     if fused_fp8 and fp8_sparse_decode_supported(
         kv_dtype=kv_a.dtype, num_heads=num_heads
     ):
+        armed = lamport_take(q.shape[0], num_heads)
+        if armed is not None:
+            # tpmk-2 a1-lite: the consumer (BackTcLite) armed this call; the output goes to its Lamport buffer only.
+            sparse_mla_decode_fp8_lamport(
+                q=q,
+                q_rope=q_rope,
+                num_heads=num_heads,
+                kv_a=kv_a,
+                idx_a=idx_a,
+                kv_b=kv_b,
+                idx_b=idx_b,
+                sm_scale=sm_scale,
+                att=armed[0],
+                phase_ctr=armed[1],
+                valid_rows=valid_rows,
+            )
+            return q.new_empty((q.shape[0], num_heads, d_v))
         return sparse_mla_decode_fp8(
             q=q,
             q_rope=q_rope,
