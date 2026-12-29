@@ -232,6 +232,7 @@ class SchedulerInternalStateController:
             logger.warning(str(rejection))
             return SetInternalStateReqOutput(updated=False)
 
+        self._clear_hicache_consumer()
         # Worker commands apply directly; config keys land in one override.
         overrides = {}
         for key, value in requested.items():
@@ -245,6 +246,23 @@ class SchedulerInternalStateController:
                 # a running request leaves, even if the cap went up.
                 self.scheduler.running_batch.batch_is_full = False
         return SetInternalStateReqOutput(updated=True)
+
+    def _clear_hicache_consumer(self) -> None:
+        """Drop the HiCache layer-load consumer left by the last batch.
+
+        Several switches recapture CUDA graphs. A capture forward reads the KV
+        pool, whose get_*_buffer waits on the consumer's per-layer load events;
+        after a host-cache load-back those events sit on the uncaptured load
+        stream, so the capture fails with cudaErrorStreamCaptureIsolation. The
+        worker sets the consumer again before every batch forward
+        (TpModelWorker.forward_batch_generation), and the batch that owned it was
+        launched already, so clearing it only affects forwards run inside this
+        request (the captures, which load nothing).
+        """
+        worker = getattr(self.scheduler, "tp_worker", None)
+        counter = getattr(worker, "hicache_layer_transfer_counter", None)
+        if counter is not None:
+            counter.set_consumer(-1)
 
     def _update_handlers(self) -> Dict[str, _UpdateHandler]:
         return {
