@@ -14,11 +14,39 @@
 
 #include <tvm/ffi/optional.h>
 
+#include <climits>
 #include <cstdint>
+#include <cstdlib>
+#include <unordered_set>
 
 namespace sglang::host::distributed::push {
 
 using namespace sglang::device::distributed::push;
+
+// Shared-memory carveout of the push AR kernels. SGLANG_PUSH_AR_SMEM_CARVEOUT unset or empty: stock (the attribute is
+// never touched). Otherwise its integer value (-1 = cudaSharedmemCarveoutDefault, 0..100 percent, 100 = MaxShared) is
+// set once per kernel instantiation at its first host launch (eager warmup, before CUDA-graph capture). MaxShared
+// keeps the hop's SMs in the max-smem configuration, so the smem-heavy dependent CTAs that follow the hop on those SMs
+// launch without a carveout change. Bitwise (launch attribute only). hop-1, TP8 K3 B3: -0.03 ms/step (2k ctx, T=0)
+// and -0.10 ms/step (140k ctx, T=1).
+inline int push_ar_smem_carveout() {
+  static const int value = [] {
+    const char* s = std::getenv("SGLANG_PUSH_AR_SMEM_CARVEOUT");
+    if (s == nullptr || *s == '\0') return INT_MIN;
+    return static_cast<int>(std::strtol(s, nullptr, 10));
+  }();
+  return value;
+}
+
+template <typename K>
+inline void push_ar_apply_smem_carveout(K kernel) {
+  const int value = push_ar_smem_carveout();
+  if (value == INT_MIN) return;
+  static std::unordered_set<const void*> done;  // per kernel instantiation (one process = one device)
+  const auto key = reinterpret_cast<const void*>(kernel);
+  if (!done.insert(key).second) return;
+  CHECK_CUDA(::cudaFuncSetAttribute(key, cudaFuncAttributePreferredSharedMemoryCarveout, value));
+}
 
 // How an entry compiles its 1-shot kernel: bit flags, or-ed into the `kFlags` template argument.
 enum LaunchFlags : uint32_t {
@@ -71,6 +99,7 @@ struct PushLauncher {
     const auto grid = dim3(static_cast<uint32_t>(num_tokens), kClusterSize);
     const auto device = shape.get_device();
     const auto launch = [&](auto kernel) {
+      push_ar_apply_smem_carveout(kernel);
       LaunchKernel(grid, Tile::kNumThreads, device).enable_pdl(kUsePDL)(kernel, params);
     };
     constexpr bool kPrefetchMetadata = kFlags & PREFETCH_METADATA;
