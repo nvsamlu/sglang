@@ -150,7 +150,7 @@ struct DftdPlane {
     };
     const auto blocks = static_cast<uint32_t>(num_blocks);
     const auto bs = block_size_for(block_vecs * kWorldSize, blocks);
-    if (mc != 0 && kWorldSize >= 8) {
+    if (mc != 0) {  // the caller passes 0 to keep unicast stores
       LaunchKernel(blocks, bs, device_.unwrap()).enable_pdl(kUsePDL)(dftd_ag_push_kernel<kUsePDL, kWorldSize, true>, params);
     } else {
       LaunchKernel(blocks, bs, device_.unwrap()).enable_pdl(kUsePDL)(dftd_ag_push_kernel<kUsePDL, kWorldSize, false>, params);

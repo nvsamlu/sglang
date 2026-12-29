@@ -14,6 +14,7 @@ Built collectively (every rank, same order) before graph capture by
 from __future__ import annotations
 
 import logging
+import os
 from typing import Optional
 
 import torch
@@ -63,8 +64,12 @@ class DftdPlane:
         dist.barrier(group=group.cpu_group)
         self.rank = int(hdl.rank)
         self.peers = torch.tensor([int(p) for p in hdl.buffer_ptrs], dtype=torch.int64)
+        # the AG stores through the multicast VA (one store reaches every rank) when
+        # SGLANG_DFTD_PLANE_MC is 1, or auto (default) at >= 8 ranks; else unicast
         mc = int(getattr(hdl, "multicast_ptr", 0) or 0)
-        self.mc = mc if self.world_size >= 8 else 0
+        mode = os.environ.get("SGLANG_DFTD_PLANE_MC", "auto")
+        use_mc = mode == "1" or (mode == "auto" and self.world_size >= 8)
+        self.mc = mc if use_mc else 0
         self.counter = torch.zeros(1, dtype=torch.int64, device=dev)
         self.num_blocks = int(torch.cuda.get_device_properties(dev).multi_processor_count)
         self._buf, self._hdl = buf, hdl
