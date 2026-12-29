@@ -1559,13 +1559,15 @@ moek_c1_engaged_calls = 0
 moek2_t1_engaged_calls = 0
 # moek-3 CM (SGLANG_MOEK3_CM): | 262144, the per-expert cluster MoE (TP16 shard, I 128, only); same counting.
 moek3_cm_engaged_calls = 0
+# moemk-1 b (SGLANG_MOEMK_PAIR_ROUTE): | 4194304, the CTA-pair prologue route (rows > 8, not with CM, bit-exact).
+moemk_pair_engaged_calls = 0
 _moek_fc2_prefetch_logged = set()
 
 
 def _moek_c1_fc2_prefetch(
     intermediate_size: Optional[int] = None, num_rows: Optional[int] = None
 ) -> int:
-    global moek_c1_engaged_calls, moek2_t1_engaged_calls, moek3_cm_engaged_calls
+    global moek_c1_engaged_calls, moek2_t1_engaged_calls, moek3_cm_engaged_calls, moemk_pair_engaged_calls
     pf = 4
     # CM (the kernel's own shape gate: I 128) replaces the FC2 run-ahead, which it cannot combine with. Rows gate:
     # past ~8 rows most steps route > 35 experts (num_v > 36), where the launch falls back to the stock schedule on
@@ -1585,15 +1587,22 @@ def _moek_c1_fc2_prefetch(
     if cm:
         moek3_cm_engaged_calls += 1
         pf |= 262144
+    elif (
+        envs.SGLANG_MOEMK_PAIR_ROUTE.get() and num_rows is not None and num_rows > 8
+    ):
+        # The kernel launches clusters of 2 only above 8 rows; smaller batches keep the stock instance.
+        moemk_pair_engaged_calls += 1
+        pf |= 4194304
     if pf != 4 and pf not in _moek_fc2_prefetch_logged:
         # Server-log evidence that an env set at start reached the K2b kernel (logged once per value).
         _moek_fc2_prefetch_logged.add(pf)
         logger.info(
-            "moek K2b fc2_prefetch %d: C1 run-ahead %s, T1 FC1 n_tok guard %s, CM cluster MoE %s",
+            "moek K2b fc2_prefetch %d: C1 run-ahead %s, T1 FC1 n_tok guard %s, CM cluster MoE %s, pair route %s",
             pf,
             "on" if pf & 256 else "off",
             "on" if pf & 32768 else "off",
             "on" if pf & 262144 else "off",
+            "on" if pf & 4194304 else "off",
         )
     return pf
 

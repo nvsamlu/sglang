@@ -920,7 +920,12 @@ struct PackedRouteArgs {
   bool apply_scale;
 };
 
-template <class S, uint32_t kBlockThreads>
+// moemk b (kPair, launched as clusters of 2 when T > 8): the CTA pair splits the tokens (CTA rank r takes tokens
+// warp * 2 + r, stride 2 warps), ORs each token's 8 expert bits into its own and its peer's s_bits (DSMEM red), and
+// both CTAs then build the same tables from the full s_bits; CTAs 0 and 1 write topk_weights / expanded_idx of their
+// own tokens. Same per-token arithmetic, same OR-ed words: the same tables bit for bit. A launch without a cluster
+// (%cluster_nctarank == 1) runs the stock split.
+template <class S, uint32_t kBlockThreads, bool kPair = false>
 SGL_DEVICE void route_packed_tables(
     const PackedRouteArgs& a,
     uint32_t* vinfo,
@@ -937,15 +942,24 @@ SGL_DEVICE void route_packed_tables(
   static_assert(kBlockThreads >= kNumExperts && kBlockThreads % 32 == 0);
   static_assert(kNumExperts % 32 == 0 && kTopK <= 32);
   const uint32_t tid = threadIdx.x;
+  uint32_t pr = 0, pn = 1;  // moemk b: cluster rank / size (1: stock)
+  if constexpr (kPair) {
+    asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(pr));
+    asm volatile("mov.u32 %0, %%cluster_nctarank;" : "=r"(pn));
+    write_global = blockIdx.x < pn;
+  }
   if (tid < kNumExperts) s_bits[tid] = 0u;
   __syncthreads();
+  // the peer ORs into these words only after this arrive (its wait below)
+  if (kPair && pn > 1) asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
 
   const uint32_t lane_id = tid % 32;
   const uint32_t warp_id = tid / 32;
   constexpr uint32_t kMaxTokPerWarp = (32 + kNumWarps - 1) / kNumWarps;
   int32_t reg_ids[kMaxTokPerWarp];
   uint32_t n_mine = 0;
-  for (uint32_t tok = warp_id; tok < a.num_tokens; tok += kNumWarps, ++n_mine) {
+  const uint32_t tok0 = warp_id * pn + pr, tok_stride = kNumWarps * pn;
+  for (uint32_t tok = tok0; tok < a.num_tokens; tok += tok_stride, ++n_mine) {
     const uint64_t* karow = a.pre_ka + static_cast<int64_t>(tok) * a.ka_stride;
     uint32_t key[kPerLane];
     float act[kPerLane];
@@ -1001,7 +1015,22 @@ SGL_DEVICE void route_packed_tables(
       atomicOr(&s_bits[my_i], 1u << tok);
     }
   }
-  __syncthreads();
+  if (kPair && pn > 1) {
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+    if (lane_id < kTopK) {
+      uint32_t idx_i = 0;
+      for (uint32_t tok = tok0; tok < a.num_tokens; tok += tok_stride, ++idx_i) {
+        uint32_t ra;
+        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                     : "=r"(ra)
+                     : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_bits[reg_ids[idx_i]]))), "r"(pr ^ 1u));
+        asm volatile("red.relaxed.cluster.shared::cluster.or.b32 [%0], %1;" ::"r"(ra), "r"(1u << tok) : "memory");
+      }
+    }
+    asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+  } else {
+    __syncthreads();
+  }
 
   const uint32_t nv_sh = div_ceil(a.num_tokens, kBlockN);
   const uint32_t r_sh = a.num_tokens;
@@ -1038,7 +1067,7 @@ SGL_DEVICE void route_packed_tables(
 
   if (write_global && lane_id < kTopK) {
     uint32_t idx_i = 0;
-    for (uint32_t tok = warp_id; tok < a.num_tokens; tok += kNumWarps, ++idx_i) {
+    for (uint32_t tok = tok0; tok < a.num_tokens; tok += tok_stride, ++idx_i) {
       const int32_t id = reg_ids[idx_i];
       const uint32_t below = s_bits[id] & ((1u << tok) - 1u);
       a.expanded_idx[static_cast<int64_t>(tok) * kTopK + lane_id] = static_cast<int32_t>(s_row[id] + __popc(below));
@@ -1331,6 +1360,13 @@ inline constexpr uint32_t kCmGatherTx = 4 * (2 * 16 * 16 + 16);  // 4 sources x 
 template <class Sh, uint32_t kFc2Prefetch>
 inline constexpr bool kCmOn = (kFc2Prefetch & kCmBit) != 0 && Sh::kInter == 128 && Sh::kBlockN == 16 &&
                               Sh::kHidden % 512 == 0 && (Sh::kHidden / 256) % 4 == 0;
+// moemk-1 b, kPairBit (| 4194304, K2b without CM; default off): the prologue route split over a CTA pair
+//   (route_packed_tables kPair), launched in clusters of 2 when T > kPairMinTokens (one top-k pass per warp instead
+//   of two at T 9..16). Bit-exact.
+inline constexpr uint32_t kPairBit = 1u << 22;
+inline constexpr uint32_t kPairMinTokens = 8;
+template <class Sh, uint32_t kFc2Prefetch>
+inline constexpr bool kPairOn = (kFc2Prefetch & kPairBit) != 0 && !kCmOn<Sh, kFc2Prefetch>;
 
 // kFc1Prefetch / kFc2Prefetch: items a CTA may hold per phase (see the MXFP4 decode MoE kernel). kFc2Prefetch bit 8
 // (| 256, default off) selects the FC2 run-ahead (moek C1, see the producer); bit 15 (| 32768, default off) the
@@ -1509,7 +1545,7 @@ SGL_DEVICE void moe_kernel_impl(
   if constexpr (kRouteInPrologue) {
     static_assert(kMx && kHasFusedShared && kDomains == 1 && !kEP);
     auto* const scratch = reinterpret_cast<uint32_t*>(&smem.slots[0][0]);
-    route_packed_tables<Sh, kThreads>(
+    route_packed_tables<Sh, kThreads, kPairOn<Sh, kFc2Prefetch>>(
         *route,
         r_vinfo,
         r_bits0,
@@ -3421,6 +3457,34 @@ struct FP8BlockDecodeMoEFusedShared {
           .config({.use_pdl = true, .cluster_dim = std::optional{dim3{4, 1, 1}}})(
               kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params, route);
     } else {
+      if constexpr (kPairOn<Sh, kFc2Prefetch>) {
+        if (num_tokens > kPairMinTokens) {
+          // moemk b: clusters of 2, every cluster co-resident (FC2 waits on other CTAs' FC1): grid = 2 x max clusters
+          static int max_pairs = -1;
+          if (max_pairs < 0) {
+            cudaLaunchConfig_t cfg = {};
+            cfg.gridDim = dim3{num_sms & ~1u};
+            cfg.blockDim = dim3{kThreads};
+            cfg.dynamicSmemBytes = kSmem;
+            cudaLaunchAttribute at[1];
+            at[0].id = cudaLaunchAttributeClusterDimension;
+            at[0].val.clusterDim.x = 2;
+            at[0].val.clusterDim.y = 1;
+            at[0].val.clusterDim.z = 1;
+            cfg.attrs = at;
+            cfg.numAttrs = 1;
+            int n = 0;
+            CHECK_CUDA(cudaOccupancyMaxActiveClusters(&n, reinterpret_cast<const void*>(kernel), &cfg));
+            max_pairs = n;
+          }
+          const uint32_t grid = std::min(num_sms & ~1u, 2u * static_cast<uint32_t>(max_pairs));
+          CHECK_HOST(grid >= 2) << "moemk b: no co-resident cluster of 2";
+          LaunchKernel(grid, kThreads, dev, kSmem)
+              .config({.use_pdl = true, .cluster_dim = std::optional{dim3{2, 1, 1}}})(
+                  kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params, route);
+          return;
+        }
+      }
       const uint32_t grid = num_sms * runtime::get_blocks_per_sm(kernel, kThreads, kSmem);
       LaunchKernel(grid, kThreads, dev, kSmem)
           .enable_pdl(true)(kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params, route);

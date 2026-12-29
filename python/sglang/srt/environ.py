@@ -1852,6 +1852,12 @@ class Envs:
     SGLANG_MOEK3_CM = EnvInt(0)
     # moek-3 CM: the largest MoE row count (tokens incl. draft rows) whose launch carries the CM bit.
     SGLANG_MOEK3_CM_MAX_ROWS = EnvInt(8)
+    # moemk-1 b (campaign) CTA-pair prologue route inside K2b (fc2_prefetch | 4194304): when the MoE has more
+    # than 8 rows, K2b launches as clusters of 2 and each CTA pair splits the route's top-k over its tokens (one
+    # pass per warp instead of two at 9..16 rows), exchanging expert bits over DSMEM; both CTAs build the same
+    # tables. Bit-exact (same per-token arithmetic, same OR-ed words). Not with CM (the kernel ignores the bit
+    # there). Only with SGLANG_MK2_K2B; rows <= 8 keep the stock launch and instance. Read at capture. Default off.
+    SGLANG_MOEMK_PAIR_ROUTE = EnvInt(0)
     # Prefill chunk sharing by size class (any schedule policy; length-blind: uncached
     # prefill sizes only). While a prompt is prefilled in chunks, waiting requests with at
     # most this many uncached tokens join each pass ahead of the chunk's next part, in
