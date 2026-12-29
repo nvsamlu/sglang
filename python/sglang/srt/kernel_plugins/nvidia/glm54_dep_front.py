@@ -68,15 +68,30 @@ def _in_capture_mode() -> bool:
     return bool(get_is_capture_mode())
 
 
+# Row counts whose flagged norm triggered at its start (engagement record; logged once per new row count).
+tas_rows = set()
+
+
 def norm_trigger_at_start(rows: int) -> bool:
     """Whether a flagged input norm of ``rows`` rows triggers PDL at its start: the
-    calls the front can follow (captured, <= 32 rows)."""
-    return (
+    calls the front can follow (captured, <= 32 rows), from
+    SGLANG_GLM54_DEP_FRONT_TAS_MIN_ROWS rows up (a batch-size gate, length-blind)."""
+    on = (
         mode() >= 1
         and bool(envs.SGLANG_GLM54_DEP_FRONT_TAS.get())
-        and 1 <= rows <= MAX_ROWS
+        and max(1, int(envs.SGLANG_GLM54_DEP_FRONT_TAS_MIN_ROWS.get() or 1))
+        <= rows
+        <= MAX_ROWS
         and _in_capture_mode()
     )
+    if on and rows not in tas_rows:
+        tas_rows.add(rows)
+        logger.info(
+            "GLM-5.4 DEP front TAS: norm triggers at start for %d rows (engaged rows %s)",
+            rows,
+            sorted(tas_rows),
+        )
+    return on
 
 
 def _note(what: str) -> None:

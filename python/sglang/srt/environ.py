@@ -1850,7 +1850,14 @@ class Envs:
     # (the front's weight prologue then overlaps the norm and the MoE tail). Default off: at DEP4
     # it slowed every target-forward MegaMoE by +22-38 us (depk3 dfab1/dfab2, two servers), a
     # net loss of ~3 ms/cycle; with the trigger at the norm's end the front gains 2.6-3.9 us/slot.
+    # depfront-2 (campaign) same-server ABBA (DEP4 K7, real prompts, 6 pairs/B) refuted that MoE cost
+    # (cross-server routing noise): TAS-0 MoE -0.14 / -0.07 ms/cycle, non-MoE -0.267 / -0.115 at
+    # 16 / 32 rows per rank, but +0.087 at 8 rows; hence the row gate below.
     SGLANG_GLM54_DEP_FRONT_TAS = EnvBool(False)
+    # depfront-2 (campaign): with SGLANG_GLM54_DEP_FRONT_TAS=1, the norm triggers at its start only on
+    # captured batches of at least this many rows per rank (and <= 32, the front's range). 16 = per-rank
+    # B >= 2 at K7 (8 rows per request): batch rows only, length-blind. 1 = every front row count.
+    SGLANG_GLM54_DEP_FRONT_TAS_MIN_ROWS = EnvInt(16)
     # mk-2 (campaign) K2b: on the packed MXFP8 decode MoE path (<= 32 rows), one router grid
     # computes the gate keys, zeroes the MoE counters and quantizes x in extra post-PDL-wait
     # CTAs; the MoE routes in its prologue (no route grid, one PDL boundary fewer). Bit-exact
