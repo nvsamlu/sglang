@@ -120,6 +120,9 @@ class ExclusiveL3Counters(msgspec.Struct):
     inflight_now: int = 0
     written_host_only_now: int = 0
     reserve: int = 0
+    # SGLANG_HICACHE_EXCLUSIVE_L3_FORGET_ON_RELOAD: tokens believed in L3 whose
+    # belief a load-back to device dropped (written again at their next demote).
+    reload_forgotten_tokens: int = 0
 
     def summary(
         self, *, stage: int, moves: bool = False, victim: bool = False
@@ -148,6 +151,8 @@ class ExclusiveL3Counters(msgspec.Struct):
                 f"flight {self.inflight_now}, written host-only "
                 f"{self.written_host_only_now} of reserve {self.reserve}"
             )
+        if self.reload_forgotten_tokens:
+            line += f", reload-forgotten {self.reload_forgotten_tokens}"
         return line
 
 
@@ -161,8 +166,12 @@ class ExclusiveL3Tracker:
         page_size: int,
         watermark: float,
         max_inflight_tokens: int,
+        forget_on_reload: bool = False,
     ):
         self.page_size = page_size
+        # SGLANG_HICACHE_EXCLUSIVE_L3_FORGET_ON_RELOAD: a load-back drops the
+        # page's stored belief instead of keeping it (see on_load_back).
+        self.forget_on_reload = forget_on_reload
         self.host_tokens = host_tokens
         self.start_used_tokens = int(watermark * host_tokens)
         self.reserve_tokens = host_tokens - self.start_used_tokens
@@ -226,6 +235,16 @@ class ExclusiveL3Tracker:
         pages = self._pages(host_indices)
         state = self._page_state[pages]
         self._release_written(state)
+        if self.forget_on_reload:
+            # The store evicts on its own clock, so a belief from an earlier
+            # write may be stale by the next demote: forget it, and that demote
+            # queues the page for a write again (one the store still holds is
+            # skipped as already present, at the cost of an existence check).
+            self.counters.reload_forgotten_tokens += self._count_tokens(
+                state < _UNTRACKED
+            )
+            self._page_state[pages] = _UNTRACKED
+            return
         self._page_state[pages] = torch.where(
             state < _UNTRACKED,
             torch.full_like(state, _STORED_ON_DEVICE),

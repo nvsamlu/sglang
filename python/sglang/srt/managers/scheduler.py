@@ -4835,6 +4835,23 @@ class Scheduler(
             req.storage_prefetch_retry_attempts
             >= get_memory().hicache_storage_prefetch_retry_max_attempts
         ):
+            requeries = envs.SGLANG_HICACHE_STORAGE_HIT_LOSS_REQUERIES.get()
+            if requeries > 0 and req.storage_hit_loss_requeries < requeries:
+                # The cap went on paced miss polls; a queue-time host eviction
+                # can still have left the lost span in L3, so look it up once
+                # more from the shorter match (bounded by its own budget).
+                req.storage_hit_loss_requeries += 1
+                logger.info(
+                    "HiCache prefix shrank past the re-issue cap req=%s "
+                    "lookup_match=%d current_match=%d; hit-loss re-query %d of %d",
+                    req.rid,
+                    previous_match_len,
+                    current_match_len,
+                    req.storage_hit_loss_requeries,
+                    requeries,
+                )
+                self._prefetch_kvcache(req)
+                return True
             # Past the re-issue cap the shorter live match is admitted as is.
             req.storage_prefetch_last_match_len = current_match_len
             return False
@@ -4867,6 +4884,7 @@ class Scheduler(
             return
         if is_retracted:
             req.storage_prefetch_retry_attempts = 0
+            req.storage_hit_loss_requeries = 0
             req.storage_prefetch_last_match_len = None
             req.staged_prefetch_plan = None
         if self.disaggregation_mode == DisaggregationMode.NULL:

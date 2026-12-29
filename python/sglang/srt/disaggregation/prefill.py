@@ -2928,6 +2928,7 @@ class SchedulerDisaggregationPrefillMixin:
         req.advance_cache_request_handle()
         # A fresh lookup budget for the new attempt, as after a retraction.
         req.storage_prefetch_retry_attempts = 0
+        req.storage_hit_loss_requeries = 0
         req.storage_prefetch_last_match_len = yielded_prefix_len or None
         if req.prefill_attempt_count >= max_attempts and not defers_decode_allocation():
             logger.info(

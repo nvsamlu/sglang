@@ -1045,8 +1045,15 @@ class UnifiedRadixCache(BasePrefixCache):
             max_inflight_tokens=(
                 exclusive_l3.MAX_INFLIGHT_TOKENS if max_inflight is None else max_inflight
             ),
+            forget_on_reload=envs.SGLANG_HICACHE_EXCLUSIVE_L3_FORGET_ON_RELOAD.get(),
         )
         tracker = self._exclusive_l3
+        if tracker.forget_on_reload:
+            log_info_on_rank0(
+                logger,
+                "--enable-hicache-exclusive-l3: forget on reload (a page loaded "
+                "back to device is written to L3 again at its next demote)",
+            )
         if envs.SGLANG_HICACHE_EXCLUSIVE_L3_LOSSLESS.get():
             self._victim_pins = OrderedDict()
             self._victim_write_failures = {}

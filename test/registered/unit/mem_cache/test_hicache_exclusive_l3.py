@@ -2239,6 +2239,79 @@ class TestExclusiveL3TrackerPageStates(CustomTestCase):
         self.assertFalse(tracker.take_summary(now=30.0))
         self.assertTrue(tracker.take_summary(now=60.0))
 
+    def test_forget_on_reload_writes_a_reloaded_page_again_at_its_demote(self):
+        """SGLANG_HICACHE_EXCLUSIVE_L3_FORGET_ON_RELOAD: a load-back drops the
+        stored belief (the store may have evicted the page since its write), so
+        the next demote queues the node and its host free counts it unstored."""
+        tracker = ExclusiveL3Tracker(
+            host_tokens=64,
+            page_size=4,
+            watermark=0.5,
+            max_inflight_tokens=64,
+            forget_on_reload=True,
+        )
+        a = torch.arange(0, 8, dtype=torch.int64)
+        tracker.on_demote(10, a)
+        self.assertEqual(tracker.pop_oldest(), 10)
+        tracker.on_write_issued(1, 10, a)
+        self.assertEqual(tracker.on_write_ack(1, written_tokens=8), 10)
+        self.assertTrue(tracker.is_stored(a))
+        self.assertEqual(tracker.written_host_only_tokens, 8)
+        # Loaded back: the reserve is released and the belief is gone.
+        tracker.on_load_back(a)
+        self.assertFalse(tracker.is_stored(a))
+        self.assertEqual(tracker.written_host_only_tokens, 0)
+        self.assertEqual(tracker.counters.reload_forgotten_tokens, 8)
+        # Its next demote queues it for a write again; a free before that write
+        # reports it unstored by its owner.
+        tracker.on_demote(10, a)
+        self.assertTrue(tracker.wants_write(used_tokens=40))
+        self.assertEqual(tracker.pop_oldest(), 10)
+        self.assertEqual(tracker.on_free(a), {10: 8})
+        self.assertEqual(
+            tracker.counters.summary(stage=0),
+            "HiCache exclusive L3 stage 0: written 0, write failures 0 (kv 0, "
+            "sidecar 0), dropped unstored 0, adopted-PP0-verdict mismatches 0 "
+            "(0 tokens), reload-forgotten 8",
+        )
+
+    def test_forget_on_reload_forgets_pages_read_from_l3_and_untracked_alike(self):
+        tracker = ExclusiveL3Tracker(
+            host_tokens=64,
+            page_size=4,
+            watermark=0.5,
+            max_inflight_tokens=64,
+            forget_on_reload=True,
+        )
+        read = torch.arange(0, 8, dtype=torch.int64)
+        fresh = torch.arange(8, 16, dtype=torch.int64)
+        tracker.on_prefetch_insert(read)
+        tracker.on_load_back(torch.cat([read, fresh]))
+        # Only the believed-stored pages count; both are untracked now.
+        self.assertEqual(tracker.counters.reload_forgotten_tokens, 8)
+        self.assertFalse(tracker.is_stored(read))
+        self.assertEqual(tracker.on_free(torch.cat([read, fresh])), {})
+        # A write in flight over a reloaded page still lands as stored.
+        tracker.on_demote(11, read)
+        self.assertEqual(tracker.pop_oldest(), 11)
+        tracker.on_write_issued(2, 11, read)
+        tracker.on_load_back(read)
+        tracker.on_write_ack(2, written_tokens=8)
+        self.assertTrue(tracker.is_stored(read))
+
+    def test_default_keeps_the_belief_across_a_reload(self):
+        tracker = ExclusiveL3Tracker(
+            host_tokens=64, page_size=4, watermark=0.5, max_inflight_tokens=64
+        )
+        self.assertFalse(tracker.forget_on_reload)
+        read = torch.arange(0, 8, dtype=torch.int64)
+        tracker.on_prefetch_insert(read)
+        tracker.on_load_back(read)
+        tracker.on_demote(10, read)
+        self.assertTrue(tracker.is_stored(read))
+        self.assertEqual(tracker.counters.reload_forgotten_tokens, 0)
+        self.assertNotIn("reload-forgotten", tracker.counters.summary(stage=0))
+
 
 class TestL3LossWindow(CustomTestCase):
     def test_counts_misses_on_recent_keys_and_swa_window_gaps(self):

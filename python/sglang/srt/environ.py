@@ -1153,6 +1153,21 @@ class Envs:
     # and MAX_INFLIGHT_TOKENS (0.9, 65536).
     SGLANG_HICACHE_EXCLUSIVE_L3_WATERMARK = EnvFloat(None)
     SGLANG_HICACHE_EXCLUSIVE_L3_MAX_INFLIGHT_TOKENS = EnvInt(None)
+    # Exclusive L3: a page loaded back from host to device forgets that it is in
+    # L3, so its next demote writes it again (the backend skips a page it still
+    # holds). Without it, a page written once keeps that belief for as long as
+    # its host copy lives and is never written again, though the store may have
+    # evicted it long ago; its next host eviction then loses it. Off: keep the
+    # belief (L3 written pages are rewritten only after their host copy is freed).
+    SGLANG_HICACHE_EXCLUSIVE_L3_FORGET_ON_RELOAD = EnvBool(False)
+    # Storage lookups past the re-issue cap
+    # (--hicache-storage-prefetch-retry-max-attempts) that a queued request may
+    # still make when its device + host prefix shrank before admission (queue-time
+    # eviction moved part of it to L3). The cap's budget is shared with the paced
+    # miss polls, which a long queue wait spends on spans no tier holds; this
+    # budget is the hit-loss re-query's own. 0: none (the shorter match is
+    # admitted as is).
+    SGLANG_HICACHE_STORAGE_HIT_LOSS_REQUERIES = EnvInt(0)
     # Measurement: count L3 lookups whose KV hit stops on a page key among this
     # server's last N written tokens (expected in L3), logged on TP rank 0 each
     # minute with any write policy; 0 disables.

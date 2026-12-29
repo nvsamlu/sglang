@@ -616,6 +616,9 @@ class Req(ReqDllmMixin):
         # Buffer-mode host memory is transport staging, not an L2 cache tier.
         self.host_hit_is_storage = False
         self.storage_prefetch_retry_attempts = 0
+        # Hit-loss re-queries made past the re-issue cap
+        # (SGLANG_HICACHE_STORAGE_HIT_LOSS_REQUERIES).
+        self.storage_hit_loss_requeries = 0
         self.staged_prefetch_plan: Optional[StagedPrefetchPlan] = None
         # The tree lock this request holds; None while it runs on a session
         # slot's record or holds no lock.
