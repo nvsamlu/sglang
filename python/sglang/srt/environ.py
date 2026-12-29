@@ -1781,6 +1781,9 @@ class Envs:
     # all-reduce + residual + RMSNorm through the push scope's plmk2_defer).
     SGLANG_PLMK2_BACK = EnvInt(0)
     SGLANG_PLMK2_BACK_IMPL = EnvStr("")
+    # SGLANG_PLMK2_BACK=1 serves only calls of at least this many rows (default 9: TP8 K3 B3-B4, where the mega back
+    # unit's W_UV fold (<= 7 rows) does not apply; measured B3 -0.23 ms/step busy non-MoE, B1 vs the fold neutral).
+    SGLANG_PLMK2_BACK_MIN_ROWS = EnvInt(9)
     # GLM-5.4 captured decode / verify at 8 or 16 heads per rank, <= 8 rows, on the slots
     # whose indexer does not run: sgl-nvidia-mega's front unit (1) runs qkv_a, the q_a /
     # kv_a norms, q_b, the W_UK absorb, MRoPE and the e4m3 KV row write in one launch.

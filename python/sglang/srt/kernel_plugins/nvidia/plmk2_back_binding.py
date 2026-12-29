@@ -170,6 +170,9 @@ def _ineligible(module, forward_batch, rows: int, attention_output_gate) -> Opti
         return "attention output gate"
     if not 1 <= rows <= MAX_ROWS:
         return f"{rows} rows (serves 1-{MAX_ROWS})"
+    lo = int(envs.SGLANG_PLMK2_BACK_MIN_ROWS.get() or 1)
+    if rows < lo:
+        return f"{rows} rows < SGLANG_PLMK2_BACK_MIN_ROWS {lo}"
     if getattr(module, "num_local_heads", None) != HEADS or getattr(module, "kv_lora_rank", None) != 512:
         return f"{getattr(module, 'num_local_heads', None)} local heads"
     if getattr(module, "dcp_size", 1) != 1 or getattr(module, "use_deep_gemm_bmm", False):
