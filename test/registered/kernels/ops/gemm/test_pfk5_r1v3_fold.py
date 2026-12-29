@@ -112,11 +112,12 @@ def test_module_fold_bitwise(rot):
             qp, kp = q[:, :, KN:], lat[:, KL:].unsqueeze(1)
             shape = (t,) if pos1d else (3, t)
             pos = torch.randint(0, 1 << 17, shape, device="cuda", generator=gen)
-            # the served layout first (strided views; the fold writes only query_out and a fresh key), then stock
-            # on copies (rot() may rotate in place)
+            # stock on copies taken first: both paths rotate k in place when it counts as contiguous (T = 1: the
+            # (1, 1, 64) view of the latent row), else into a fresh key; then the served layout (strided views)
+            qc, kc = qp.clone(), kp.clone()
             merged = torch.zeros(t, H, KL + R, dtype=torch.float8_e4m3fn, device="cuda")
             k_got = rot.forward_into_fp8(pos, qp, kp, merged[:, :, KL:])
-            q_ref, k_ref = rot(pos, qp.clone(), kp.clone())
+            q_ref, k_ref = rot(pos, qc, kc)
             torch.cuda.synchronize()
             assert k_got is not None, f"forward_into_fp8 declined at T {t} pos1d {pos1d}"
             nq, nk = _ndiff(_fp8_ref(q_ref), merged[:, :, KL:]), _ndiff(k_ref, k_got)
@@ -153,8 +154,9 @@ def test_e2e_fold_vs_stock(rot):
     for t in (4096, 2560, 1024, 130, 7, 1):
         q, lat = _make_qk(t, gen, big=False)
         pos = torch.randint(0, 1 << 17, (t,), device="cuda", generator=gen)
+        q0, lat0 = q.clone(), lat.clone()  # the fold may rotate k in place (T = 1), as stock does
         got, kgot = fold(q[:, :, :KN], q[:, :, KN:], lat[:, KL:].unsqueeze(1), pos)
-        ref, kref = stock(q[:, :, :KN], q[:, :, KN:].clone(), lat[:, KL:].unsqueeze(1).clone(), pos)
+        ref, kref = stock(q0[:, :, :KN], q0[:, :, KN:].clone(), lat0[:, KL:].unsqueeze(1).clone(), pos)
         torch.cuda.synchronize()
         n = _ndiff(ref, got) + _ndiff(kref, kgot)
         # graph replay with fresh inputs
