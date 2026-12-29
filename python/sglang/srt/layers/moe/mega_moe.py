@@ -1178,7 +1178,7 @@ def make_mega_prequant_provider(moe: DeepseekV2MoE):
                 config.allow_routed_experts_capture
                 and get_global_experts_capturer() is not None
             )
-            or get_exec().moe.expert_distribution_recorder_mode is not None
+            or not _recorder_allows_fused_route(moe)
         ):
             return None
         buf = _lookup_mega_moe_buffer(moe)
@@ -1233,12 +1233,15 @@ def _fused_route_pre_dispatch(
             config.allow_routed_experts_capture
             and get_global_experts_capturer() is not None
         )
-        or get_exec().moe.expert_distribution_recorder_mode is not None
+        or not _recorder_allows_fused_route(moe)
     ):
         return False
     num_token_non_padded, dispatch_info = topk.routing_inputs()
+    logical_to_physical = None
     if dispatch_info is not None:
-        return False
+        logical_to_physical = _fused_route_logical_to_physical(dispatch_info)
+        if logical_to_physical is None:
+            return False
     if not (
         fused.covered(
             router_logits, bias, config.top_k, hidden_states, num_token_non_padded
@@ -1291,8 +1294,45 @@ def _fused_route_pre_dispatch(
         shared_x_sf=shared_x_sf,
         shared_block_m=shared_block_m,
         skip_quant=skip_quant,
+        logical_to_physical=logical_to_physical,
     )
     return True
+
+
+def _recorder_allows_fused_route(moe: DeepseekV2MoE) -> bool:
+    """The fused route writes no router-side expert record. That is what the recorder
+    gets anyway when MegaMoE counts the EPLB load in-kernel (the router runs inside
+    disable_this_region()), so EPLB's ``stat`` recorder may take the fused route then."""
+    from sglang.srt.runtime_context import get_exec
+
+    mode = get_exec().moe.expert_distribution_recorder_mode
+    if mode is None:
+        return True
+    return (
+        mode == "stat"
+        and envs.SGLANG_OPT_MEGA_FUSED_ROUTE_EPLB.get()
+        and _eplb_counted_in_kernel(moe)
+    )
+
+
+def _fused_route_logical_to_physical(dispatch_info) -> Optional[torch.Tensor]:
+    """The [256] map the fused route applies under EPLB: static dispatch only (one
+    physical replica per logical expert and rank, exactly
+    _topk_ids_logical_to_physical_static); else None (the unfused chain runs)."""
+    if not envs.SGLANG_OPT_MEGA_FUSED_ROUTE_EPLB.get():
+        return None
+    m = dispatch_info.partial_logical_to_rank_dispatch_physical_map
+    if (
+        dispatch_info.ep_dispatch_algorithm != "static"
+        or getattr(dispatch_info, "mega_gate_maps", None) is not None
+        or m is None
+        or m.ndim != 1
+        or m.numel() != 256
+        or m.dtype not in (torch.int32, torch.int64)
+        or m.stride(0) != 1
+    ):
+        return None
+    return m
 
 
 # MMA kinds whose MegaMoE kernel counts the EPLB load in-kernel. fp8xfp8 runs the
@@ -1300,15 +1340,19 @@ def _fused_route_pre_dispatch(
 _EPLB_KERNEL_STATS_MMA_TYPES = ("fp8xfp4", "fp8xfp8")
 
 
-def _local_eplb_load_row(moe: DeepseekV2MoE) -> Optional[torch.Tensor]:
-    # MegaMoE adds the rows each local expert receives to this rank's slice of the
-    # physical count row; the cross-rank sum at dump time gives the global counts.
-    if (
+def _eplb_counted_in_kernel(moe: DeepseekV2MoE) -> bool:
+    return not (
         _device_sm == 90
         or _mega_moe_mma_type(moe.experts) not in _EPLB_KERNEL_STATS_MMA_TYPES
         # Per-rank shared slots are physical experts EPLB does not know about.
         or moe.num_fused_shared_experts > 0
-    ):
+    )
+
+
+def _local_eplb_load_row(moe: DeepseekV2MoE) -> Optional[torch.Tensor]:
+    # MegaMoE adds the rows each local expert receives to this rank's slice of the
+    # physical count row; the cross-rank sum at dump time gives the global counts.
+    if not _eplb_counted_in_kernel(moe):
         return None
     from sglang.srt.runtime_context import get_parallel
 

@@ -2265,6 +2265,10 @@ class Envs:
     # small residency margin so every CTA can launch beside other streams' kernels.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+    # Under --enable-eplb (static dispatch, MegaMoE fp8 in-kernel load count): GLM-5's fused
+    # sigmoid top-k + MegaMoE pre-dispatch applies the logical -> physical map itself (bitwise
+    # the unfused chain). 0: EPLB takes the unfused route (A/B only).
+    SGLANG_OPT_MEGA_FUSED_ROUTE_EPLB = EnvBool(True)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
     # Block-FP8 or MXFP8 experts: rewrite them at load into the FlashInfer trtllm-gen MXFP8
     # layout and read that copy in place (DeepGEMM `row_shuffled`).

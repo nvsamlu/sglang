@@ -8,6 +8,9 @@
 //   CTAs [R, R + M)    UE8M0 group-32 quant of one token row each, the
 //                      pre-dispatch kernel's single-chunk body;
 //   CTAs [R + M, ...)  (-1, 0) fill of buf rows [M, padded_max).
+// Under EPLB (static dispatch) an optional logical -> physical map turns each
+// selected expert id into the rank's dispatch replica, as
+// topk_ids_logical_to_physical does on the unfused chain.
 // Compiled without fast-math like mega_moe_pre_dispatch (the scale division).
 
 #include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
@@ -37,6 +40,7 @@ struct Params {
   float* __restrict__ buf_topk_weights;
   const int32_t* __restrict__ num_token_non_padded;
   int32_t* __restrict__ shared_x_sf;
+  const void* __restrict__ logical_to_physical;  // [256] int32 / int64, or null
   int64_t score_stride;
   uint64_t buf_x_sf_stride_words;
   uint64_t shared_x_sf_col_stride;
@@ -51,6 +55,7 @@ struct Params {
   float topk_weight_scale;
   bool renormalize;
   bool apply_scale;
+  bool l2p_int64;
 };
 
 template <typename TScore, bool kMaskPadding>
@@ -68,7 +73,12 @@ SGL_DEVICE void route_token(const Params& p, const uint32_t token, const uint32_
       valid = token < static_cast<uint32_t>(p.num_token_non_padded[0]);
     }
     const uint32_t off = token * kTopK + lane;
-    p.buf_topk_idx[off] = valid ? static_cast<int64_t>(my_i) : int64_t{-1};
+    int64_t expert = static_cast<int64_t>(my_i);
+    if (p.logical_to_physical != nullptr) {
+      expert = p.l2p_int64 ? static_cast<const int64_t*>(p.logical_to_physical)[my_i]
+                           : static_cast<int64_t>(static_cast<const int32_t*>(p.logical_to_physical)[my_i]);
+    }
+    p.buf_topk_idx[off] = valid ? expert : int64_t{-1};
     p.buf_topk_weights[off] = __fmul_rn(my_w, p.topk_weight_scale);
   }
 }
@@ -188,7 +198,8 @@ struct SigmoidTopkMegaPreDispatchKernel {
       bool renormalize,
       bool apply_scale,
       double topk_weight_scale,
-      bool skip_quant = false) {
+      bool skip_quant,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> logical_to_physical) {
     using namespace host;
     namespace dev = device::sigmoid_topk_mega_pre_dispatch;
 
@@ -261,6 +272,15 @@ struct SigmoidTopkMegaPreDispatchKernel {
       shared_sf_stride = sf.stride(1);
     }
 
+    const void* l2p_ptr = nullptr;
+    bool l2p_int64 = false;
+    if (logical_to_physical.has_value()) {
+      const auto l2p = logical_to_physical.value();
+      TensorMatcher({dev::kNumExperts}).with_dtype<int32_t, int64_t>().with_strides({1}).with_device(device).verify(l2p);
+      l2p_int64 = is_type<int64_t>(l2p.dtype());
+      l2p_ptr = l2p.data_ptr();
+    }
+
     const uint32_t num_route_ctas = div_ceil(num_tokens, route_tokens_per_cta);
     const uint32_t num_quant_ctas = skip_quant ? 0u : num_tokens;
     const uint32_t pad_slots = (padded_max - num_tokens) * dev::kTopK;
@@ -278,6 +298,7 @@ struct SigmoidTopkMegaPreDispatchKernel {
         .buf_topk_weights = static_cast<float*>(buf_topk_weights.data_ptr()),
         .num_token_non_padded = live_count,
         .shared_x_sf = shared_sf_ptr,
+        .logical_to_physical = l2p_ptr,
         .score_stride = scores.stride(0),
         .buf_x_sf_stride_words = buf_x_sf_stride_words,
         .shared_x_sf_col_stride = shared_sf_stride,
@@ -292,6 +313,7 @@ struct SigmoidTopkMegaPreDispatchKernel {
         .topk_weight_scale = static_cast<float>(topk_weight_scale),
         .renormalize = renormalize,
         .apply_scale = apply_scale,
+        .l2p_int64 = l2p_int64,
     };
     const bool fp32_scores = score_dtype.is_type<fp32_t>();
     auto launch = [&]<uint32_t kVec, uint32_t kMaxT>() {
