@@ -321,6 +321,7 @@ class SchedulerInternalStateController:
                 self._validate_pfk5_glue, self._apply_pfk5_glue
             ),
             "pfk8_ag": _UpdateHandler(self._validate_pfk8_ag, self._apply_pfk8_ag),
+            "moek3_cm": _UpdateHandler(self._validate_moek_c1, self._apply_moek3_cm),
             "prefill_share_small_tokens": _UpdateHandler(
                 self._validate_prefill_share, self._apply_prefill_share
             ),
@@ -869,6 +870,29 @@ class SchedulerInternalStateController:
             f"{key}: {int(before)} -> {int(value)} (blocks, unroll {cp_mnnvl_comm.push_ag_config()}); "
             f"target prefill graphs recaptured in {time.perf_counter() - t0:.1f} s; push calls while "
             f"capturing: {dict(cp_mnnvl_comm.PUSH_CALLS)}"
+        )
+        return None
+
+    def _apply_moek3_cm(self, key: str, value: Any) -> None:
+        """moek-3 CM measurement switch (validated as moek_c1: 0/1, idle only): sets SGLANG_MOEK3_CM, then
+        recaptures the target's decode / verify CUDA graphs (K2b fc2_prefetch | 262144 on TP16-shaped layers: the
+        per-expert cluster MoE; FC1 K-split = one fp32 add, Q2). Only acts with SGLANG_MK2_K2B=1."""
+        import time
+
+        from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
+
+        before = envs.SGLANG_MOEK3_CM.get()
+        envs.SGLANG_MOEK3_CM.set(int(value))
+        self.scheduler.wait_for_launched_forward()
+        flashinfer_trtllm.mk2_k2b_engaged_calls = 0
+        flashinfer_trtllm.moek3_cm_engaged_calls = 0
+        t0 = time.perf_counter()
+        self.scheduler.tp_worker.model_runner.recapture_decode_cuda_graph()
+        logger.info(
+            f"{key}: {before} -> {int(value)}; target decode/verify graphs recaptured in "
+            f"{time.perf_counter() - t0:.1f} s; K2b calls while capturing: "
+            f"{flashinfer_trtllm.mk2_k2b_engaged_calls}, of which CM: "
+            f"{flashinfer_trtllm.moek3_cm_engaged_calls}"
         )
         return None
 

@@ -1557,26 +1557,43 @@ mk2_k2b_engaged_calls = 0
 moek_c1_engaged_calls = 0
 # moek-2 T1 (SGLANG_MOEK2_T1): | 32768, the n_tok-guarded MXFP8 FC1 epilogue (bit-exact); same counting.
 moek2_t1_engaged_calls = 0
+# moek-3 CM (SGLANG_MOEK3_CM): | 262144, the per-expert cluster MoE (TP16 shard, I 128, only); same counting.
+moek3_cm_engaged_calls = 0
 _moek_fc2_prefetch_logged = set()
 
 
-def _moek_c1_fc2_prefetch() -> int:
-    global moek_c1_engaged_calls, moek2_t1_engaged_calls
+def _moek_c1_fc2_prefetch(
+    intermediate_size: Optional[int] = None, num_rows: Optional[int] = None
+) -> int:
+    global moek_c1_engaged_calls, moek2_t1_engaged_calls, moek3_cm_engaged_calls
     pf = 4
-    if envs.SGLANG_MOEK_C1.get():
+    # CM (the kernel's own shape gate: I 128) replaces the FC2 run-ahead, which it cannot combine with. Rows gate:
+    # past ~8 rows most steps route > 35 experts (num_v > 36), where the launch falls back to the stock schedule on
+    # 144 CTAs (+0.4-0.7 us vs 152), so larger batches keep the stock launch.
+    cm = (
+        bool(envs.SGLANG_MOEK3_CM.get())
+        and intermediate_size == 128
+        and num_rows is not None
+        and num_rows <= envs.SGLANG_MOEK3_CM_MAX_ROWS.get()
+    )
+    if envs.SGLANG_MOEK_C1.get() and not cm:
         moek_c1_engaged_calls += 1
         pf |= 256
     if envs.SGLANG_MOEK2_T1.get():
         moek2_t1_engaged_calls += 1
         pf |= 32768
+    if cm:
+        moek3_cm_engaged_calls += 1
+        pf |= 262144
     if pf != 4 and pf not in _moek_fc2_prefetch_logged:
         # Server-log evidence that an env set at start reached the K2b kernel (logged once per value).
         _moek_fc2_prefetch_logged.add(pf)
         logger.info(
-            "moek K2b fc2_prefetch %d: C1 run-ahead %s, T1 FC1 n_tok guard %s",
+            "moek K2b fc2_prefetch %d: C1 run-ahead %s, T1 FC1 n_tok guard %s, CM cluster MoE %s",
             pf,
             "on" if pf & 256 else "off",
             "on" if pf & 32768 else "off",
+            "on" if pf & 262144 else "off",
         )
     return pf
 
@@ -1720,7 +1737,9 @@ def _try_cuda_fp8_block_decode_moe_fused_router(
                     apply_scale=bool(topk_config.apply_routed_scaling_factor_on_output),
                     swiglu_limit=limit,
                     expert_offset=quant_info.local_expert_offset,
-                    fc2_prefetch=_moek_c1_fc2_prefetch(),
+                    fc2_prefetch=_moek_c1_fc2_prefetch(
+                        quant_info.intermediate_size, hidden_states.shape[0]
+                    ),
                     packed_ka=router_logits,
                 )
             )

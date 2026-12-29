@@ -1841,6 +1841,17 @@ class Envs:
     # SGLANG_MK2_K2B; combines with SGLANG_MOEK_C1. Read at capture; the moek2_t1 set_internal_state key
     # flips it and recaptures. Default off.
     SGLANG_MOEK2_T1 = EnvInt(0)
+    # moek-3 (campaign) CM, per-expert cluster MoE inside K2b (fc2_prefetch | 262144): when every virtual
+    # expert has a co-resident cluster of 4 CTAs (num_v <= 36 on GB300, decided on device after the route),
+    # cluster v runs v alone: FC1 split over 2 tiles x 2 K halves (DSMEM fp32 reduce-scatter, Q2 order), the
+    # e4m3 intermediate all-gathered over DSMEM, FC2 tiles r, r+4, ... per CTA; no global act / counters /
+    # acquire. Above 36 the same launch runs the stock schedule on 144 CTAs. Shape-gated in the kernel: TP16
+    # (I 128) only; other shapes ignore the bit. Wins over SGLANG_MOEK_C1 (the run-ahead is dropped when both
+    # are set). Only with SGLANG_MK2_K2B. Read at capture; the moek3_cm set_internal_state key flips it and
+    # recaptures. Default off.
+    SGLANG_MOEK3_CM = EnvInt(0)
+    # moek-3 CM: the largest MoE row count (tokens incl. draft rows) whose launch carries the CM bit.
+    SGLANG_MOEK3_CM_MAX_ROWS = EnvInt(8)
     # Prefill chunk sharing by size class (any schedule policy; length-blind: uncached
     # prefill sizes only). While a prompt is prefilled in chunks, waiting requests with at
     # most this many uncached tokens join each pass ahead of the chunk's next part, in

@@ -64,6 +64,8 @@ __device__ unsigned long long g_mk2_stamps[1024 * 16];
 #define MK2_COUNT(k) (g_mk2_stamps[blockIdx.x * 16 + (k)] += 1ull)
 #define MK2_ROUTE(k) (g_mk2_stamps[1023 * 16 + (k)] = MK2_NOW())
 #define MK2_ROUTE_MAX(k) atomicMax(&g_mk2_stamps[1023 * 16 + (k)], MK2_NOW())
+// moek-3 CM stamps: rows 400 + CTA (epilogue / MMA) and 600 + CTA (producer)
+#define MK3_CM(row, k) (g_mk2_stamps[((row) + blockIdx.x) * 16 + (k)] = MK2_NOW())
 namespace sglang {
 struct MK2Stamps {
   // the stamps of the last MoE launched by this module (int64 [1024 * 16]); call after a device synchronize
@@ -79,6 +81,7 @@ struct MK2Stamps {
 #define MK2_COUNT(k) ((void)0)
 #define MK2_ROUTE(k) ((void)0)
 #define MK2_ROUTE_MAX(k) ((void)0)
+#define MK3_CM(row, k) ((void)0)
 #endif
 
 namespace sglang {
@@ -1276,9 +1279,63 @@ SGL_DEVICE bool mbar_test_parity(const uint64_t* bar, uint32_t parity) {
   return ok != 0;
 }
 
+// moek-3 CM (per-expert cluster MoE, kFc2Prefetch | kCmBit): cluster helpers. The cluster rank, a peer's address of a
+// shared variable (mapa), a 16-byte st.async into a (possibly own) cluster CTA's shared memory that completes its bytes
+// on that CTA's mbarrier, an arrive + expect_tx on a local mbarrier, and a cluster-scope acquire wait on a local phase.
+inline constexpr uint32_t kCmBit = 1u << 18;
+SGL_DEVICE uint32_t cm_cluster_rank() {
+  uint32_t r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+  return r;
+}
+SGL_DEVICE uint32_t cm_mapa(uint32_t addr, uint32_t rank) {
+  uint32_t r;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(addr), "r"(rank));
+  return r;
+}
+SGL_DEVICE void cm_st_async_v4(uint32_t raddr, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t rbar) {
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%0], {%1, %2, %3, %4}, [%5];" ::"r"(raddr),
+               "r"(a), "r"(b), "r"(c), "r"(d), "r"(rbar)
+               : "memory");
+}
+SGL_DEVICE void cm_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(ptx::to_shared(bar)), "r"(bytes) : "memory");
+}
+SGL_DEVICE void cm_wait_cluster(const uint64_t* bar, uint32_t parity) {
+  asm volatile(
+      "{\n\t.reg .pred p;\n"
+      "CM_WAIT_%=:\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "@!p bra CM_WAIT_%=;\n\t}\n" ::"r"(ptx::to_shared(bar)),
+      "r"(parity)
+      : "memory");
+}
+// The CM region (shared memory after the route tables, 1024-aligned): the FC2 token box (kBlockN rows x K 128 e4m3, SW128,
+// the all-gathered intermediate), its 128x4 scale atom, the pair's fp32 partial receive buffer [2 warps][32 lanes][16],
+// each finishing warp's transpose staging [2][16 tokens][16 B], the 4 sources' scale bytes [4][16], and two mbarriers
+inline constexpr uint32_t kCmActOff = 0;                        // 2048
+inline constexpr uint32_t kCmSfOff = 2048;                      // 512
+inline constexpr uint32_t kCmRxOff = 2560;                      // 4096
+inline constexpr uint32_t kCmStageOff = 6656;                   // 512
+inline constexpr uint32_t kCmRxSfOff = 7168;                    // 64
+inline constexpr uint32_t kCmBarOff = 7232;                     // 2 x 8
+inline constexpr uint32_t kCmTfOff = 7248;                      // 6 x 8: FC2 tile i's accumulator is full
+inline constexpr uint32_t kCmBytes = 7296 + 1024;               // + the runtime 1024-byte alignment
+// CM FC2: tile i of the CTA accumulates into its own TMEM columns [kCmAccCol + 32 i, + 32) (6 x 32 after the scale
+// columns, a 512-column allocation): the MMA issues all six as their W2 lands, never waiting for the epilogue
+inline constexpr uint32_t kCmAccCol = 256;
+inline constexpr uint32_t kCmKsTx = 2 * 32 * 16 * 4;            // the pair peer's two warps' partial rows
+inline constexpr uint32_t kCmGatherTx = 4 * (2 * 16 * 16 + 16);  // 4 sources x (2 warps x 16 rows x 16 B + 16 scale B)
+// CM is on when requested and the shape is TP16's (I 128 = 2 FC1 tiles of 64 channels x 2 K halves = 4 MX blocks, N 16,
+// one FC2 K stage); otherwise the bit is ignored (stock kernel, stock launch), so TP8 (I 256) calls with it run stock.
+template <class Sh, uint32_t kFc2Prefetch>
+inline constexpr bool kCmOn = (kFc2Prefetch & kCmBit) != 0 && Sh::kInter == 128 && Sh::kBlockN == 16 &&
+                              Sh::kHidden % 512 == 0 && (Sh::kHidden / 256) % 4 == 0;
+
 // kFc1Prefetch / kFc2Prefetch: items a CTA may hold per phase (see the MXFP4 decode MoE kernel). kFc2Prefetch bit 8
 // (| 256, default off) selects the FC2 run-ahead (moek C1, see the producer); bit 15 (| 32768, default off) the
-// n_tok-guarded MXFP8 FC1 epilogue (moek-2 T1, see the FC1 epilogue).
+// n_tok-guarded MXFP8 FC1 epilogue (moek-2 T1, see the FC1 epilogue); bit 18 (| 262144, default off) the per-expert
+// cluster MoE (moek-3 CM, see kCM below).
 // kDomains > 1: the weights are homed per locality domain, each domain has its own FC1 and FC2 claim queue, and a CTA
 // drains its SM's domain first, then the others. kTileDomains: domain d holds the channel tiles [d I / D, (d + 1) I /
 // D) of both W13 halves and the W2 rows [d H / D, (d + 1) H / D) of every expert (DeepGEMM's `localize_rows` of the [E,
@@ -1331,6 +1388,20 @@ SGL_DEVICE void moe_kernel_impl(
   // read (the act8 stores, smem.xch and the scale bytes are all guarded by n < n_tok): bit-exact.
   constexpr bool kFc1NtokGuard = (kFc2Prefetch & 32768u) != 0;
   static_assert(!kFc1NtokGuard || kMx, "FC1 n_tok guard: the MXFP8 FC1 epilogue");
+  // moek-3 CM (kFc2Prefetch | kCmBit): the per-expert cluster MoE. Launched in clusters of 4 (see launch_moe_k2). When
+  // every virtual expert has a cluster (num_v <= gridDim.x / 4, uniform: every CTA routed the same keys), cluster c runs
+  // virtual expert v = c alone: CTA rank r = 2 t + h streams K half h (12 of the 24 stages) of FC1 tile t; the pair
+  // (t, 0) / (t, 1) reduce-scatters its fp32 partials over DSMEM (one fp32 add, own + peer: Q2 accumulation order), rank
+  // r finishes the 32 channels of MX block r (SwiGLU, |act| max, UE8M0, e4m3 exactly as stock) and st.async's the
+  // e4m3 rows + scale bytes into all four CTAs' FC2 token box and atom (no global act, no counters, no acquire); each
+  // CTA then runs FC2 tiles r, r + 4, ... of v from W2 its producer streams right after its FC1 stages. Clusters past
+  // num_v exit at once. Otherwise (num_v > gridDim.x / 4) every CTA runs the stock path. FC2 math is unchanged.
+  constexpr bool kCM = kCmOn<Sh, kFc2Prefetch>;
+  static_assert(
+      !kCM || (kMx && kRouteInPrologue && kHasFusedShared && kDomains == 1 && !kEP && !kCkpt && kPushW == 0 &&
+               !kFc2RunAhead && kBlockN == 16 && kInter == 128 && kFc1Items == 2 && kFc2Stages == 1 &&
+               kFc1Stages % 2 == 0 && kFc2Items % 4 == 0 && !kFlashInferEpilogue),
+      "CM: the K2b MoE at TP16's shard (I 128: 2 FC1 tiles x 2 K halves = 4 MX blocks), N 16, no run-ahead");
   static_assert(kDomains >= 1 && kDomains <= Sh::kMaxDomains);
   static_assert(!kEP || kMx, "the EP chain feeds the MXFP8 core (its x rows are re-armed by the route grid)");
   static_assert(!kCkpt || (kMx && kEP && kDomains == 1), "checkpoint-layout experts: EP, no localization");
@@ -1356,12 +1427,48 @@ SGL_DEVICE void moe_kernel_impl(
 
   // TMEM: 2 accumulator slots of 2 x kBlockN columns (one half per weight box); kMx: then 16 scale columns per stage
   constexpr uint32_t kSfCol = 4 * kBlockN;
-  constexpr uint32_t kTmemCols = get_tmem_cols(kSfCol + (kMx ? 16 * kStages : 0));
+  constexpr uint32_t kTmemCols =
+      get_tmem_cols(kCM ? kCmAccCol + (kFc2Items / 4) * 2 * kBlockN : kSfCol + (kMx ? 16 * kStages : 0));
+  static_assert(!kCM || kSfCol + 16 * kStages <= kCmAccCol, "CM: the scale columns end before the FC2 accumulators");
+  static_assert(!kCM || (kFc2Items / 4 <= 6 && kCmAccCol + (kFc2Items / 4) * 2 * kBlockN <= 512),
+                "CM: six FC2 accumulators (barriers at kCmTfOff, TMEM columns [256, 448))");
+  // moek-3 CM: its region after the route tables (= kRouteTableBytes<Sh>), 1024-aligned for the SW128 token box
+  [[maybe_unused]] uint8_t* const cm_base = reinterpret_cast<uint8_t*>(
+      (reinterpret_cast<uintptr_t>(reinterpret_cast<uint8_t*>(&smem) + sizeof(S) +
+                                   ((2 * kMaxV + 2) * 4 <= 4096 ? 4096u : 8192u)) +
+       1023) &
+      ~uintptr_t(1023));
+  [[maybe_unused]] uint8_t* const cm_act = cm_base + kCmActOff;
+  [[maybe_unused]] uint8_t* const cm_sf = cm_base + kCmSfOff;
+  [[maybe_unused]] float* const cm_rx = reinterpret_cast<float*>(cm_base + kCmRxOff);
+  [[maybe_unused]] uint8_t* const cm_stage = cm_base + kCmStageOff;
+  [[maybe_unused]] uint8_t* const cm_rx_sf = cm_base + kCmRxSfOff;
+  [[maybe_unused]] uint64_t* const cm_ks_bar = reinterpret_cast<uint64_t*>(cm_base + kCmBarOff);
+  [[maybe_unused]] uint64_t* const cm_bar = cm_ks_bar + 1;
+  [[maybe_unused]] uint64_t* const cm_tf = reinterpret_cast<uint64_t*>(cm_base + kCmTfOff);
+  if constexpr (kCM) {
+    // zero the token atom (rows past the 16 tokens and bytes past the 4 K blocks stay 0) and the transpose staging
+    // (token rows past n_tok stay 0): 64 + 64 words of 8 B by the four epilogue warps
+    if (warp_id >= WARP_EPI_START) {
+      const uint32_t t = threadIdx.x - 32 * WARP_EPI_START;
+      reinterpret_cast<uint2*>(t < 64 ? cm_sf : cm_stage)[t % 64] = make_uint2(0u, 0u);
+    }
+  }
 
   if (warp_id == 3) {
     tcgen05::alloc(&smem.tmem_base, kTmemCols);
     tcgen05::fence_before_thread_sync();
   } else if (warp_id == 1 && lane_id == 0) {
+    if constexpr (kCM) {
+      // one phase per launch each: this arrival + the pair peer's partial rows / the 4 sources' slices
+      ptx::mbar_init(cm_ks_bar, 1);
+      cm_arrive_expect_tx(cm_ks_bar, kCmKsTx);
+      ptx::mbar_init(cm_bar, 1);
+      cm_arrive_expect_tx(cm_bar, kCmGatherTx);
+      for (uint32_t i = 0; i < kFc2Items / 4; ++i) {
+        ptx::mbar_init(cm_tf + i, 1);
+      }
+    }
     for (uint32_t s = 0; s < kStages; ++s) {
       ptx::mbar_init(&smem.full[s], 2);  // the producer and the fold warp
       ptx::mbar_init(&smem.empty[s], 1);
@@ -1388,6 +1495,8 @@ SGL_DEVICE void moe_kernel_impl(
       ptx::prefetch_tensormap(tmap_sh_w2);
     }
   }
+  // moek-3 CM: the peers' mbarrier inits are visible before any st.async (the wait follows the route)
+  if constexpr (kCM) asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
   PDLWaitPrimary<true>();
   if (threadIdx.x == 0) MK2_STAMP(1);
   const uint32_t ep_phase = kEP ? p.epoch->load() : 0u;
@@ -1417,6 +1526,16 @@ SGL_DEVICE void moe_kernel_impl(
   const uint32_t tmem_base = smem.tmem_base;
   const uint32_t* const vinfo_tab = kRouteInPrologue ? r_vinfo : p.vinfo;
   const uint32_t num_v = vinfo_tab[kMaxV];
+  if constexpr (kCM) asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+  // moek-3 CM state (uniform over the grid: every CTA routed the same keys). cm: the cluster mode is on for this launch;
+  // cm_live: this CTA's cluster has a virtual expert (cm_v); cm_rank = 2 cm_tile + cm_half; FC1 stages [fc1_st0, fc1_st1)
+  [[maybe_unused]] const bool cm = kCM && num_v <= gridDim.x / 4;
+  [[maybe_unused]] const uint32_t cm_rank = kCM ? cm_cluster_rank() : 0u;
+  [[maybe_unused]] const uint32_t cm_v = blockIdx.x / 4;
+  [[maybe_unused]] const bool cm_live = cm && cm_v < num_v;
+  [[maybe_unused]] const uint32_t cm_tile = cm_rank >> 1, cm_half = cm_rank & 1u;
+  [[maybe_unused]] const uint32_t fc1_st0 = cm ? cm_half * (kFc1Stages / 2) : 0u;
+  [[maybe_unused]] const uint32_t fc1_st1 = cm ? fc1_st0 + kFc1Stages / 2 : kFc1Stages;
 
   if (warp_id == WARP_TMA) {
     // producer: per stage the two weight boxes and K 128 of each token's source row. FC2's source rows (other CTAs'
@@ -1448,7 +1567,7 @@ SGL_DEVICE void moe_kernel_impl(
         for (uint32_t i = 0; i < 4; ++i) {
           r[i] = inf.tok[min(4 * g + i, n_tok - 1)];
         }
-        for (uint32_t st = 0; st < kFc1Stages; ++st) {
+        for (uint32_t st = fc1_st0; st < fc1_st1; ++st) {
           ptx::mbar_wait_parity(&smem.empty[ring.stage], ring.phase ^ 1);
           uint64_t* bar = &smem.full[ring.stage];
           if (lane_id == 0) ptx::mbar_arrive_expect_tx(bar, 2 * kBoxTx + 2 * num_groups * 4 * 128);
@@ -1547,6 +1666,31 @@ SGL_DEVICE void moe_kernel_impl(
           }
         }
         __syncwarp();
+      }
+      if constexpr (kCM) {
+        // moek-3 CM: CTA r's W2 tiles r, r + 4, ... of v right after its FC1 stages, bounded only by the stage ring
+        // (no token box: the MMA reads the cluster's all-gathered one)
+        if (cm_live) {
+          const uint32_t e = VInfo{vinfo_tab[cm_v]}.expert();
+          const bool is_sh = kHasFusedShared && (e == Sh::kNumExperts);
+          const CUtensorMap* w2_map = is_sh ? tmap_sh_w2 : &tmap_w2;
+          for (uint32_t i = 0; i < kFc2Items / 4; ++i) {
+            const uint32_t tile = cm_rank + 4 * i;
+            const auto y = is_sh ? static_cast<int32_t>(2 * tile * 128)
+                                 : static_cast<int32_t>(e * kHidden + 2 * tile * 128);
+            ptx::mbar_wait_parity(&smem.empty[ring.stage], ring.phase ^ 1);
+            if (lane_id == 0) {
+              MK2_STAMP_ONCE(mk2_p2, 15);
+              MK3_CM(600, i);
+              uint64_t* bar = &smem.full[ring.stage];
+              ptx::mbar_arrive_expect_tx(bar, 2 * kBoxTx);
+              ptx::tma_load_2d_hint(ptx::to_shared(smem.a(ring.stage, 0)), w2_map, 0, y, bar, policy);
+              ptx::tma_load_2d_hint(ptx::to_shared(smem.a(ring.stage, 1)), w2_map, 0, y + 128, bar, policy);
+            }
+            __syncwarp();
+            ring.advance();
+          }
+        }
       }
       while (!kFc2RunAhead) {
         ptx::mbar_wait_parity(&smem.info_full[iring.stage], iring.phase);
@@ -1655,8 +1799,10 @@ SGL_DEVICE void moe_kernel_impl(
     const auto v_hi = [&](uint32_t d) { return kTileDomains || d + 1 == kDomains ? num_v : v_split; };
     {
       uint32_t dom = my_dom, tried = 1;
+      // moek-3 CM: cluster c's CTA r takes FC1 item (v = c, tile r / 2) and nothing else (no claim atomics)
       uint32_t claim_next =
-          kDomains > 1 ? (lane_id == 0 ? atomicAdd(p.counters + Sh::kClaim1Word + dom, 1u) : 0u) : blockIdx.x;
+          kDomains > 1 ? (lane_id == 0 ? atomicAdd(p.counters + Sh::kClaim1Word + dom, 1u) : 0u)
+                       : (cm ? (cm_live ? cm_v * kFc1ItemsD + cm_tile : 0xFFFFFFFFu) : blockIdx.x);
       while (true) {
         const uint32_t i = __shfl_sync(warp::kFullMask, claim_next, 0);
         const uint32_t num_items = kFc1ItemsD * (v_hi(dom) - v_lo(dom));
@@ -1707,7 +1853,8 @@ SGL_DEVICE void moe_kernel_impl(
             const auto& h = hist[kFc1Prefetch - 2];
             if (has_hist[kFc1Prefetch - 2]) ptx::mbar_wait_parity(&smem.info_empty[h.stage], h.phase);
           }
-          claim_next = (kDomains > 1 ? 0u : gridDim.x) + atomicAdd(p.counters + Sh::kClaim1Word + dom, 1u);
+          claim_next = cm ? 0xFFFFFFFFu
+                          : (kDomains > 1 ? 0u : gridDim.x) + atomicAdd(p.counters + Sh::kClaim1Word + dom, 1u);
         }
         remember(iring);
         iring.advance();
@@ -1716,7 +1863,9 @@ SGL_DEVICE void moe_kernel_impl(
     if (warp::elect_one_lane()) {
       [[maybe_unused]] bool mk2_s2 = false;
       uint32_t dom = my_dom, tried = 1;
-      uint32_t claim_next = atomicAdd(p.counters + Sh::kClaim2Word + dom, 1u);
+      // moek-3 CM: no FC2 items (every role runs CTA r's static tiles r, r + 4, ... of v = cm_v itself; only the
+      // terminal item follows FC1, so FC2 never waits on this ring, its 4-deep depth or the claim gating)
+      uint32_t claim_next = cm ? 0xFFFFFFFFu : atomicAdd(p.counters + Sh::kClaim2Word + dom, 1u);
       while (true) {
         const uint32_t j = claim_next, v_base = v_lo(dom), num_vd = v_hi(dom) - v_base;
         if (j >= kFc2ItemsD * num_vd) {
@@ -1815,7 +1964,7 @@ SGL_DEVICE void moe_kernel_impl(
       }
       __syncwarp();
       iring.advance();
-      for (uint32_t st = 0; st < kFc1Stages; ++st) {
+      for (uint32_t st = fc1_st0; st < fc1_st1; ++st) {
         ptx::mbar_wait_parity(&smem.empty[ring.stage], ring.phase ^ 1);
 #pragma unroll
         for (uint32_t k = 0; k < 2; ++k) {
@@ -1856,6 +2005,29 @@ SGL_DEVICE void moe_kernel_impl(
           }
         }
         ring.advance();
+      }
+    }
+    if constexpr (kCM) {
+      // moek-3 CM: the weights' two atoms of CTA r's W2 tiles r, r + 4, ... (the token atom is the cluster's cm_sf)
+      if (cm_live) {
+        const uint32_t e = VInfo{vinfo_tab[cm_v]}.expert();
+        const bool is_sh_fc2 = kHasFusedShared && (e == Sh::kNumExperts);
+        for (uint32_t i = 0; i < kFc2Items / 4; ++i) {
+          const uint32_t tile = cm_rank + 4 * i;
+          const uint8_t* sfa_src = is_sh_fc2 ? (p.sh_w2_sf + size_t(2 * tile) * kFc2Stages * kAtomBytes)
+                                             : (p.w2_sf + (size_t(e) * (kHidden / 128) + 2 * tile) * kFc2Stages * kAtomBytes);
+          ptx::mbar_wait_parity(&smem.empty[ring.stage], ring.phase ^ 1);
+          __syncwarp();
+          if (lane_id == 0) {
+            uint64_t* bar = &smem.full[ring.stage];
+            ptx::mbar_arrive_expect_tx(bar, 2 * kAtomBytes);
+#pragma unroll
+            for (uint32_t m = 0; m < 2; ++m) {
+              ptx::cp_async_bulk_g2s(smem.sfa(ring.stage, m), sfa_src + m * kAtomBytes, kAtomBytes, bar);
+            }
+          }
+          ring.advance();
+        }
       }
     }
     // FC2: the token atom is the virtual expert's intermediate scales (the FC1 epilogues'), one per K 128
@@ -2033,7 +2205,7 @@ SGL_DEVICE void moe_kernel_impl(
         ptx::mbar_wait_parity(&smem.tmem_empty[acc.stage], acc.phase ^ 1);
         tcgen05::fence_after_thread_sync();
         const uint32_t taddr_d = tmem_base + acc.stage * 2 * kBlockN;
-        const uint32_t stages = fc1 ? kFc1Stages : kFc2Stages;
+        const uint32_t stages = fc1 ? fc1_st1 - fc1_st0 : kFc2Stages;
         for (uint32_t st = 0; st < stages; ++st) {
           ptx::mbar_wait_parity(&smem.full[ring.stage], ring.phase);
 #ifdef MK2_MOE_STAMPS
@@ -2054,8 +2226,7 @@ SGL_DEVICE void moe_kernel_impl(
               for (uint32_t i = 0; i < 2; ++i) {
                 tcgen05::cp_32x128b_warpx4(sf_col + 4 * i, Desc::make_desc_sf_chunk(smem.sfa(ring.stage, i)).bits);
                 if (fc1 || i == 0) {
-                  tcgen05::cp_32x128b_warpx4(
-                      sf_col + 8 + 4 * i, Desc::make_desc_sf_chunk(smem.sfb(ring.stage, i)).bits);
+                  tcgen05::cp_32x128b_warpx4(sf_col + 8 + 4 * i, Desc::make_desc_sf_chunk(smem.sfb(ring.stage, i)).bits);
                 }
               }
               // FC1: two K 128 steps into one accumulator; FC2: two M tiles into the two halves, one token box
@@ -2102,6 +2273,63 @@ SGL_DEVICE void moe_kernel_impl(
       }
     };
     run(true);
+    if constexpr (kCM) {
+      // moek-3 CM: CTA r's FC2 tiles r, r + 4, ... of v. The 4 sources' e4m3 slices + scale bytes have landed
+      // (cluster-scope acquire); token atom row n = the 4 K blocks' UE8M0 bytes of token n; both are then read by the
+      // async proxy (tcgen05). Per tile: W2 (both 128-row boxes) x the one token box into the two accumulator halves.
+      if (cm_live) {
+        const uint32_t n_tok = VInfo{vinfo_tab[cm_v]}.num_tokens();
+        cm_wait_cluster(cm_bar, 0);
+        if (lane_id < kBlockN) {
+          const uint32_t w = uint32_t(cm_rx_sf[lane_id]) | (uint32_t(cm_rx_sf[16 + lane_id]) << 8) |
+                             (uint32_t(cm_rx_sf[32 + lane_id]) << 16) | (uint32_t(cm_rx_sf[48 + lane_id]) << 24);
+          *reinterpret_cast<uint32_t*>(cm_sf + lane_id * 16) = w;
+        }
+        ptx::fence_proxy_async_shared();
+        __syncwarp();
+        if (lane_id == 0) {
+          MK2_STAMP(6);
+          MK3_CM(400, 2);
+        }
+        idesc.n_dim = 2 * div_ceil(n_tok, 16u);
+        const auto b0 = Desc::make_desc_kmajor_sw128(cm_act);
+        for (uint32_t i = 0; i < kFc2Items / 4; ++i) {
+          const uint32_t taddr_d = tmem_base + kCmAccCol + i * 2 * kBlockN;
+          ptx::mbar_wait_parity(&smem.full[ring.stage], ring.phase);
+          if (lane_id == 0) {
+            MK2_STAMP_ONCE(mk2_m2, 7);
+            MK3_CM(400, 3 + i);
+          }
+          tcgen05::fence_after_thread_sync();
+          if (warp::elect_one_lane()) {
+            const uint32_t sf_col = tmem_base + kSfCol + ring.stage * 16;
+#pragma unroll
+            for (uint32_t k = 0; k < 2; ++k) {
+              tcgen05::cp_32x128b_warpx4(sf_col + 4 * k, Desc::make_desc_sf_chunk(smem.sfa(ring.stage, k)).bits);
+            }
+            tcgen05::cp_32x128b_warpx4(sf_col + 8, Desc::make_desc_sf_chunk(cm_sf).bits);
+#pragma unroll
+            for (uint32_t box = 0; box < 2; ++box) {
+              const auto a0 = Desc::make_desc_kmajor_sw128(smem.a(ring.stage, box));
+#pragma unroll
+              for (uint32_t kk = 0; kk < 4; ++kk) {
+                tcgen05::mma_mxf8_ss(
+                    taddr_d + box * kBlockN,
+                    a0.advance_bytes(kk * 32).bits,
+                    b0.advance_bytes(kk * 32).bits,
+                    idesc.with_sf_id(kk).bits,
+                    sf_col + box * 4,
+                    sf_col + 8,
+                    kk != 0);
+              }
+            }
+            tcgen05::commit(&smem.empty[ring.stage]);
+            tcgen05::commit(cm_tf + i);
+          }
+          ring.advance();
+        }
+      }
+    }
     run(false);
   } else if (warp_id >= WARP_EPI_START && warp_id < WARP_EPI_START + 4) {
     // epilogue: warp q reads TMEM lanes [32 q, 32 q + 32) = rows 32 q + lane of both weight boxes' tiles
@@ -2150,6 +2378,42 @@ SGL_DEVICE void moe_kernel_impl(
       if (q == 0 && lane_id == 0) ptx::mbar_arrive(&smem.info_empty[iring.stage]);
       iring.advance();
       load_scaled(true);
+      // moek-3 CM: the pair's reduce-scatter. Rank (t, h) finishes tile rows [64 h, 64 h + 64) (warps 2 h, 2 h + 1); its
+      // other two warps st.async their fp32 partial rows into the peer (t, 1 - h), whose finishing warps add own + peer
+      // (one fp32 add per element; fl(a + b) is commutative, so it does not depend on which half is "own")
+      [[maybe_unused]] bool cm_mine = true;
+      if constexpr (kCM) {
+        if (cm) {
+          cm_mine = (q >> 1) == cm_half;
+          float* const rx = cm_rx + ((q & 1u) * 32u + lane_id) * kBlockN;
+          if (!cm_mine) {
+            const uint32_t peer = cm_rank ^ 1u;
+            const uint32_t raddr = cm_mapa(ptx::to_shared(rx), peer);
+            const uint32_t rbar = cm_mapa(ptx::to_shared(cm_ks_bar), peer);
+#pragma unroll
+            for (uint32_t j = 0; j < kBlockN / 4; ++j) {
+              cm_st_async_v4(
+                  raddr + 16 * j,
+                  __float_as_uint(d[0][4 * j]),
+                  __float_as_uint(d[0][4 * j + 1]),
+                  __float_as_uint(d[0][4 * j + 2]),
+                  __float_as_uint(d[0][4 * j + 3]),
+                  rbar);
+            }
+          } else {
+            cm_wait_cluster(cm_ks_bar, 0);
+            if (q == 2 * cm_half && lane_id == 0) MK3_CM(400, 0);
+#pragma unroll
+            for (uint32_t j = 0; j < kBlockN / 4; ++j) {
+              const float4 pv = reinterpret_cast<const float4*>(rx)[j];
+              d[0][4 * j] += pv.x;
+              d[0][4 * j + 1] += pv.y;
+              d[0][4 * j + 2] += pv.z;
+              d[0][4 * j + 3] += pv.w;
+            }
+          }
+        }
+      }
       if constexpr (kMx) {
         // lane l holds tile row 32 q + l = block row i = 4 (l % 8) + l / 8 of block q: channel 16 q + i / 2, W13's
         // first half when i is even (l & 8 == 0), whose second half sits in lane l ^ 8
@@ -2162,6 +2426,9 @@ SGL_DEVICE void moe_kernel_impl(
           if constexpr (kFc1NtokGuard) {
             // moek-2 T1: only the item's n_tok token columns (uniform; columns >= n_tok are never read below)
             if (n >= n_tok) break;
+          }
+          if constexpr (kCM) {
+            if (!cm_mine) break;  // moek-3 CM: the peer finishes these rows (warp-uniform)
           }
           const float other = __shfl_xor_sync(warp::kFullMask, d[0][n], kCkpt ? 1 : 8);
           // kAct(gate, up): [up; gate] rows hold up first, [gate; up] gate first
@@ -2180,6 +2447,9 @@ SGL_DEVICE void moe_kernel_impl(
         auto* const act8 = reinterpret_cast<uint8_t*>(p.act);
 #pragma unroll
         for (uint32_t n = 0; n < kBlockN; ++n) {
+          if constexpr (kCM) {
+            if (!cm_mine) break;  // moek-3 CM, warp-uniform: nothing to quantize in the peer's rows
+          }
           if (n < n_tok) {
             const uint32_t magnitude = max(smem.xch[q][n], smem.xch[q ^ 1u][n]);
             uint32_t sb;
@@ -2197,13 +2467,67 @@ SGL_DEVICE void moe_kernel_impl(
               inv = __uint_as_float((254u - sb) << 23);
             }
             if (lane_id == n) my_sb = sb;
-            if (first) act8[size_t(row_base + n) * kInter + ch] = __nv_fp8_e4m3(d[1][n] * inv).__x;
+            if (first) {
+              const uint8_t b8 = __nv_fp8_e4m3(d[1][n] * inv).__x;
+              if (kCM && cm) {
+                // moek-3 CM: byte (token n, channel ch % 16) of this warp's 16-channel slice, staged token-major
+                cm_stage[(q & 1u) * 256 + n * 16 + 2 * (lane_id & 7u) + (lane_id >> 4)] = b8;
+              } else {
+                act8[size_t(row_base + n) * kInter + ch] = b8;
+              }
+            }
           }
         }
         const uint32_t kb = 2 * tile + q / 2;
-        if (q % 2 == 0 && lane_id < n_tok) {
+        if (!(kCM && cm) && q % 2 == 0 && lane_id < n_tok) {
           p.act_sf[(size_t(v) * Sh::kActSfAtoms + kb / 4) * kAtomBytes + lane_id * 16 + kb % 4] =
               static_cast<uint8_t>(my_sb);
+        }
+        if constexpr (kCM) {
+          if (cm && cm_mine) {
+            // moek-3 CM all-gather: lane n < 16 sends token n's 16 e4m3 bytes (16-byte chunk 4 t + q of the 128-byte
+            // K row) to the four CTAs' token boxes (SW128, as tmap_act's TMA would place them); the even warp's lane 0
+            // sends the 16 tokens' UE8M0 bytes of MX block kb = r into rx_sf[r]. Rows past n_tok carry zeros.
+            __syncwarp();
+            if (lane_id < kBlockN) {
+              const uint4 row = *reinterpret_cast<const uint4*>(cm_stage + (q & 1u) * 256 + lane_id * 16);
+              const uint32_t off = Desc::sw128_off(lane_id, 4 * tile + q);
+#pragma unroll
+              for (uint32_t dst = 0; dst < 4; ++dst) {
+                cm_st_async_v4(
+                    cm_mapa(ptx::to_shared(cm_act + off), dst),
+                    row.x,
+                    row.y,
+                    row.z,
+                    row.w,
+                    cm_mapa(ptx::to_shared(cm_bar), dst));
+              }
+            }
+            if (q % 2 == 0) {
+              uint32_t w[4];
+#pragma unroll
+              for (uint32_t j = 0; j < 4; ++j) {
+                w[j] = 0;
+#pragma unroll
+                for (uint32_t b = 0; b < 4; ++b) {
+                  w[j] |= (__shfl_sync(warp::kFullMask, my_sb, 4 * j + b) & 0xFFu) << (8 * b);
+                }
+              }
+              if (lane_id == 0) {
+                MK3_CM(400, 1);
+#pragma unroll
+                for (uint32_t dst = 0; dst < 4; ++dst) {
+                  cm_st_async_v4(
+                      cm_mapa(ptx::to_shared(cm_rx_sf + 16 * cm_rank), dst),
+                      w[0],
+                      w[1],
+                      w[2],
+                      w[3],
+                      cm_mapa(ptx::to_shared(cm_bar), dst));
+                }
+              }
+            }
+          }
         }
       } else {
         const uint32_t ch = 128 * tile + 32 * q + lane_id;
@@ -2225,10 +2549,12 @@ SGL_DEVICE void moe_kernel_impl(
         if (lane_id < n_tok) atomicMax(p.counters + Sh::kActAmaxWord + row_base + lane_id, my_amax);
       }
       // each thread orders its stores before FC2's async-proxy reads, then one release increment after the barrier
-      // (cumulative over the 4 warps' stores)
-      ptx::fence_proxy_async_global();
-      ptx::bar_sync(BAR_EPI_ALL, 128);
-      if (q == 0 && warp::elect_one_lane()) ptx::red_async_release_add(p.counters + v, 1u);
+      // (cumulative over the 4 warps' stores). moek-3 CM: nothing global to publish (the all-gather's mbarrier is it)
+      if (!(kCM && cm)) {
+        ptx::fence_proxy_async_global();
+        ptx::bar_sync(BAR_EPI_ALL, 128);
+        if (q == 0 && warp::elect_one_lane()) ptx::red_async_release_add(p.counters + v, 1u);
+      }
 #ifdef MK2_MOE_STAMPS
       if (q == 0 && lane_id == 0) {
         MK2_STAMP_ONCE(mk2_e1, 12);
@@ -2255,17 +2581,20 @@ SGL_DEVICE void moe_kernel_impl(
         }
       }
     }
-    // FC2: box m holds hidden rows 128 (2 tile + m) + 32 q + lane
-    while (true) {
-      ptx::mbar_wait_parity(&smem.info_full[iring.stage], iring.phase);
-      const auto& inf = smem.info[iring.stage];
-      const uint32_t tile = inf.tile, row_base = inf.row_base, n_tok = inf.n_fc2;
-      [[maybe_unused]] const uint32_t push_last = kPushW > 0 ? inf.last : 0u;
-      ptx::bar_sync(BAR_EPI_ALL, 128);
-      if (q == 0 && lane_id == 0) ptx::mbar_arrive(&smem.info_empty[iring.stage]);
-      iring.advance();
-      if (n_tok == 0) break;
-      load_scaled(false);
+    // FC2: box m holds hidden rows 128 (2 tile + m) + 32 q + lane. One item: its accumulator slot -> gemm2_out rows
+    // (moek-3 CM runs it on its static tiles; the stock path per posted item)
+    const auto fc2_item = [&](const uint32_t tile, const uint32_t row_base, const uint32_t n_tok,
+                              [[maybe_unused]] const uint32_t push_last, const uint32_t cm_i) {
+      if (kCM && cm_i != 0xFFFFFFFFu) {
+        // moek-3 CM: tile cm_i's own accumulator (no slot hand-back: the MMA never reuses it)
+        ptx::mbar_wait_parity(cm_tf + cm_i, 0);
+        tcgen05::fence_after_thread_sync();
+        tcgen05::ld_32x32b<2 * kBlockN>(tmem_base + kCmAccCol + cm_i * 2 * kBlockN + ((q * 32) << 16), d);
+        tcgen05::wait_ld();
+        tcgen05::fence_before_thread_sync();
+      } else {
+        load_scaled(false);
+      }
       const uint32_t num_chunks = div_ceil(n_tok, 8u);
       if constexpr (kEP) {
         // lane n: the destination of token column n (the owner rank's slot); -0 becomes +0, so no element equals the
@@ -2386,6 +2715,26 @@ SGL_DEVICE void moe_kernel_impl(
           }
         }
       }
+    };
+    if constexpr (kCM) {
+      if (cm_live) {
+        const VInfo cinf{vinfo_tab[cm_v]};
+        for (uint32_t i = 0; i < kFc2Items / 4; ++i) {
+          fc2_item(cm_rank + 4 * i, cinf.row_base(), cinf.num_tokens(), 0u, i);
+          if (q == 0 && lane_id == 0) MK3_CM(400, 9 + i);
+        }
+      }
+    }
+    while (true) {
+      ptx::mbar_wait_parity(&smem.info_full[iring.stage], iring.phase);
+      const auto& inf = smem.info[iring.stage];
+      const uint32_t tile = inf.tile, row_base = inf.row_base, n_tok = inf.n_fc2;
+      [[maybe_unused]] const uint32_t push_last = kPushW > 0 ? inf.last : 0u;
+      ptx::bar_sync(BAR_EPI_ALL, 128);
+      if (q == 0 && lane_id == 0) ptx::mbar_arrive(&smem.info_empty[iring.stage]);
+      iring.advance();
+      if (n_tok == 0) break;
+      fc2_item(tile, row_base, n_tok, push_last, 0xFFFFFFFFu);
     }
     if constexpr (kEP) {
       // the stores are complete before the CTA exits
@@ -3036,8 +3385,10 @@ struct FP8BlockDecodeMoEFusedShared {
     using namespace host;
     using namespace device::fp8_block_moe;
     constexpr uint32_t kTable = kRouteTableBytes<Sh>;
-    constexpr uint32_t kBudget = kSmemBudget - kTable;
-    constexpr uint32_t kSmem = host::fp8_block_moe::kSmem<Sh, kBudget, kMx> + kTable;
+    constexpr bool kCm = kCmOn<Sh, kFc2Prefetch>;  // moek-3 CM: clusters of 4 + the CM region after the tables
+    constexpr uint32_t kCmB = kCm ? kCmBytes : 0u;
+    constexpr uint32_t kBudget = kSmemBudget - kTable - kCmB;
+    constexpr uint32_t kSmem = host::fp8_block_moe::kSmem<Sh, kBudget, kMx> + kTable + kCmB;
     static_assert(kSmem <= kSmemBudget, "smem");
     constexpr auto kernel = moe_fused_shared_k2_kernel<Sh, kFc1Prefetch, kFc2Prefetch, kAct, kBudget>;
     const uint32_t total_rows = num_tokens * (kTopK + 1u);
@@ -3045,9 +3396,35 @@ struct FP8BlockDecodeMoEFusedShared {
     const auto sh_maps = make_shared_maps(sh_w13_ptr, sh_w2_ptr);
     runtime::set_max_dynamic_smem_per_device<kernel>(dev, kSmem);
     const uint32_t num_sms = runtime::get_sm_count(dev.device_id);
-    const uint32_t grid = num_sms * runtime::get_blocks_per_sm(kernel, kThreads, kSmem);
-    LaunchKernel(grid, kThreads, dev, kSmem)
-        .enable_pdl(true)(kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params, route);
+    if constexpr (kCm) {
+      // every cluster co-resident (the stock fallback's FC2 waits on other CTAs' FC1): grid = 4 x max active clusters
+      static int max_clusters = -1;
+      if (max_clusters < 0) {
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = dim3{num_sms & ~3u};
+        cfg.blockDim = dim3{kThreads};
+        cfg.dynamicSmemBytes = kSmem;
+        cudaLaunchAttribute at[1];
+        at[0].id = cudaLaunchAttributeClusterDimension;
+        at[0].val.clusterDim.x = 4;
+        at[0].val.clusterDim.y = 1;
+        at[0].val.clusterDim.z = 1;
+        cfg.attrs = at;
+        cfg.numAttrs = 1;
+        int n = 0;
+        CHECK_CUDA(cudaOccupancyMaxActiveClusters(&n, reinterpret_cast<const void*>(kernel), &cfg));
+        max_clusters = n;
+      }
+      const uint32_t grid = std::min(num_sms & ~3u, 4u * static_cast<uint32_t>(max_clusters));
+      CHECK_HOST(grid >= 4) << "CM: no co-resident cluster of 4";
+      LaunchKernel(grid, kThreads, dev, kSmem)
+          .config({.use_pdl = true, .cluster_dim = std::optional{dim3{4, 1, 1}}})(
+              kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params, route);
+    } else {
+      const uint32_t grid = num_sms * runtime::get_blocks_per_sm(kernel, kThreads, kSmem);
+      LaunchKernel(grid, kThreads, dev, kSmem)
+          .enable_pdl(true)(kernel, maps[0], maps[1], maps[2], maps[3], sh_maps[0], sh_maps[1], params, route);
+    }
   }
 
   template <typename TScore, bool kFusedRouter, bool kPacked>
