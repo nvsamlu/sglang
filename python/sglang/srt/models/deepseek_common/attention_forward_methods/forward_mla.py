@@ -979,11 +979,13 @@ class DeepseekMLAForwardMixin:
         alt_stream right after the indexer, joined before the attention, instead of q_b_proj before the indexer
         and the prep after it on the main stream. The same calls run in the same order on their stream: only
         the stream placement differs. Decode keeps its own fork above; the kimi_k3 flag path is left alone."""
+        if envs.SGLANG_IDXTP_ABSORB_UNDER_INDEXER.get() not in (1, 2):
+            # Default off: no import or further checks on any forward (eager prefill included).
+            return False
         from sglang.srt.model_executor.runner import get_is_capture_mode
 
         return bool(
-            envs.SGLANG_IDXTP_ABSORB_UNDER_INDEXER.get() in (1, 2)
-            and self.alt_stream is not None
+            self.alt_stream is not None
             and get_is_capture_mode()
             and forward_batch.forward_mode.is_target_verify()
             and self.use_dsa
