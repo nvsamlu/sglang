@@ -337,6 +337,9 @@ class SchedulerLoadInquirer:
             total_dpc_received_reqs=(
                 self.get_dpc_received().reqs if self.get_dpc_received is not None else 0
             ),
+            total_dpc_received_tokens=(
+                self.get_dpc_received().tokens if self.get_dpc_received is not None else 0
+            ),
             total_storage_prefetch_hit_tokens=storage_hit_tokens,
             total_storage_prefetch_unfulfilled_tokens=storage_unfulfilled_tokens,
             total_backuped_tokens=backuped_tokens,

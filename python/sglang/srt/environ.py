@@ -992,6 +992,12 @@ class Envs:
     # every placement since it was taken, so a burst stacks on the ranks that looked idle), and break ties from a
     # rotating start rank instead of the lowest one. Off: stock.
     SGLANG_DP_BUDGET_INFLIGHT = EnvBool(False)
+    # DP balancing (total_requests), context-aware: T > 0 places each request on the rank where it raises
+    # T * B_max + kvmax least (B_max: the most requests on a rank; kvmax: the most KV / context tokens on a rank, both
+    # counting requests in flight; ties: the least T * requests + tokens, then the rotating start). T is the context, in
+    # tokens, that costs a DEP decode cycle as much as one more request on the busiest rank. Uses input / KV lengths
+    # only, never output lengths. Implies SGLANG_DP_BUDGET_INFLIGHT. 0: off.
+    SGLANG_DP_BALANCE_CONTEXT = EnvInt(0)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
     # Highest PD control-plane header version to advertise and speak; 0 falls
     # back to every backend's legacy frames. Unset: all the backend supports.

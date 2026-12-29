@@ -132,7 +132,11 @@ class SchedulerRequestReceiver:
             wire = pickle
             broadcast_wire = {}
         object.__setattr__(self, "batch_wire", wire)
-        object.__setattr__(self, "_count_dpc", envs.SGLANG_DP_BUDGET_INFLIGHT.get())
+        object.__setattr__(
+            self,
+            "_count_dpc",
+            envs.SGLANG_DP_BUDGET_INFLIGHT.get() or envs.SGLANG_DP_BALANCE_CONTEXT.get() > 0,
+        )
         object.__setattr__(self, "_broadcast_wire", broadcast_wire)
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
