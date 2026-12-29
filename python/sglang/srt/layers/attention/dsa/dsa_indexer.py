@@ -174,11 +174,13 @@ def _prewarm_exact_fused_indexer_topk_jit(num_heads: int, topk: int) -> None:
     if not envs.SGLANG_DSA_PREWARM_EXACT_FUSED_TOPK.get():
         return
     try:
-        from sglang.srt.runtime_context import get_disagg, get_server_args
+        from sglang.srt.runtime_context import get_disagg, get_schedule
 
         if get_disagg().disaggregation_mode == "decode":
             return
-        page_size = getattr(get_server_args(), "page_size", None)
+        # The settled page size lives in the schedule bag (ModelRunner.page_size reads it there; ServerArgs
+        # has no page_size field, so reading it there always gave None and left the PAGED transform lazy).
+        page_size = get_schedule().page_size
     except Exception:  # no runtime context (unit tests): build what the path always needs
         page_size = None
     t0 = time.perf_counter()
