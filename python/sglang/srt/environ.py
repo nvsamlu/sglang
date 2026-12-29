@@ -1784,6 +1784,11 @@ class Envs:
     # SGLANG_PLMK2_BACK=1 serves only calls of at least this many rows (default 9: TP8 K3 B3-B4, where the mega back
     # unit's W_UV fold (<= 7 rows) does not apply; measured B3 -0.23 ms/step busy non-MoE, B1 vs the fold neutral).
     SGLANG_PLMK2_BACK_MIN_ROWS = EnvInt(9)
+    # plmk-3 (campaign): with SGLANG_PLMK2_BACK=1, calls at 4 query heads per rank (TP16) are served by
+    # kernel_plugins/nvidia/plmk3_tp_back.py: the same fused back pair (back_tc heads 4: W_UV + MXFP8 + o_proj + the
+    # one-shot push; the stock pre-pushed hop2 reduces it), 1-16 rows, bit-identical to stock (no row floor: at 4
+    # heads the mega back unit has no W_UV fold). 0: 4-head calls run stock (mode 1's own path is 8 heads only).
+    SGLANG_PLMK3_BACK_H4 = EnvInt(0)
     # GLM-5.4 captured decode / verify at 8 or 16 heads per rank, <= 8 rows, on the slots
     # whose indexer does not run: sgl-nvidia-mega's front unit (1) runs qkv_a, the q_a /
     # kv_a norms, q_b, the W_UK absorb, MRoPE and the e4m3 KV row write in one launch.

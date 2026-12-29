@@ -12,6 +12,9 @@ Weights are repacked once per layer (o_proj: SW128 image + scale atoms per CTA, 
 2 MB) on the first eligible call outside stream capture; kernels compile there too, so a step first seen while
 capturing runs stock. Measurement switch: the ``plmk2_back`` set_internal_state key (recaptures).
 
+``SGLANG_PLMK3_BACK_H4=1`` (with ``SGLANG_PLMK2_BACK=1``): calls at 4 query heads per rank (TP16) go to plmk-3's
+``plmk3_tp_back`` (the same pair at heads 4, 1-16 rows, no row floor); 8-head calls keep this module's path.
+
 ``SGLANG_PLMK2_BACK=2``: the same two hook points, served by an external arm: the module named by
 ``SGLANG_PLMK2_BACK_IMPL`` (a dotted path importable in the server), which provides
   ``claims(module, forward_batch, rows, attention_output_gate) -> bool``: asked in forward_mla before the attention
@@ -208,6 +211,16 @@ def _ineligible(module, forward_batch, rows: int, attention_output_gate) -> Opti
     return None
 
 
+def _h4(module):
+    """SGLANG_PLMK3_BACK_H4=1 (with SGLANG_PLMK2_BACK=1): plmk-3's arm serves calls at 4 query heads per rank (TP16);
+    None elsewhere (8 heads stay on this module's own path)."""
+    if getattr(module, "num_local_heads", None) != 4 or not envs.SGLANG_PLMK3_BACK_H4.get():
+        return None
+    from sglang.srt.kernel_plugins.nvidia import plmk3_tp_back
+
+    return plmk3_tp_back
+
+
 def claims(module, forward_batch, rows: int, attention_output_gate) -> bool:
     """Whether run() will take this call (asked before the attention, to withhold the mega back unit's W_UV fold)."""
     m = mode()
@@ -220,6 +233,9 @@ def claims(module, forward_batch, rows: int, attention_output_gate) -> bool:
     if m != 1:
         return False
     try:
+        h4 = _h4(module)
+        if h4 is not None:
+            return bool(h4.claims(module, forward_batch, rows, attention_output_gate))
         return _ineligible(module, forward_batch, rows, attention_output_gate) is None
     except Exception:  # noqa: BLE001
         return False
@@ -252,6 +268,9 @@ def run(module, attn_output: torch.Tensor, forward_batch, attention_output_gate)
         return None if ext is None else ext.run(module, attn_output, forward_batch, attention_output_gate)
     if m != 1:
         return None
+    h4 = _h4(module)
+    if h4 is not None:
+        return h4.run(module, attn_output, forward_batch, attention_output_gate)
     rows = int(attn_output.shape[0])
     why = _ineligible(module, forward_batch, rows, attention_output_gate)
     if why is not None:
