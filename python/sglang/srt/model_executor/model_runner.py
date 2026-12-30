@@ -49,6 +49,7 @@ from sglang.srt.configs.model_execution import (
     model_execution_config,
 )
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
+from sglang.srt.debug_utils import pfglue1_memlog as _pfglue1_memlog
 from sglang.srt.debug_utils.dumper import dumper
 from sglang.srt.distributed import bootstrap
 from sglang.srt.dllm.config import DllmConfig
@@ -2376,7 +2377,10 @@ class ModelRunner:
             ) as recorder_outputs,
             get_forward().scoped(forward_batch=forward_batch),
         ):
+            # pfglue-1 memory diagnostic: a no-op unless SGLANG_PFGLUE1_MEMLOG=1.
+            _pfglue1_ml = _pfglue1_memlog.begin(self, forward_batch)
             output = self._forward_raw(forward_batch, pp_proxy_tensors)
+            _pfglue1_memlog.end(_pfglue1_ml)
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(
                     output, forward_batch, pp_proxy_tensors
