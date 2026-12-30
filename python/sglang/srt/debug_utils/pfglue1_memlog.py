@@ -16,9 +16,9 @@ peak counters before each logged forward and (rank 0, opt-in) records the cachin
   SGLANG_PFGLUE1_MEMSNAP_DIR=PATH      tp rank 0, target runner only: record the allocator history (alloc stacks,
                                        python frames) from the first forward with a sequence >= MEMSNAP_START_SEQ
                                        (default 262144) and append one JSON summary to PATH/memsnap_r0.jsonl at
-                                       each MEMSNAP_AT sequence threshold (default 393216,524288,655360,786432,
-                                       917504), whenever peak reserved passed the last dump by >= 1 GiB, and at
-                                       MEMSNAP_MAX_DUMPS (default 12) at most. MEMSNAP_ENTRIES (default 200000).
+                                       the first recorded forward ('start') and at each MEMSNAP_AT sequence
+                                       threshold (default 393216,524288,655360,786432,917504), MEMSNAP_MAX_DUMPS
+                                       (default 12) at most. MEMSNAP_ENTRIES (default 200000) history ring size.
 
 Engagement (campaign ENGAGEMENT RULE): one 'pfglue1 memlog engaged' line per runner, one 'pfglue1 memsnap engaged'
 line on the recording rank, and one 'declined (<reason>)' line per distinct reason.
@@ -341,8 +341,6 @@ def end(ctx: Optional[dict]) -> None:
                 _state["snap_next"] += 1
             if _state["snap_dumps"] == 0:
                 due = "start" if due is None else due
-            elif due is None and rpk >= _state["snap_last_resv_peak"] + (1 << 30):
-                due = "resv+1GiB"
             if due is not None and _state["snap_dumps"] < _SNAP_MAX:
                 _state["snap_last_resv_peak"] = max(_state["snap_last_resv_peak"], rpk)
                 _dump(due, ctx["rank"], ctx["shape"], rpk)
