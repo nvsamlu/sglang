@@ -140,6 +140,22 @@ def _host_identity() -> str:
 _SHM_HOST_TAG = hashlib.sha1(_host_identity().encode("utf-8")).hexdigest()[:8]
 
 
+def _load_lb1_native_module():
+    """loadback-1: build/load the native per-chunk loop (C++ only, no CUDA headers)."""
+    from sglang.srt.utils.cpp_extension_loader import load_extension_with_recovery
+
+    src = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "cpp_utils", "lb1_p2p_native.cpp"
+    )
+    return load_extension_with_recovery(
+        name="lb1_p2p_native_v1",
+        sources=[src],
+        extra_cflags=["-O3", "-DNDEBUG"],  # torch picks -std (C++20 for this torch)
+        extra_ldflags=["-ldl"],
+        with_cuda=False,
+    )
+
+
 def _pack_slot_header(
     chunk_bytes: int,
     *,
@@ -277,6 +293,11 @@ class P2PCETransport:
         # _dst_done[sender_rank][slot]: local IPC event signalling sender_rank
         # that THIS rank finished copying from sender_rank's _src_slots[slot].
         self._dst_done: dict[int, list[ctypes.c_void_p]] = {}
+
+        # loadback-1 (SGLANG_LB1_NATIVE_P2P): native per-chunk loop, or None.
+        self._native = None
+        self._native_armed = False
+        self._native_first_logged = False
 
     @staticmethod
     def _check(err: int, op: str) -> None:
@@ -594,6 +615,50 @@ class P2PCETransport:
             _cleanup_fail()
             return None
 
+        # 4b. loadback-1: native per-chunk loop, on every rank or on none (the
+        # protocol is identical either way; all-or-none keeps one path per server).
+        # The self-test below then runs through it.
+        if envs.SGLANG_LB1_NATIVE_P2P.get():
+            native_reason: Optional[str] = None
+            kernel_reason: Optional[str] = None
+            try:
+                kernel_reason = transport._build_native()
+            except Exception as exc:
+                native_reason = f"build failed: {type(exc).__name__}: {exc}"
+                transport._native = None
+            native_flags: list = [None] * dedup_size
+            torch.distributed.all_gather_object(
+                native_flags, transport._native is not None, group=init_group
+            )
+            if transport._native is not None and not all(native_flags):
+                transport._native = None
+                native_reason = f"a peer could not build it ({native_flags})"
+            if transport._native is not None:
+                logger.info(
+                    "loadback-1 native P2P CE: engaged on rank %d/%d (slots=%d, "
+                    "slot_mb=%d, rows=%s)",
+                    dedup_rank,
+                    dedup_size,
+                    num_slots,
+                    slot_mb,
+                    "kernel" if transport._native.kernel_on() else "aten",
+                )
+                if kernel_reason is not None:
+                    logger.warning(
+                        "loadback-1 native P2P CE: row-copy kernel declined on "
+                        "rank %d/%d, using aten ops: %s",
+                        dedup_rank,
+                        dedup_size,
+                        kernel_reason,
+                    )
+            else:
+                logger.warning(
+                    "loadback-1 native P2P CE: declined on rank %d/%d: %s",
+                    dedup_rank,
+                    dedup_size,
+                    native_reason,
+                )
+
         # 5. Full multi-sender ring wrap-around self-test across all senders.
         test_err: Optional[Exception] = None
         local_ok = True
@@ -623,6 +688,7 @@ class P2PCETransport:
         if not _sync_ok(local_ok and test_err is None, test_err):
             _cleanup_fail()
             return None
+        transport._native_armed = transport._native is not None
 
         logger.info(
             "MLA host-dedup symmetric NVLink P2P Copy Engine enabled: "
@@ -638,6 +704,61 @@ class P2PCETransport:
             slot_bytes / (1024 * 1024),
         )
         return transport
+
+    def _build_native(self) -> Optional[str]:
+        """loadback-1: hand the transport's handles to the native per-chunk loop.
+
+        Returns why the row-copy kernel was declined (aten ops used), or None."""
+        mod = _load_lb1_native_module()
+        size, slots = self.dedup_size, self.num_slots
+
+        def _h(ev) -> int:
+            return int(ev.value) if ev is not None and ev.value else 0
+
+        def _table(by_rank: dict) -> list[int]:
+            out: list[int] = []
+            for r in range(size):
+                evs = by_rank.get(r)
+                out.extend([_h(e) for e in evs] if evs is not None else [0] * slots)
+            return out
+
+        def _fn(f) -> int:
+            return int(ctypes.cast(f, ctypes.c_void_p).value)
+
+        slot_meta_offset = size * size * 64
+        abort_offset = slot_meta_offset + size * slots * 64
+        args = (
+            self.dedup_rank,
+            size,
+            slots,
+            self.slot_bytes,
+            ctypes.addressof(self._shm_seq[0][0]),
+            slot_meta_offset,
+            abort_offset,
+            self._src_slots,
+            self._dst_buf,
+            [_h(e) for e in self._src_ready],
+            _table(self._remote_dst_done),
+            _table(self._remote_src_ready),
+            _table(self._dst_done),
+            [int(self._remote_src_base.get(r, 0)) for r in range(size)],
+            [int(d) for d in self.peer_devs],
+            int(self.local_dev),
+            float(self.timeout_s),
+            _fn(self.rt.cudaStreamWaitEvent),
+            _fn(self.rt.cudaEventRecord),
+            _fn(self.rt.cudaMemcpyPeerAsync),
+        )
+        impl = (envs.SGLANG_LB1_NATIVE_P2P_IMPL.get() or "kernel").strip().lower()
+        if impl != "kernel":
+            self._native = mod.NativeP2P(*args, False)
+            return f"SGLANG_LB1_NATIVE_P2P_IMPL={impl}"
+        try:
+            self._native = mod.NativeP2P(*args, True)
+            return None
+        except Exception as exc:
+            self._native = mod.NativeP2P(*args, False)
+            return f"{type(exc).__name__}: {exc}"
 
     def _memory_fence(self) -> None:
         self._fence_lock.acquire()
@@ -732,6 +853,29 @@ class P2PCETransport:
         batch_epoch: int = 0,
     ) -> None:
         """Broadcast one layer from ``src_dedup_rank`` on the current CUDA stream."""
+        native = self._native
+        if native is not None:
+            # loadback-1: the same chunk loop in C++ (GIL released).
+            s = src_dedup_rank
+            self._seq_by_sender[s] = native.bcast(
+                layer_buf,
+                target,
+                elem * layer_buf.element_size(),
+                s,
+                self._seq_by_sender[s],
+                torch.cuda.current_stream(self.device).cuda_stream,
+                pool_kind,
+                logical_layer_id,
+                batch_epoch,
+            )
+            if self._native_armed and not self._native_first_logged:
+                self._native_first_logged = True
+                logger.info(
+                    "loadback-1 native P2P CE: first native load-back broadcast "
+                    "(rank %d)",
+                    self.dedup_rank,
+                )
+            return
         self._check_abort()
         n = target.shape[0]
         if n == 0:
@@ -842,6 +986,9 @@ class P2PCETransport:
                     raise
 
     def destroy(self) -> None:
+        # loadback-1: drop the native loop before its buffers and events go away.
+        self._native = None
+        self._native_armed = False
         try:
             self.rt.cudaSetDevice(self.local_dev)
         except Exception:

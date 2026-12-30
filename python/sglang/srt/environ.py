@@ -1164,6 +1164,15 @@ class Envs:
     # Watchdog timeout (seconds) waiting for peer CPU enqueue in P2P CE transport
     # (<= 0 disables timeout).
     SGLANG_MLA_DEDUP_P2P_TIMEOUT_S = EnvFloat(60.0)
+    # loadback-1: run the P2P CE broadcast's per-chunk loop in C++ with the GIL
+    # released (same protocol, chunks and CUDA calls; gather/scatter are byte
+    # copies of the same rows into the same slots; only the host enqueue
+    # changes). Default off.
+    SGLANG_LB1_NATIVE_P2P = EnvBool(False)
+    # Row gather/scatter under SGLANG_LB1_NATIVE_P2P: "kernel" (embedded-PTX row
+    # copy via the driver API; falls back to "aten" if it cannot load) or "aten"
+    # (index_select / index_copy_ called from C++).
+    SGLANG_LB1_NATIVE_P2P_IMPL = EnvStr("kernel")
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
