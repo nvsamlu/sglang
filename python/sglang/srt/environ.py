@@ -2449,6 +2449,9 @@ class Envs:
     # instead of running forward_normal. For deployments whose per-rank rows are bounded by the cap (CP prefill
     # at chunk <= cap x attn_cp_size). The down_proj weight is shared with the MegaMoE L2 copy, so it stays.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_FREE_SHARED_ORIG = EnvBool(False)
+    # Free the routed experts' interleaved non-transposed scales that only the forward_normal (deep-ep) fallback
+    # reads; MegaMoE keeps its UTCCP copies. Generic-layout builds only; drops the fallback like FREE_SHARED_ORIG.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_FREE_FALLBACK_SF = EnvBool(False)
     # Log, on rank 0 after the MegaMoE buffers are allocated, the resident bytes of the MegaMoE layers' weights by
     # kind (routed weights / scales / UTCCP scales, shared originals, MegaMoE shared copies), deduplicated by storage.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_MEM_CENSUS = EnvBool(False)
