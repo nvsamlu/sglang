@@ -19,6 +19,104 @@ _FLASHINFER_TIE_BREAK_VALUES = {
 }
 
 
+# >>> pfmk1 topk-f32-chunk (lead decision hiv3c-oom-fix; default off)
+# The sgl-kernel top-k kernels read fp32 scores, so a bf16 score is upcast whole (score.float()): rows x cols x 4 B in
+# the default pool next to the bf16 logits. On the prefill ragged path the indexer sizes its row chunks against the
+# 4 GiB MQA-logits scratch cap at 2 + 4 B per element, so this fp32 copy is ~2/3 of the cap (~2.66 GiB), outside the
+# scratch pool: hi-v3c 3756030 prefill w6 OOM'd on it at mem .92 (2.66 GiB asked, 2.57 GiB free).
+# SGLANG_PFMK1_TOPK_F32_CHUNK_MB=N (N > 0) runs the upcast and the kernel over row chunks of at most N MiB of fp32.
+# Per-row exact: topk_kernel and topk_transform_prefill_ragged_kernel (sgl-kernel elementwise/topk.cu) run one block
+# per row and read only that row's score, length, row start and offset, so chunking changes no row's computation.
+# Stock itself is not repeatable as index lists: the radix select's last round takes threshold-tied elements in
+# atomicAdd order. Tested as top-k selections (per-row value multiset = torch.topk, valid unique indices), as stock vs
+# stock: pfmk1/oom/tests (pfmk1-oom2). Sites: topk_func's sgl-kernel branch ("topk") and the legacy RAGGED fused
+# transform ("ragged"). Served value (pfmk1-oom2): 1536 (peak <= 1.55 GiB vs 2.70 stock; +3-4% per chunked call).
+# The legacy PAGED fused transform reads cu_seqlens_q (batch-coupled rows) and stays one call. A call stays stock
+# when the key is 0 (default), the score is not bf16 (no upcast), the whole upcast fits under the cap, or the stream
+# is capturing (one decline line per site). Added memory: none beyond one chunk's int32 indices (rows x topk x 4 B).
+import logging as _pfmk1_logging
+import os as _pfmk1_os
+
+
+def _pfmk1_env_bytes(name: str) -> int:
+    raw = _pfmk1_os.environ.get(name, "0") or "0"
+    try:
+        mib = int(raw)
+    except ValueError:
+        mib = 0
+    return max(0, mib) * (1 << 20)
+
+
+_PFMK1_F32_CHUNK_BYTES = _pfmk1_env_bytes("SGLANG_PFMK1_TOPK_F32_CHUNK_MB")
+_pfmk1_logger = _pfmk1_logging.getLogger(__name__)
+_pfmk1_chunk = {"logged": set(), "calls": 0}
+
+
+def _pfmk1_note(key: str, msg: str, *args) -> None:
+    if key not in _pfmk1_chunk["logged"]:
+        _pfmk1_chunk["logged"].add(key)
+        _pfmk1_logger.info(msg, *args)
+
+
+def _pfmk1_rank() -> int:
+    try:
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            return torch.distributed.get_rank()
+    except Exception:  # noqa: BLE001
+        pass
+    return -1
+
+
+def _pfmk1_f32_chunk_rows(score: torch.Tensor, site: str) -> int:
+    """Rows per fp32 chunk for this score, or 0 for one call (stock)."""
+    cap = _PFMK1_F32_CHUNK_BYTES
+    if cap <= 0 or score.dtype != torch.bfloat16 or score.dim() != 2:
+        return 0
+    rows, cols = int(score.shape[0]), int(score.shape[1])
+    row_bytes = max(1, cols * 4)
+    if rows <= 1 or rows * row_bytes <= cap:
+        return 0
+    if torch.cuda.is_current_stream_capturing():
+        _pfmk1_note(
+            "d:capture:" + site,
+            "pfmk1 topk-f32-chunk declined (stream capturing): rank %d site %s rows %d cols %d",
+            _pfmk1_rank(), site, rows, cols,
+        )
+        return 0
+    return max(1, cap // row_bytes)
+
+
+def _pfmk1_chunked_topk(
+    score: torch.Tensor,
+    rows_per_chunk: int,
+    topk: int,
+    call: Callable[[torch.Tensor, slice], torch.Tensor],
+    site: str,
+) -> torch.Tensor:
+    """call(fp32 rows, row slice) -> int32 [n, topk] indices, over row chunks of rows_per_chunk."""
+    n, cols = int(score.shape[0]), int(score.shape[1])
+    out = torch.empty((n, topk), dtype=torch.int32, device=score.device)
+    r0 = 0
+    chunks = 0
+    while r0 < n:
+        sl = slice(r0, min(r0 + rows_per_chunk, n))
+        out[sl] = call(score[sl].float(), sl)
+        r0 = sl.stop
+        chunks += 1
+    _pfmk1_chunk["calls"] += 1
+    _pfmk1_note(
+        "engaged:" + site,
+        "pfmk1 topk-f32-chunk engaged: rank %d site %s rows %d cols %d fp32 %.0f MiB -> %d chunks of <= %d rows "
+        "(%.0f MiB) cap %.0f MiB",
+        _pfmk1_rank(), site, n, cols, n * cols * 4 / 2**20, chunks, rows_per_chunk,
+        rows_per_chunk * cols * 4 / 2**20, _PFMK1_F32_CHUNK_BYTES / 2**20,
+    )
+    return out
+
+
+# <<< pfmk1 topk-f32-chunk
+
+
 def _sort_valid_indices(indices: torch.Tensor) -> torch.Tensor:
     sentinel = torch.iinfo(indices.dtype).max
     out = indices.masked_fill(indices < 0, sentinel).sort(dim=-1).values
@@ -72,6 +170,20 @@ class DSATopKBackend(Enum):
         if self.is_sgl_kernel():
             from sgl_kernel import fast_topk_v2
 
+            chunk_rows = _pfmk1_f32_chunk_rows(score, "topk")
+            if chunk_rows:
+                return _pfmk1_chunked_topk(
+                    score,
+                    chunk_rows,
+                    topk,
+                    lambda s, sl: fast_topk_v2(
+                        s,
+                        lengths[sl],
+                        topk,
+                        row_starts=None if row_starts is None else row_starts[sl],
+                    ),
+                    "topk",
+                )
             score_f32 = score.float() if score.dtype == torch.bfloat16 else score
             return fast_topk_v2(score_f32, lengths, topk, row_starts=row_starts)
         if self.is_torch():
@@ -255,6 +367,21 @@ class DSATopKBackend(Enum):
                     raise RuntimeError(
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
+                    )
+                chunk_rows = _pfmk1_f32_chunk_rows(logits, "ragged")
+                if chunk_rows:
+                    return _pfmk1_chunked_topk(
+                        logits,
+                        chunk_rows,
+                        topk,
+                        lambda s, sl: fast_topk_transform_ragged_fused(
+                            score=s,
+                            lengths=lengths[sl],
+                            topk_indices_offset=topk_indices_offset[sl],
+                            topk=topk,
+                            row_starts=None if row_starts is None else row_starts[sl],
+                        ),
+                        "ragged",
                     )
                 score_f32 = logits.float() if logits.dtype == torch.bfloat16 else logits
                 return fast_topk_transform_ragged_fused(
