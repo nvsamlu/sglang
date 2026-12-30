@@ -2174,6 +2174,14 @@ class Envs:
     #   4: also outside PD prefill (dev servers that only send prefill requests; never in a recipe).
     # Every tuned key keeps today's procedure; tactics never change for a served bucket.
     SGLANG_AT1_MOE_TRIM = EnvInt(0)
+    # autotune-1 (opt-in): Prims-TS sparse MLA prepare() first compiles every kernel its plans need that the
+    # FlashInfer CuTe-DSL disk cache lacks in parallel GPU-less FlashInfer compile workers (the same compile_fn and
+    # options as plan(), published to the same cache), then plans as before, loading them from disk.
+    SGLANG_AT1_PRIMS_PRECOMPILE = EnvBool(False)
+    # harness-14 L3b (opt-in, only with SGLANG_AT1_PRIMS_PRECOMPILE): also precompile Prims-TS sparse MLA specs with a
+    # second pool of this top-k width (GLM-5.4: 128 = layer.loop_window = _PAD_WIDTH; 0 = off). Same compile_fn,
+    # options and cache as the lazy in-process compile during graph capture, so served kernels are the same objects.
+    SGLANG_AT1_PRIMS_PRECOMPILE_EXTRA_WIDTH = EnvInt(0)
     # Opt-in BF16 GEMM dispatch for measured Cosmos3 GEN shapes on RTX PRO 6000.
     SGLANG_OPT_COSMOS3_SM120_GEMM = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)

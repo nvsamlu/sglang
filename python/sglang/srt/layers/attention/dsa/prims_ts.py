@@ -10,11 +10,13 @@ localization; only the attention kernel differs.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_dcp import SPARSE_MLA_MAX_ROWS_PER_LAUNCH
 
 logger = logging.getLogger(__name__)
@@ -28,6 +30,10 @@ _EXACT_PLAN_MAX_ROWS = 1024
 _PAD_WIDTH = 128
 _PAD_MIN_ROWS = 512
 _PAD_MIN_HEADS = 64
+
+# (device index, heads, last planned rows, top-k width) whose kernels this process already
+# precompiled (SGLANG_AT1_PRIMS_PRECOMPILE).
+_PRECOMPILED: set[tuple] = set()
 
 # B200, B300/GB300 and Rubin; SM107 needs flashinfer-ai/flashinfer#8186.
 _SUPPORTED_DEVICE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
@@ -121,21 +127,128 @@ class PrimsTSSparseMLA:
 
         start = time.perf_counter()
         last_rows = _plan_capacity(max_rows) or max_rows
+        plan_rows = []
         rows = 1
         while rows <= last_rows:
+            plan_rows.append(rows)
+            # Rows past the exact limit share one plan per power-of-two capacity.
+            rows = rows + 1 if rows < _EXACT_PLAN_MAX_ROWS else 2 * rows
+        # harness-14 L3b (opt-in): also precompile the second-pool specs serving plans lazily
+        # (GLM-5.4 dual-bank window bank, layer.loop_window; pad_single_bank, _PAD_WIDTH): without
+        # them every new spec compiles in process during graph capture (~38 s each, 11 per CP4 boot).
+        extra_width = envs.SGLANG_AT1_PRIMS_PRECOMPILE_EXTRA_WIDTH.get()
+        extra_widths = (extra_width,) if extra_width > 0 else ()
+        if extra_widths and not envs.SGLANG_AT1_PRIMS_PRECOMPILE.get():
+            logger.info(
+                "Prims-TS extra-width precompile declined (SGLANG_AT1_PRIMS_PRECOMPILE off): "
+                "extra width %d compiles in process.",
+                extra_width,
+            )
+        precompile_key = (self.device.index, heads, last_rows, width, extra_widths)
+        if (
+            envs.SGLANG_AT1_PRIMS_PRECOMPILE.get()
+            and precompile_key not in _PRECOMPILED
+        ):
+            self._precompile(
+                plan_rows, heads=heads, width=width, extra_widths=extra_widths
+            )
+            # Later backends of this process plan the same kernels: they load from disk.
+            _PRECOMPILED.add(precompile_key)
+        for rows in plan_rows:
             _, args, kwargs = self._plan_args(
                 rows=rows, heads=heads, width=width, extra_width=0
             )
             # FlashInfer caches the compiled kernel; the plan itself is dropped.
             BatchSparseMLADecodePagedTSWrapper().plan(*args, **kwargs)
-            # Rows past the exact limit share one plan per power-of-two capacity.
-            rows = rows + 1 if rows < _EXACT_PLAN_MAX_ROWS else 2 * rows
         logger.info(
             "Prims-TS sparse MLA: compiled the %d-head kernels for up to %d rows in %.1f s",
             heads,
             last_rows,
             time.perf_counter() - start,
         )
+
+    def _precompile(
+        self,
+        plan_rows: list[int],
+        *,
+        heads: int,
+        width: int,
+        extra_widths: tuple[int, ...] = (),
+    ) -> int:
+        """Compile the kernels of ``plan_rows``' plans missing from the disk cache in parallel.
+
+        FlashInfer's own GPU-less CuTe-DSL compile workers (as in its
+        ``precompile_prims_ts_sparse_mla_decode``, which takes one plan shape per call)
+        build each missing specialization from the compile spec ``plan(compile=False)``
+        resolves, with plan()'s compile_fn and options, into the cache plan() reads.
+        Ranks sharing the cache take one file lock: the first compiles, the others
+        wait and find the kernels on disk. Any failure leaves plan() compiling in
+        process as before. Returns the number of kernels the workers published.
+        """
+        start = time.perf_counter()
+        try:
+            from flashinfer.attention.prims_ts import BatchSparseMLADecodePagedTSWrapper
+            from flashinfer.attention.prims_ts.compile_cache import (
+                attention_kernel_payload,
+            )
+            from flashinfer.attention.prims_ts.variants.mla_decode.launch import (
+                COMPILE_OPTIONS,
+                mla_decode_compile_fn,
+            )
+            from flashinfer.gemm.gemm_bf16_cute_dsl_precompile import (
+                cap_cute_dsl_compile_workers,
+                precompile_cute_dsl_payloads,
+            )
+            from flashinfer.jit.cute_dsl_core import cute_dsl_cache_disabled
+        except ImportError as exc:
+            logger.warning("Prims-TS precompile unavailable (%s); compiling in process.", exc)
+            return 0
+        if os.environ.get("FLASHINFER_DISABLE_JIT") or cute_dsl_cache_disabled():
+            return 0
+        builder = f"{mla_decode_compile_fn.__module__}:{mla_decode_compile_fn.__name__}"
+        specs = {}
+        device = self.device
+        for extra_width in (0,) + tuple(extra_widths):
+            for rows in plan_rows:
+                _, args, kwargs = self._plan_args(
+                    rows=rows, heads=heads, width=width, extra_width=extra_width
+                )
+                wrapper = BatchSparseMLADecodePagedTSWrapper()
+                wrapper.plan(*args, compile=False, **kwargs)
+                specs.setdefault(wrapper.state["compile_spec"], (rows, extra_width))
+                device = wrapper.state["device"]
+
+        def make_payloads():
+            payloads = {}
+            with torch.cuda.device(device):
+                for spec in specs:
+                    payload = attention_kernel_payload(
+                        "mla_decode", "main", spec, COMPILE_OPTIONS, builder, (spec,)
+                    )
+                    if payload is not None:
+                        payloads.setdefault(payload["kernel_name"], payload)
+            return list(payloads.values())
+
+        missing = len(make_payloads())
+        # One MLA compile peaks at ~1.3 GB RSS (FlashInfer's own budget: 2 GiB).
+        workers = cap_cute_dsl_compile_workers(missing, worker_gib=2)
+        published = 0
+        if missing >= 2 and workers > 1:
+            published = precompile_cute_dsl_payloads(
+                make_payloads, device.index, workers, lock_name="prims_ts_mla_decode"
+            )
+        logger.info(
+            "Prims-TS sparse MLA precompile: %d plans, %d kernels, %d missing, "
+            "%d published by %d workers in %.1f s; extra widths %s",
+            len(plan_rows),
+            len(specs),
+            missing,
+            published,
+            workers,
+            time.perf_counter() - start,
+            list(extra_widths) or "none",
+        )
+        return published
 
     def _wrapper(self, *, rows: int, heads: int, width: int, extra_width: int):
         from flashinfer.attention.prims_ts import BatchSparseMLADecodePagedTSWrapper
