@@ -300,6 +300,46 @@ def _ec1_hix_takes(kv_mgr, staging: bool) -> bool:
     return True
 
 
+def _ec1_hix_loop_entry(scheduler) -> None:
+    """engine-c1 hix, log-only: at PD prefill loop entry, the static half of
+    _send_takes_host_indices for this server's real sender class, so an at-ready gate sees
+    the decision before any traffic ('engine-c1 hix: loop entry: ...' or a decline line).
+    The per-send decision and its first-send engaged line are unchanged."""
+    if not _ec1_hix_enabled():
+        return
+    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+    kv_mgr = getattr(queue, "kv_manager", None)
+    backend = getattr(queue, "transfer_backend", None)
+    if kv_mgr is None or backend is None:
+        return
+    sender_cls = get_kv_class(backend, KVClassType.SENDER)
+    supports = getattr(sender_cls, "supports_host_tensor_indices", False)
+    if isinstance(supports, property):
+        return  # instance-dependent: the first send decides and logs
+    if not supports:
+        _ec1_hix_decline("sender takes no host-tensor indices")
+        return
+    if kv_mgr.kv_shard_size > 1:
+        _ec1_hix_decline("KV shard group > 1 (shard filter reads index values)")
+        return
+    if not (
+        kv_mgr.enable_all_cp_ranks_for_transfer
+        and not get_parallel().enable_dsa_cache_layer_split
+    ):
+        return  # stock already takes host-tensor indices: nothing for hix to do
+    if getattr(scheduler, "enable_staging", False):
+        _ec1_hix_decline("staging buffer on")
+        return
+    logger.info(
+        "engine-c1 hix: loop entry: host-index sends ready (all-CP-ranks transfer, kv shard 1, "
+        "sender %s) attn_cp_rank %s/%s attn_tp_rank %s",
+        getattr(sender_cls, "__name__", "?"),
+        getattr(kv_mgr, "attn_cp_rank", "?"),
+        getattr(kv_mgr, "attn_cp_size", "?"),
+        getattr(kv_mgr, "attn_tp_rank", "?"),
+    )
+
+
 def _ec1_hix_count(key: str) -> None:
     if not _EC1_HIX["engaged_logged"]:
         return
@@ -1564,6 +1604,7 @@ class SchedulerDisaggregationPrefillMixin:
     @torch.no_grad()
     def event_loop_normal_disagg_prefill(self: Scheduler) -> None:
         """A normal scheduler loop for prefill worker in disaggregation mode."""
+        _ec1_hix_loop_entry(self)
         while True:
             if self.gracefully_exit:
                 break
@@ -1689,6 +1730,7 @@ class SchedulerDisaggregationPrefillMixin:
         poll_transfers_while_waiting = self._is_transfer_wait_polling_enabled()
         poll_hicache_while_waiting = self._is_hicache_wait_polling_enabled()
         port1_fence = self._port1_hicache_fence_mode()
+        _ec1_hix_loop_entry(self)
         batch_result_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
         # True when intake repeats while the oldest batch result is unfinished.
         waiting_for_batch_result = False

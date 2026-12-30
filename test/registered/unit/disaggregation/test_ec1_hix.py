@@ -210,5 +210,54 @@ class TestLines(unittest.TestCase):
         self.assertEqual(P._EC1_HIX["stats"]["host_sends"], 0)
 
 
+class TestLoopEntry(unittest.TestCase):
+    """Log-only at-ready line: the static half of the send decision for the real sender class."""
+
+    class _Mooncake:
+        supports_host_tensor_indices = True
+
+    class _NoHost:
+        pass
+
+    class _Nixl:
+        @property
+        def supports_host_tensor_indices(self):
+            return True
+
+    def _run(self, sender_cls, shard=1, all_cp=True, staging=False, layer_split=False, runtime=1):
+        _reset(runtime)
+        kv_mgr = _sender(True, shard, all_cp, cp_rank=1).kv_mgr
+        sched = types.SimpleNamespace(
+            disagg_prefill_bootstrap_queue=types.SimpleNamespace(kv_manager=kv_mgr, transfer_backend="mooncake"),
+            enable_staging=staging,
+        )
+        par = types.SimpleNamespace(enable_dsa_cache_layer_split=layer_split)
+        with mock.patch.object(P, "get_parallel", return_value=par), mock.patch.object(
+            P, "get_kv_class", return_value=sender_cls
+        ):
+            with self.assertLogs(P.logger, level=logging.INFO) as cm:
+                P.logger.info("marker")
+                P._ec1_hix_loop_entry(sched)
+        return "\n".join(cm.output)
+
+    def test_ready_line(self):
+        out = self._run(self._Mooncake)
+        self.assertEqual(out.count("engine-c1 hix: loop entry: host-index sends ready"), 1)
+        self.assertIn("sender _Mooncake) attn_cp_rank 1/4", out)
+        self.assertNotIn("declined", out)
+        # the first-send engaged line still prints once, at the first real send
+        self.assertFalse(P._EC1_HIX["engaged_logged"])
+
+    def test_declines_and_silence(self):
+        self.assertIn("declined (sender takes no host-tensor indices)", self._run(self._NoHost))
+        self.assertIn("declined (KV shard group > 1", self._run(self._Mooncake, shard=2))
+        self.assertIn("declined (staging buffer on)", self._run(self._Mooncake, staging=True))
+        for kw in ({"all_cp": False}, {"layer_split": True}, {"runtime": 0}):
+            out = self._run(self._Mooncake, **kw)
+            self.assertNotIn("engine-c1 hix", out, kw)
+        out = self._run(self._Nixl)  # instance-dependent property: left to the first send
+        self.assertNotIn("engine-c1 hix", out)
+
+
 if __name__ == "__main__":
     unittest.main()
