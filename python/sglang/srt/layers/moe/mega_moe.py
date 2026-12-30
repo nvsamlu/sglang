@@ -927,6 +927,44 @@ def _log_mega_moe_mem_census(model: torch.nn.Module, tag: str) -> None:
     )
 
 
+def _check_mega_moe_no_fallback_rows() -> None:
+    """FREE_SHARED_ORIG / FREE_FALLBACK_SF remove the forward_normal fallback, so rows above
+    NUM_MAX_TOKENS_PER_RANK would assert mid-run. Refuse to boot unless every batch fits: prefill
+    ceil(max(chunked_prefill_size, max_prefill_tokens) / attn_cp_size), and speculative verify
+    max_running_requests x speculative_num_draft_tokens."""
+    from sglang.srt.runtime_context import get_parallel, get_schedule, get_spec
+
+    cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    sched = get_schedule()
+    chunk = max(
+        int(getattr(sched, "chunked_prefill_size", 0) or 0),
+        int(getattr(sched, "max_prefill_tokens", 0) or 0),
+    )
+    if chunk <= 0:
+        raise RuntimeError(
+            "SGLANG_OPT_DEEPGEMM_MEGA_MOE_FREE_SHARED_ORIG / FREE_FALLBACK_SF drop the MegaMoE "
+            "fallback and need a bounded prefill batch (chunked_prefill_size / max_prefill_tokens)"
+        )
+    cp = max(1, int(getattr(get_parallel(), "attn_cp_size", 1) or 1))
+    rows = {"prefill": -(-chunk // cp)}
+    spec = get_spec()
+    if getattr(spec, "speculative_algorithm", None):
+        rows["verify"] = int(getattr(sched, "max_running_requests", 0) or 0) * int(
+            getattr(spec, "speculative_num_draft_tokens", 1) or 1
+        )
+    worst = max(rows.values())
+    if worst > cap:
+        raise RuntimeError(
+            f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_FREE_SHARED_ORIG / FREE_FALLBACK_SF drop the MegaMoE "
+            f"fallback, but a batch can reach {worst} rows per rank ({rows}; prefill = "
+            f"ceil({chunk} / attn_cp_size {cp})) > SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
+            f"{cap}: raise the cap or lower chunked_prefill_size / max_prefill_tokens"
+        )
+    logger.info(
+        f"MegaMoE no-fallback check: worst rows per rank {worst} ({rows}) <= cap {cap}"
+    )
+
+
 def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
     KV budget charges them like the weights rather than the runtime slack."""
@@ -1015,6 +1053,8 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             buf = module.allocate_mega_moe_buffer()
             if buf is not None:
                 buffers[id(buf)] = buf
+    if to_free or to_free_sf:
+        _check_mega_moe_no_fallback_rows()
     if to_free:
         freed = 0
         for p in to_free.values():
