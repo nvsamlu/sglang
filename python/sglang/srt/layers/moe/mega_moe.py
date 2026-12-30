@@ -1606,7 +1606,7 @@ def run_mega_routed_experts(
             shared_l2_weights=shared_l2_weights,
             activation=activation,
             activation_clamp=activation_clamp,
-            fast_math=True,
+            fast_math=envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_FAST_MATH.get(),
             **mega_kwargs,
         )
     return y[:num_tokens]

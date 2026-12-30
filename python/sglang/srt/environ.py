@@ -2440,6 +2440,10 @@ class Envs:
     # MegaMoE (Hopper and Blackwell) uses a whole-grid software barrier. Keep a
     # small residency margin so every CTA can launch beside other streams' kernels.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
+    # fast_math of the SM100 fp8 MegaMoE launch (run_mega_routed_experts): True keeps the approximate
+    # ex2 / rcp SwiGLU (the historical hard-coded value); False compiles DeepGEMM's kFastMath=false
+    # variant (expf + IEEE division). Read per call; captured graphs keep the value they were captured with.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_FAST_MATH = EnvBool(True)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     # Under --enable-eplb (static dispatch, MegaMoE fp8 in-kernel load count): GLM-5's fused
     # sigmoid top-k + MegaMoE pre-dispatch applies the logical -> physical map itself (bitwise
