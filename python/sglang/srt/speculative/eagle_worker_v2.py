@@ -1,5 +1,6 @@
 import contextlib
 import logging
+import os
 import time
 from typing import Callable, List, Optional
 
@@ -1947,20 +1948,23 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     and not get_spec().speculative_use_rejection_sampling
                 ),
             )
-            from sglang.srt.kernel_plugins.nvidia.mtpk_draft_tail_binding import (
-                bind_mtpk_draft_tail,
-            )
+            # mtpk-2 B v2: nothing is evaluated (not even the spec config) unless the env is present, so the
+            # default path is the stock one also where no spec config is published (unit tests' workers)
+            if "SGLANG_MTPK_DRAFT_TAIL" in os.environ:
+                from sglang.srt.kernel_plugins.nvidia.mtpk_draft_tail_binding import (
+                    bind_mtpk_draft_tail,
+                )
 
-            bind_mtpk_draft_tail(
-                self._draft_worker.draft_runner,
-                supported=(
-                    self.topk == 1
-                    and self._draft_worker.hot_token_id is None
-                    and not get_parallel().attn_dp_enabled
-                ),
-                prob=bool(get_spec().speculative_use_rejection_sampling),
-                max_steps=max(0, self.speculative_num_steps - 1),
-            )
+                bind_mtpk_draft_tail(
+                    self._draft_worker.draft_runner,
+                    supported=(
+                        self.topk == 1
+                        and self._draft_worker.hot_token_id is None
+                        and not get_parallel().attn_dp_enabled
+                    ),
+                    prob=bool(get_spec().speculative_use_rejection_sampling),
+                    max_steps=max(0, self.speculative_num_steps - 1),
+                )
         # not in __init__, which the standalone and frozen-KV workers do not run
         if (
             self._draft_worker is not None
