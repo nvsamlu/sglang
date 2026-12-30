@@ -890,6 +890,12 @@ class Envs:
     #    forward (sender wait event); falls back to 1 with the KV checksum or staging on.
     # Read once on entry to the overlap prefill loop.
     SGLANG_PORT1_HICACHE_FENCE = EnvInt(0)
+    # engine-c1 'hix' (campaign; default off). A PD prefill whose CP ranks all transfer (no DSA
+    # layer split, no KV shard group) takes the send's page/state indices as async pinned host
+    # copies with an event (the transfer worker waits on it) instead of a blocking pageable
+    # .cpu() on the scheduler thread, and queues the last send's copies before its forward
+    # launches. The CP filter slices by position only, so it needs no completed copy. 0: stock.
+    SGLANG_EC1_CP_HOST_INDICES = EnvBool(False)
     # Enable prefill read-done publication after compliant metadata initialization.
     SGLANG_ENABLE_PREFILL_WAR_READ_DONE = EnvBool(True)
     # Write the forward's small metadata (DP token counts, extend lengths, the

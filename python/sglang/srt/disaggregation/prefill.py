@@ -202,20 +202,114 @@ def _uses_write_through_cache(cache: object) -> bool:
     )
 
 
-def _send_takes_host_indices(sender) -> bool:
+def _send_takes_host_indices(sender, staging: bool = False) -> bool:
     """Whether a send takes host-tensor indices: the sender waits on their copy's
-    event itself (the schedule stream may wait on the in-flight forward). CP and
-    shard filtering read the indices on the scheduler before that wait, so those
-    paths need a completed host copy even with CP-TP group sharing, unless the
-    sender filters a shard's indices itself once they land."""
-    return getattr(sender, "supports_host_tensor_indices", False) and (
-        getattr(sender, "filters_shard_indices_after_copy", False)
-        if sender.kv_mgr.kv_shard_size > 1
-        else not (
-            sender.kv_mgr.enable_all_cp_ranks_for_transfer
-            and not get_parallel().enable_dsa_cache_layer_split
+    event itself (the schedule stream may wait on the in-flight forward). Shard
+    filtering reads the indices on the scheduler before that wait, so that path
+    needs a completed host copy, unless the sender filters a shard's indices
+    itself once they land. All-CP-ranks transfer does too in stock; under
+    SGLANG_EC1_CP_HOST_INDICES it takes host-tensor indices, since its CP filter
+    (filter_kv_indices_for_cp_rank) slices by position and reads no value."""
+    if not getattr(sender, "supports_host_tensor_indices", False):
+        if _ec1_hix_enabled():
+            _ec1_hix_decline("sender takes no host-tensor indices")
+        return False
+    kv_mgr = sender.kv_mgr
+    if kv_mgr.kv_shard_size > 1:
+        if _ec1_hix_enabled():
+            _ec1_hix_decline("KV shard group > 1 (shard filter reads index values)")
+        return getattr(sender, "filters_shard_indices_after_copy", False)
+    if (
+        kv_mgr.enable_all_cp_ranks_for_transfer
+        and not get_parallel().enable_dsa_cache_layer_split
+    ):
+        return _ec1_hix_takes(kv_mgr, staging)
+    return True
+
+
+# engine-c1 'hix' (SGLANG_EC1_CP_HOST_INDICES): state of this process. ``runtime`` is
+# None until the env is read, then 0/1; the ec1_hix internal-state key overrides it
+# (same-server A/Bs, idle only).
+_EC1_HIX = {
+    "runtime": None,
+    "engaged_logged": False,
+    "declined": set(),
+    "stats": {"host_sends": 0, "prefetch_built": 0, "prefetch_used": 0, "prefetch_dropped": 0},
+    "last_stats_t": 0.0,
+    "rank": "",
+}
+_EC1_HIX_STATS_S = 60.0
+
+
+def _ec1_hix_enabled() -> bool:
+    if _EC1_HIX["runtime"] is None:
+        _EC1_HIX["runtime"] = 1 if envs.SGLANG_EC1_CP_HOST_INDICES.get() else 0
+    return bool(_EC1_HIX["runtime"])
+
+
+def ec1_hix_set_runtime(value: int) -> int:
+    """The ec1_hix internal-state key: 0 = stock (blocking copies), 1 = hix."""
+    before = 1 if _ec1_hix_enabled() else 0
+    _EC1_HIX["runtime"] = 1 if value else 0
+    logger.info("engine-c1 hix: runtime %d -> %d", before, _EC1_HIX["runtime"])
+    return before
+
+
+def ec1_hix_summary() -> dict:
+    return {
+        "runtime": 1 if _ec1_hix_enabled() else 0,
+        "declined": sorted(_EC1_HIX["declined"]),
+        **_EC1_HIX["stats"],
+    }
+
+
+def _ec1_hix_decline(reason: str) -> None:
+    if reason in _EC1_HIX["declined"]:
+        return
+    _EC1_HIX["declined"].add(reason)
+    logger.info("engine-c1 hix: declined (%s)%s", reason, _EC1_HIX["rank"])
+
+
+def _ec1_hix_takes(kv_mgr, staging: bool) -> bool:
+    """All-CP-ranks transfer: host-tensor indices only under hix (and not with staging,
+    whose grid sends are not covered)."""
+    if not _ec1_hix_enabled():
+        return False
+    if staging:
+        _ec1_hix_decline("staging buffer on")
+        return False
+    if not _EC1_HIX["engaged_logged"]:
+        _EC1_HIX["engaged_logged"] = True
+        _EC1_HIX["rank"] = " attn_cp_rank %s/%s attn_tp_rank %s" % (
+            getattr(kv_mgr, "attn_cp_rank", "?"),
+            getattr(kv_mgr, "attn_cp_size", "?"),
+            getattr(kv_mgr, "attn_tp_rank", "?"),
         )
-    )
+        logger.info(
+            "engine-c1 hix: CP host-index sends engaged (all-CP-ranks transfer, kv shard 1)%s",
+            _EC1_HIX["rank"],
+        )
+    return True
+
+
+def _ec1_hix_count(key: str) -> None:
+    if not _EC1_HIX["engaged_logged"]:
+        return
+    stats = _EC1_HIX["stats"]
+    stats[key] += 1
+    now = time.monotonic()
+    if now - _EC1_HIX["last_stats_t"] >= _EC1_HIX_STATS_S:
+        _EC1_HIX["last_stats_t"] = now
+        logger.info(
+            "engine-c1 hix stats: runtime=%d host_sends=%d prefetch_built=%d "
+            "prefetch_used=%d prefetch_dropped=%d%s",
+            1 if _ec1_hix_enabled() else 0,
+            stats["host_sends"],
+            stats["prefetch_built"],
+            stats["prefetch_used"],
+            stats["prefetch_dropped"],
+            _EC1_HIX["rank"],
+        )
 
 
 class _SendPrefetch(NamedTuple):
@@ -559,6 +653,7 @@ def _prefetch_last_send_indices(scheduler: Scheduler, batch: ScheduleBatch) -> N
         req.disagg_send_prefetch = _SendPrefetch(
             start, end, req.disagg_decode_prefix_len, pages, ledger, state, event
         )
+        _ec1_hix_count("prefetch_built")
 
 
 def _drop_send_prefetch(req: Req) -> None:
@@ -567,6 +662,7 @@ def _drop_send_prefetch(req: Req) -> None:
         return
     req.disagg_send_prefetch = None
     req.disagg_kv_sender.drop_prefetched_send_indices()
+    _ec1_hix_count("prefetch_dropped")
 
 
 def max_bootstrap_input_len(*, capacity: int, page_size: int, shard_size: int) -> int:
@@ -2837,7 +2933,7 @@ class SchedulerDisaggregationPrefillMixin:
             return
 
         sender = req.disagg_kv_sender
-        host_indices = _send_takes_host_indices(sender)
+        host_indices = _send_takes_host_indices(sender, self.enable_staging)
         # Indices queued before this request's last forward launched (only for
         # the last send, from start_send_idx then; a later page-aligned start
         # takes their tail).
@@ -2855,6 +2951,10 @@ class SchedulerDisaggregationPrefillMixin:
             and (start_idx - prefetched.start) % page_size == 0
         ):
             prefetched = None
+        if host_indices:
+            _ec1_hix_count("host_sends")
+            if prefetched is not None:
+                _ec1_hix_count("prefetch_used")
 
         state_indices: Optional[List] = None
         ledger_state_indices: Optional[List] = None

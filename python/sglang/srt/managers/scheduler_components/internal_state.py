@@ -73,6 +73,7 @@ class SchedulerInternalStateController:
             self._add_pfk8_ag,
             self._add_session_demote,
             self._add_decode_admit_cap,
+            self._add_ec1_hix,
         ):
             contribute(state)
         # A bound signal handler is not msgpack-serializable, and no reader
@@ -85,6 +86,11 @@ class SchedulerInternalStateController:
         cap = getattr(self.scheduler, "disagg_decode_admit_cap", None)
         if cap is not None:
             state["decode_admit_cap"] = cap.summary()
+
+    def _add_ec1_hix(self, state: Dict[str, Any]) -> None:
+        from sglang.srt.disaggregation import prefill as _prefill
+
+        state["ec1_hix"] = _prefill.ec1_hix_summary()
 
     def _add_session_demote(self, state: Dict[str, Any]) -> None:
         demoter = getattr(self.scheduler.tree_cache, "session_demoter", None)
@@ -418,6 +424,7 @@ class SchedulerInternalStateController:
             "decode_admit_guard_every": _UpdateHandler(
                 self._validate_decode_admit, self._apply_decode_admit
             ),
+            "ec1_hix": _UpdateHandler(self._validate_ec1_hix, self._apply_ec1_hix),
         }
 
     def _validate_decode_admit(self, key: str, value: Any) -> None:
@@ -494,6 +501,25 @@ class SchedulerInternalStateController:
             f"{before['max_wait_ms']} -> {after['max_wait_ms']}, guard_every "
             f"{before['guard_every']} -> {after['guard_every']}"
         )
+
+    def _validate_ec1_hix(self, key: str, value: Any) -> None:
+        """Measurement switch for same-server A/Bs of engine-c1 hix
+        (SGLANG_EC1_CP_HOST_INDICES): 0 = stock blocking index copies, 1 = host-index
+        sends. Only on a fully idle scheduler, so no send or queued prefetch spans
+        the switch."""
+        if isinstance(value, bool) or value not in (0, 1):
+            raise UpdateRejected(f"{key} must be 0 or 1, got {value!r}.")
+        if not self.scheduler.is_fully_idle():
+            raise UpdateRejected(
+                f"Updating {key} is rejected while requests are in flight; retry "
+                "once the server is idle."
+            )
+
+    def _apply_ec1_hix(self, key: str, value: Any) -> None:
+        from sglang.srt.disaggregation import prefill as _prefill
+
+        before = _prefill.ec1_hix_set_runtime(value)
+        logger.info(f"{key}: {before} -> {value}")
         return None
 
     def _validate_session_demote(self, key: str, value: Any) -> None:
