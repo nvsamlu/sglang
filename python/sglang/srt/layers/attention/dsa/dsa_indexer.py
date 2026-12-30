@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import time
 from enum import Enum
 from typing import (
@@ -335,6 +336,92 @@ def _is_real_capture_mode() -> bool:
         and torch.cuda.is_available()
         and torch.cuda.is_current_stream_capturing()
     )
+
+
+# pfglue-1 (pfglue1-fix1). Breakable-graph (BCG) prefill replay keeps get_is_capture_mode() on while the indexer's
+# eager break runs outside stream capture. So mqa_logits_scratch_pool_ctx bypassed the bounded MQA-logits MemPool
+# (left idle), and the bf16 logits (rows x seq x 2 B per CP rank, ~3 GiB below the exact fused top-k threshold) built
+# a prefix-proportional staircase of cached segments in the default pool (+4.2 GiB and 2 allocator retries per
+# 950k request at mem .92; pfglue1/NOTES.md). SGLANG_PFGLUE1_LOGITS_POOL_BCG=1 gates the pool on real capture only,
+# as _get_mqa_logits_budget_bytes and _indexer_tp_split already do. Default off: the call is unchanged.
+_PFGLUE1_LOGITS_POOL_BCG = os.environ.get("SGLANG_PFGLUE1_LOGITS_POOL_BCG", "0") == "1"
+_pfglue1_bcg = {"logged": set(), "n": 0, "max_mib": 0.0, "next_mib": 0.0}
+
+
+def _pfglue1_rank() -> int:
+    try:
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            return torch.distributed.get_rank()
+    except Exception:  # noqa: BLE001
+        pass
+    return -1
+
+
+def _pfglue1_note(key: str, msg: str, *args) -> None:
+    if key not in _pfglue1_bcg["logged"]:
+        _pfglue1_bcg["logged"].add(key)
+        logger.info(msg, *args)
+
+
+def _pfglue1_nullctx_reason(device_index: int, alloc_bytes: int, cap_bytes: int) -> str:
+    from sglang.srt.layers.attention import mqa_logits_utils as _mlu
+
+    if alloc_bytes <= 0 or cap_bytes <= 0:
+        return "empty request or no cap"
+    if not hasattr(torch.cuda, "MemPool") or not hasattr(torch.cuda, "use_mem_pool"):
+        return "no torch MemPool"
+    if torch.cuda.is_current_stream_capturing():
+        return "stream capturing"
+    if alloc_bytes > min(cap_bytes, _mlu.MQA_LOGITS_SCRATCH_MAX_BYTES):
+        return "alloc > cap"
+    entry = _mlu._MQA_LOGITS_SCRATCH_POOLS.get(device_index)
+    if entry is None:
+        return "below slab min, no slab yet"
+    if alloc_bytes > entry[1]:
+        return "alloc > slab"
+    return "other"
+
+
+def _mqa_logits_scratch_ctx(device_index: int, *, alloc_bytes: int, cap_bytes: int):
+    """mqa_logits_scratch_pool_ctx for the prefill ragged path (see the pfglue-1 note above)."""
+    bcg_mode = get_is_capture_mode()
+    if not _PFGLUE1_LOGITS_POOL_BCG:
+        return mqa_logits_scratch_pool_ctx(
+            device_index, alloc_bytes=alloc_bytes, cap_bytes=cap_bytes, is_capture_mode=bcg_mode
+        )
+    real = _is_real_capture_mode()
+    ctx = mqa_logits_scratch_pool_ctx(
+        device_index, alloc_bytes=alloc_bytes, cap_bytes=cap_bytes, is_capture_mode=real
+    )
+    if real:
+        _pfglue1_note("d:real", "pfglue1 logits-pool-bcg declined (real capture): rank %d", _pfglue1_rank())
+        return ctx
+    if not bcg_mode:
+        return ctx  # plain eager prefill: unchanged by the key
+    if isinstance(ctx, contextlib.nullcontext):
+        reason = _pfglue1_nullctx_reason(device_index, alloc_bytes, cap_bytes)
+        _pfglue1_note(
+            "d:" + reason,
+            "pfglue1 logits-pool-bcg declined (%s): rank %d alloc %.0f MiB cap %.0f MiB",
+            reason, _pfglue1_rank(), alloc_bytes / 2**20, cap_bytes / 2**20,
+        )
+        return ctx
+    st = _pfglue1_bcg
+    st["n"] += 1
+    mib = alloc_bytes / 2**20
+    _pfglue1_note(
+        "engaged",
+        "pfglue1 logits-pool-bcg engaged: rank %d (BCG eager break -> MQA-logits MemPool) alloc %.0f MiB cap %.0f MiB",
+        _pfglue1_rank(), mib, cap_bytes / 2**20,
+    )
+    if mib > st["max_mib"]:
+        st["max_mib"] = mib
+        if mib >= st["next_mib"]:
+            st["next_mib"] = mib + 256.0
+            logger.info(
+                "pfglue1 logits-pool-bcg routed: rank %d n %d max_alloc %.0f MiB", _pfglue1_rank(), st["n"], mib
+            )
+    return ctx
 
 
 DUAL_STREAM_TOKEN_THRESHOLD = 1024 if _is_cuda else 0
@@ -2920,7 +3007,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             assert q_fp8[:q_offset].shape[0] != 0
             alloc_ctx = None
             if use_cuda_scratch and scratch_cap_bytes > 0:
-                alloc_ctx = mqa_logits_scratch_pool_ctx(
+                alloc_ctx = _mqa_logits_scratch_ctx(
                     device_index,
                     alloc_bytes=mqa_logits_alloc_bytes(
                         num_rows=q_offset,
@@ -2928,7 +3015,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         elem_bytes=elem_bytes,
                     ),
                     cap_bytes=scratch_cap_bytes,
-                    is_capture_mode=get_is_capture_mode(),
                 )
             with self._with_real_sm_count():
                 if _is_gfx95_supported:
@@ -3080,7 +3166,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 else:
                     alloc_ctx = None
                     if use_cuda_scratch and scratch_cap_bytes > 0:
-                        alloc_ctx = mqa_logits_scratch_pool_ctx(
+                        alloc_ctx = _mqa_logits_scratch_ctx(
                             device_index,
                             alloc_bytes=mqa_logits_alloc_bytes(
                                 num_rows=end - start,
@@ -3088,7 +3174,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                                 elem_bytes=elem_bytes,
                             ),
                             cap_bytes=scratch_cap_bytes,
-                            is_capture_mode=get_is_capture_mode(),
                         )
                     logits_chunk = self._mqa_logits(
                         q_fp8[start:end],
