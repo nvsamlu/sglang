@@ -2155,6 +2155,14 @@ class Envs:
     # GLM-5.x (glm5_next / glm_loop) prefill hook: also autotune resident MXFP8 dense linears (FlashInfer
     # cute-dsl/cutlass) at every M bucket up to the prefill token ceiling. Off = MoE-only prefill tuning.
     SGLANG_GLM_MXFP8_PREFILL_AUTOTUNE = EnvBool(True)
+    # autotune-1 (opt-in bit mask, default 0 = tune as before) for the GLM-5.x prefill MoE hook on a PD PREFILL
+    # server whose MoE always takes the deferred-finalize path (flashinfer_trtllm_mxfp8_decode, M <= max_defer):
+    #   1: skip the do_finalize (non-deferred) TRT-LLM MoE key, which such a server never serves;
+    #   2: tune the deferred key only at buckets above fp8_block_decode_moe.MAX_TOKENS (smaller M runs the native
+    #      decode kernel, never TRT-LLM);
+    #   4: also outside PD prefill (dev servers that only send prefill requests; never in a recipe).
+    # Every tuned key keeps today's procedure; tactics never change for a served bucket.
+    SGLANG_AT1_MOE_TRIM = EnvInt(0)
     # Opt-in BF16 GEMM dispatch for measured Cosmos3 GEN shapes on RTX PRO 6000.
     SGLANG_OPT_COSMOS3_SM120_GEMM = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)

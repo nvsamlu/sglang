@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import logging
 import math
@@ -2478,14 +2479,13 @@ class Glm5NextForConditionalGeneration(nn.Module):
             )
             router_logits = module.gate(hidden_states)
             topk_output = module.topk(hidden_states, router_logits)
-            experts(hidden_states, topk_output)
             max_defer = module._effective_deferred_finalize_max_tokens()
             supports_defer = (
                 experts.supports_deferred_finalize
                 if topk_output.format == TopKOutputFormat.BYPASSED
                 else experts.supports_routed_deferred_finalize
             )
-            if (
+            tune_deferred = (
                 experts.runner_backend is not None
                 and (
                     experts.runner_backend.is_flashinfer_trtllm()
@@ -2496,8 +2496,13 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 and module.num_fused_shared_experts == 0
                 and supports_defer
                 and (max_defer <= 0 or num_tokens <= max_defer)
-            ):
-                experts.forward_deferred_finalize(hidden_states, topk_output)
+            )
+            trim = _at1_moe_trim(module, tune_deferred)
+            if not trim & 1:
+                experts(hidden_states, topk_output)
+            if tune_deferred:
+                with _at1_deferred_tune_buckets(num_tokens, trim):
+                    experts.forward_deferred_finalize(hidden_states, topk_output)
             del hidden_states, router_logits, topk_output
         n_linear = self._autotune_prefill_mxfp8_linears(num_tokens, dtype=dtype)
         if envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND.get():
@@ -3154,6 +3159,77 @@ def _collect_cp_finalize_variants(layers) -> tuple[tuple[torch.dtype, int, bool]
             variants.add((torch.float32, top_k, has_shared))
             variants.add((torch.bfloat16, top_k, has_shared))
     return tuple(sorted(variants, key=lambda v: (str(v[0]), v[1], v[2])))
+
+
+_at1_trim_logged = set()
+
+
+def _at1_moe_trim(module, tune_deferred: bool) -> int:
+    """autotune-1 SGLANG_AT1_MOE_TRIM bits that apply to ``module`` in the prefill MoE hook (0 = tune as before).
+
+    Bits 1/2 hold only where DeepseekV2MoE.forward_normal always takes the deferred-finalize path for every prefill
+    M up to the hook's ``num_tokens`` (``tune_deferred`` already checks the shared-expert layout and M <= max_defer;
+    the deferred path additionally needs the MXFP8 decode backend and no shared expert inside SBO), and on a PD
+    prefill server, which serves no decode or verify step. Bit 4 lifts the PD-prefill requirement for dev servers.
+    """
+    trim = envs.SGLANG_AT1_MOE_TRIM.get()
+    if not trim & 3 or not tune_deferred:
+        return 0
+    experts = module.experts
+    if not (
+        experts.runner_backend is not None
+        and experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+        and not getattr(module, "_fuse_shared_experts_inside_sbo", False)
+        and type(experts.quant_method).__name__ != "KTEPWrapperMethod"
+    ):
+        return 0
+    if not trim & 4:
+        from sglang.srt.runtime_context import get_disagg
+
+        try:
+            if get_disagg().disaggregation_mode != "prefill":
+                return 0
+        except ValueError:
+            return 0
+    trim &= 3
+    if trim not in _at1_trim_logged:
+        _at1_trim_logged.add(trim)
+        log_info_on_rank0(
+            logger,
+            f"autotune-1 MoE trim {trim}: prefill hook tunes "
+            + ("only the deferred-finalize TRT-LLM MoE key" if trim & 1 else "both TRT-LLM MoE keys")
+            + (", deferred key above the native decode-kernel M" if trim & 2 else ", all buckets"),
+        )
+    return trim
+
+
+@contextlib.contextmanager
+def _at1_deferred_tune_buckets(num_tokens: int, trim: int):
+    """With trim bit 2, profile the deferred TRT-LLM MoE key only at the buckets serving can reach.
+
+    Prefill M <= fp8_block_decode_moe.MAX_TOKENS runs the native decode kernel, never TRT-LLM. The listed buckets
+    are the op's own hybrid buckets (tune_max = next_power_of_2(num_tokens), as the runner sets it) above that M, so
+    each tuned entry has today's key and profile; the op's mapper keeps serving lookups unchanged.
+    """
+    if not trim & 2:
+        yield
+        return
+    from flashinfer.autotuner import autotune
+    from flashinfer.fused_moe.utils import get_hybrid_num_tokens_buckets
+
+    from sglang.kernels.ops.moe import fp8_block_decode_moe
+    from sglang.srt.utils.triton_utils import next_power_of_2
+
+    buckets = tuple(
+        b
+        for b in get_hybrid_num_tokens_buckets(next_power_of_2(num_tokens), 1)
+        if b > fp8_block_decode_moe.MAX_TOKENS
+    )
+    if not buckets:
+        yield
+        return
+    with autotune(True, tuning_buckets=buckets):
+        yield
 
 
 EntryClass = [Glm5NextForConditionalGeneration]
