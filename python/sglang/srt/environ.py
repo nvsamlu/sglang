@@ -879,6 +879,17 @@ class Envs:
     # Force the WAR barrier to wait for the whole forward instead of the
     # read-done fastpath event.
     SGLANG_FORCE_COARSE_WAR_BARRIER = EnvBool(False)
+    # port-1 (campaign; ports the HiCache fence of sgl-project/sglang#63077, 7f99cce664). The PD
+    # prefill overlap loop defers a coarse WAR barrier past the previous result's processing, so
+    # a send of a row the result's checkpoint rebound onto slots the newer forward's HiCache L2
+    # load-back is still writing reads them unfinished (the KV decode receives). 0: stock.
+    # 1: #63077: a launch with a HiCache consumer applies its barrier at once (+ waits for the
+    #    whole forward under a read-done barrier); unified memory never defers.
+    # 2: as 1, except that under a coarse barrier the deferral stays and only sends of rows not
+    #    proven private (row_rebound is not False) checkpointed before the barrier wait for that
+    #    forward (sender wait event); falls back to 1 with the KV checksum or staging on.
+    # Read once on entry to the overlap prefill loop.
+    SGLANG_PORT1_HICACHE_FENCE = EnvInt(0)
     # Enable prefill read-done publication after compliant metadata initialization.
     SGLANG_ENABLE_PREFILL_WAR_READ_DONE = EnvBool(True)
     # Write the forward's small metadata (DP token counts, extend lengths, the

@@ -2053,5 +2053,212 @@ class TestPPResultSend(CustomTestCase):
                 )
 
 
+
+class _Port1FenceEvent:
+    def __init__(self, scheduler):
+        self.scheduler = scheduler
+        self.stream = None
+
+    def record(self, stream):
+        self.stream = stream
+        self.scheduler.actions.append((self.scheduler.iteration, "record", stream))
+
+
+class _Port1FenceScheduler(_Scheduler):
+    """port-1 (SGLANG_PORT1_HICACHE_FENCE): batch 2 launches with a HiCache consumer while
+    batch 1's result is pending; logs the fence's stream work beside the loop's steps."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.enable_hierarchical_cache = True
+        self.forward_stream = "forward_stream"
+        self.device_module = SimpleNamespace(Event=lambda: _Port1FenceEvent(self))
+        self.maybe_prefetch_staging_for_batch = Mock()
+
+    def wait_for_launched_forward(self):
+        self.actions.append((self.iteration, "wait_forward", None))
+
+
+def _port1_fence_run(mode, *, coarse=True, consumer=0, unified=False, **attrs):
+    second = _batch(2)
+    second.hicache_consumer_index = consumer
+    finished = _batch(1).reqs[0]
+    finished.pending_bootstrap = False
+    finished.disagg_kv_sender = SimpleNamespace(_next_send_wait_event=None)
+    scheduler = _Port1FenceScheduler(
+        [_batch(1, [finished]), second] + [None] * 4,
+        {name: _result() for name in (1, 2)},
+        {1: 1, 2: 2},
+    )
+    scheduler.war_barrier_is_coarse = coarse
+    for name, value in attrs.items():
+        setattr(scheduler, name, value)
+    with (
+        envs.SGLANG_PORT1_HICACHE_FENCE.override(mode),
+        patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=unified),
+        ),
+    ):
+        _run_loop(scheduler, enabled=False)
+    steps = ("launch", "barrier", "wait_forward", "record", "process_result", "inflight")
+    order = [a[1] for a in scheduler.actions if a[0] == 1 and a[1] in steps]
+    return scheduler, finished, order
+
+
+class TestPort1HiCacheFence(CustomTestCase):
+    """port-1 (b): sgl-project/sglang#63077's HiCache load-back WAR fence, default off."""
+
+    STOCK_COARSE = ["launch", "process_result", "inflight", "barrier"]
+    FENCED = ["launch", "barrier", "process_result", "inflight"]
+    FENCED_READ_DONE = ["launch", "barrier", "wait_forward", "process_result", "inflight"]
+    STOCK_READ_DONE = ["launch", "barrier", "process_result", "inflight"]
+
+    def test_mode_0_keeps_the_stock_deferral_for_every_launch(self):
+        for coarse, consumer, unified in itertools.product(
+            (True, False), (-1, 0), (False, True)
+        ):
+            with self.subTest(coarse=coarse, consumer=consumer, unified=unified):
+                scheduler, finished, order = _port1_fence_run(
+                    0, coarse=coarse, consumer=consumer, unified=unified
+                )
+                self.assertEqual(
+                    order, self.STOCK_COARSE if coarse else self.STOCK_READ_DONE
+                )
+                self.assertIsNone(finished.disagg_kv_sender._next_send_wait_event)
+                self.assertIsNone(scheduler._port1_loadback_event)
+                self.assertIsNone(scheduler.port1_hicache_fence_stats)
+
+    def test_mode_1_fences_a_consumer_launch_at_once(self):
+        for mode, coarse, consumer, unified, attrs, expected in (
+            # #63077: a consumer launch applies its barrier before the older result.
+            (1, True, 0, False, {}, self.FENCED),
+            (1, False, 0, False, {}, self.FENCED_READ_DONE),
+            # No consumer: the stock deferral, except under unified memory.
+            (1, True, -1, False, {}, self.STOCK_COARSE),
+            (1, False, -1, False, {}, self.STOCK_READ_DONE),
+            (1, True, -1, True, {}, self.FENCED),
+            (2, True, -1, True, {}, self.FENCED),
+            (2, True, -1, False, {}, self.STOCK_COARSE),
+            # Mode 2 is mode 1 under a read-done barrier, the checksum or staging.
+            (2, False, 0, False, {}, self.FENCED_READ_DONE),
+            (2, True, 0, False, {"kv_checksum_computer": Mock()}, self.FENCED),
+            (2, True, 0, False, {"enable_staging": True}, self.FENCED),
+        ):
+            with self.subTest(
+                mode=mode, coarse=coarse, consumer=consumer, unified=unified, **attrs
+            ):
+                scheduler, finished, order = _port1_fence_run(
+                    mode, coarse=coarse, consumer=consumer, unified=unified, **attrs
+                )
+                self.assertEqual(order, expected)
+                self.assertIsNone(finished.disagg_kv_sender._next_send_wait_event)
+                self.assertIsNone(scheduler._port1_loadback_event)
+                self.assertEqual(
+                    scheduler.port1_hicache_fence_stats,
+                    {
+                        "fenced": int(consumer >= 0),
+                        "windows": 0,
+                        "armed": 0,
+                    },
+                )
+
+    def test_mode_2_keeps_the_deferral_and_arms_sends_checkpointed_in_it(self):
+        scheduler, finished, order = _port1_fence_run(2)
+        # The event follows the consumer's forward; result 1 is still processed first.
+        self.assertEqual(
+            order, ["launch", "record", "process_result", "inflight", "barrier"]
+        )
+        event = finished.disagg_kv_sender._next_send_wait_event
+        self.assertIsInstance(event, _Port1FenceEvent)
+        self.assertEqual(event.stream, "forward_stream")
+        # The window closes with the barrier.
+        self.assertIsNone(scheduler._port1_loadback_event)
+        self.assertEqual(
+            scheduler.port1_hicache_fence_stats,
+            {"fenced": 0, "windows": 1, "armed": 1},
+        )
+
+    def test_mode_2_window_closes_at_the_first_result_wait(self):
+        second = _batch(2)
+        second.hicache_consumer_index = 0
+        finished = _batch(1).reqs[0]
+        finished.pending_bootstrap = False
+        finished.disagg_kv_sender = SimpleNamespace(_next_send_wait_event=None)
+        # Result 1 is unfinished at step 1: the wait applies the barrier, so the
+        # checkpoint at step 2 follows the forward on the schedule stream.
+        scheduler = _Port1FenceScheduler(
+            [_batch(1, [finished]), second] + [None] * 4,
+            {name: _result() for name in (1, 2)},
+            {1: 2, 2: 3},
+        )
+        with envs.SGLANG_PORT1_HICACHE_FENCE.override(2):
+            _run_loop(scheduler, enabled=True)
+        self.assertEqual(
+            [
+                a[1]
+                for a in scheduler.actions
+                if a[0] == 1 and a[1] in ("launch", "record", "barrier", "process_result")
+            ],
+            ["launch", "record", "barrier"],
+        )
+        self.assertIn((2, "process_result", 1), scheduler.actions)
+        self.assertIsNone(finished.disagg_kv_sender._next_send_wait_event)
+        self.assertEqual(scheduler.port1_hicache_fence_stats["armed"], 0)
+
+    def test_checkpoint_arms_only_rows_not_proven_private(self):
+        for window, write_through, rebound, sender in itertools.product(
+            (False, True), (False, True), (None, True, False), (True, False)
+        ):
+            with self.subTest(
+                window=window, write_through=write_through, rebound=rebound
+            ):
+                scheduler = _Port1FenceScheduler([None], {}, {})
+                scheduler.tree_cache = Mock(spec=["advance_unpublished_req"])
+                scheduler.port1_hicache_fence_stats = {
+                    "fenced": 0,
+                    "windows": 0,
+                    "armed": 0,
+                }
+                event = object()
+                scheduler._port1_loadback_event = event if window else None
+                req = Req("r", "", [1, 2, 3, 4], SamplingParams())
+                req.pending_bootstrap = write_through
+                req.extend_end = 4
+                req.disagg_kv_sender = (
+                    SimpleNamespace(_next_send_wait_event=None) if sender else None
+                )
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.prefill._uses_write_through_cache",
+                        return_value=write_through,
+                    ),
+                    patch(
+                        "sglang.srt.disaggregation.prefill.checkpoint_kv_cache",
+                        side_effect=lambda r, cache: setattr(
+                            r.kv, "row_rebound", rebound
+                        ),
+                    ),
+                ):
+                    scheduler.checkpoint_disagg_prefill(req)
+                armed = (
+                    window and sender and (write_through or rebound is not False)
+                )
+                if sender:
+                    self.assertIs(
+                        req.disagg_kv_sender._next_send_wait_event,
+                        event if armed else None,
+                    )
+                self.assertEqual(scheduler.port1_hicache_fence_stats["armed"], int(armed))
+
+    def test_invalid_mode_is_refused(self):
+        for mode in (-1, 3):
+            with self.subTest(mode=mode):
+                scheduler = _Port1FenceScheduler([None], {}, {})
+                with envs.SGLANG_PORT1_HICACHE_FENCE.override(mode):
+                    with self.assertRaises(ValueError):
+                        scheduler._port1_hicache_fence_mode()
+
+
 if __name__ == "__main__":
     unittest.main()

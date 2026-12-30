@@ -1177,6 +1177,11 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
     # Set when --disaggregation-enable-kv-checksum is on.
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+    # port-1 (SGLANG_PORT1_HICACHE_FENCE=2): event recorded on forward_stream after a launch with
+    # a HiCache consumer whose coarse WAR barrier is still deferred; None outside that window.
+    _port1_loadback_event: Optional[object] = None
+    # port-1: engagement counters (fenced launches, armed sends), logged once on first use.
+    port1_hicache_fence_stats: Optional[dict] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
     # Event of the newest forward launched before the current iteration of the PP
@@ -1218,6 +1223,8 @@ class SchedulerDisaggregationPrefillMixin:
             cache.advance_unpublished_req(req)
             req.prefix_len = req.extend_end
             _drop_send_prefetch(req)
+            if getattr(self, "_port1_loadback_event", None) is not None:
+                self._port1_arm_loadback_wait(req)
             return
 
         req.kv.row_rebound = None
@@ -1225,6 +1232,18 @@ class SchedulerDisaggregationPrefillMixin:
         if req.kv.row_rebound is not False:
             # The queued last-send indices may name slots the tree freed.
             _drop_send_prefetch(req)
+            if getattr(self, "_port1_loadback_event", None) is not None:
+                self._port1_arm_loadback_wait(req)
+
+    def _port1_arm_loadback_wait(self: Scheduler, req: Req) -> None:
+        """port-1 (SGLANG_PORT1_HICACHE_FENCE=2): a row checkpointed while a launch with a
+        HiCache consumer has its barrier deferred may now name slots that launch's load-back
+        is still writing; its next send waits for that forward on the transfer worker."""
+        sender = req.disagg_kv_sender
+        if sender is None:
+            return
+        sender._next_send_wait_event = self._port1_loadback_event
+        self.port1_hicache_fence_stats["armed"] += 1
 
     def release_prefill_sender(
         self: Scheduler, req: Req, *, abort_sender: bool
@@ -1565,6 +1584,7 @@ class SchedulerDisaggregationPrefillMixin:
         )
         poll_transfers_while_waiting = self._is_transfer_wait_polling_enabled()
         poll_hicache_while_waiting = self._is_hicache_wait_polling_enabled()
+        port1_fence = self._port1_hicache_fence_mode()
         batch_result_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
         # True when intake repeats while the oldest batch result is unfinished.
         waiting_for_batch_result = False
@@ -1643,7 +1663,11 @@ class SchedulerDisaggregationPrefillMixin:
                         self.maybe_prefetch_staging_for_batch(batch)
                     _prefetch_last_send_indices(self, batch)
                     batch_result = self.run_batch(batch)
-                    if self._war_barrier_is_coarse():
+                    if port1_fence:
+                        war_barrier_pending = self._port1_fence_after_launch(
+                            batch, port1_fence
+                        )
+                    elif self._war_barrier_is_coarse():
                         # Defer a whole-forward barrier past result processing: it and
                         # the transfer queue mutate no request in this forward (a
                         # continuing chunked one is only read).
@@ -1684,6 +1708,8 @@ class SchedulerDisaggregationPrefillMixin:
                         if war_barrier_pending:
                             self._apply_war_barrier()
                             war_barrier_pending = False
+                            if port1_fence:
+                                self._port1_loadback_event = None
                         if pump_hicache:
                             self._process_hicache_events(
                                 should_retry_storage_prefetch=False
@@ -1702,12 +1728,72 @@ class SchedulerDisaggregationPrefillMixin:
             if war_barrier_pending:
                 self._apply_war_barrier()
                 war_barrier_pending = False
+                if port1_fence:
+                    self._port1_loadback_event = None
 
             # Update last_batch and scheduler status
             self._sched_idled = batch is None
             self.last_batch = batch
             waiting_for_batch_result = False
             self.invariant_checker.run(CheckPhase.BUSY, batch)
+
+    def _port1_hicache_fence_mode(self: Scheduler) -> int:
+        """SGLANG_PORT1_HICACHE_FENCE, read on entry to the overlap prefill loop (0: stock)."""
+        mode = envs.SGLANG_PORT1_HICACHE_FENCE.get()
+        if mode not in (0, 1, 2):
+            raise ValueError(f"SGLANG_PORT1_HICACHE_FENCE must be 0, 1 or 2, got {mode}")
+        self._port1_loadback_event = None
+        if mode:
+            self.port1_hicache_fence_stats = {"fenced": 0, "windows": 0, "armed": 0}
+            logger.info(
+                "port-1 HiCache fence: mode %d (hierarchical cache %s)",
+                mode,
+                "on" if self.enable_hierarchical_cache else "off",
+            )
+        return mode
+
+    def _port1_fence_after_launch(self: Scheduler, batch: ScheduleBatch, mode: int) -> bool:
+        """The WAR barrier right after launching ``batch`` under SGLANG_PORT1_HICACHE_FENCE
+        (sgl-project/sglang#63077's fence); returns whether it stays deferred (pending).
+
+        A launch with a HiCache consumer may load back L2 pages into slots that the previous
+        result's checkpoint rebinds a row onto; that row's send must not read them before the
+        load-back lands. Mode 1 orders all later schedule-stream work (the sends' index events
+        included) after this forward. Mode 2, under a coarse barrier, keeps the deferral and
+        arms only the sends of rows checkpointed before the barrier is applied."""
+        coarse = self._war_barrier_is_coarse()
+        if self.enable_hierarchical_cache and batch.hicache_consumer_index >= 0:
+            stats = self.port1_hicache_fence_stats
+            if (
+                mode == 2
+                and coarse
+                and self.kv_checksum_computer is None
+                and not self.enable_staging
+            ):
+                ev = self.device_module.Event()
+                ev.record(self.forward_stream)
+                self._port1_loadback_event = ev
+                stats["windows"] += 1
+                if stats["windows"] == 1:
+                    logger.info("port-1 HiCache fence: first load-back window (mode 2)")
+                return True
+            # A prior result may rebind to slots still loading: wait for the forward's
+            # layer-wise loads before sending.
+            self._apply_war_barrier()
+            if not coarse:
+                self.wait_for_launched_forward()
+            stats["fenced"] += 1
+            if stats["fenced"] == 1:
+                logger.info("port-1 HiCache fence: first fenced load-back launch (mode %d)", mode)
+            return False
+        if coarse and not get_memory().enable_unified_memory:
+            # Defer a whole-forward barrier past result processing: it and the transfer
+            # queue mutate no request in this forward (a continuing chunked one is only
+            # read). Unified memory frees ids and rewrites rows on the schedule stream at
+            # once, so it never defers (#63077).
+            return True
+        self._apply_war_barrier()
+        return False
 
     def is_disagg_prefill_batch_result_ready(
         self: Scheduler,
