@@ -1611,6 +1611,19 @@ class Scheduler(
                 f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
+        min_pool = envs.SGLANG_OPT_MIN_KV_POOL_TOKENS.get()
+        if min_pool > 0:
+            if self.max_total_num_tokens < min_pool:
+                raise RuntimeError(
+                    f"KV pool gate: max_total_num_tokens {self.max_total_num_tokens} < "
+                    f"SGLANG_OPT_MIN_KV_POOL_TOKENS {min_pool} (available_gpu_mem "
+                    f"{self.startup_available_gpu_memory_gb:.2f} GB); check the node's GPUs for "
+                    f"memory held by other processes, or lower the bar"
+                )
+            logger.info(
+                f"KV pool gate engaged: max_total_num_tokens {self.max_total_num_tokens} >= "
+                f"SGLANG_OPT_MIN_KV_POOL_TOKENS {min_pool}"
+            )
 
     def maybe_init_retraction_backup_fence(self) -> None:
         """Order host-pool retraction backups after the forwards queued before them,

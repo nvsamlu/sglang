@@ -2455,6 +2455,9 @@ class Envs:
     # Log, on rank 0 after the MegaMoE buffers are allocated, the resident bytes of the MegaMoE layers' weights by
     # kind (routed weights / scales / UTCCP scales, shared originals, MegaMoE shared copies), deduplicated by storage.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_MEM_CENSUS = EnvBool(False)
+    # Boot gate (0 = off): refuse to start when the KV pool (max_total_num_tokens) is below this many tokens, e.g. a
+    # node whose GPUs hold memory from another process, so the orchestrator can swap it instead of serving short.
+    SGLANG_OPT_MIN_KV_POOL_TOKENS = EnvInt(0)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     # Under --enable-eplb (static dispatch, MegaMoE fp8 in-kernel load count): GLM-5's fused
     # sigmoid top-k + MegaMoE pre-dispatch applies the logical -> physical map itself (bitwise
