@@ -927,6 +927,24 @@ def _log_mega_moe_mem_census(model: torch.nn.Module, tag: str) -> None:
     )
 
 
+_MEGA_MOE_NOTES_LOGGED: set = set()
+
+
+def _mega_moe_note_once(key: str, msg: str) -> None:
+    """Engagement rule: one line when a default-off MegaMoE knob engages, one per distinct decline reason."""
+    if key not in _MEGA_MOE_NOTES_LOGGED:
+        _MEGA_MOE_NOTES_LOGGED.add(key)
+        logger.info(msg)
+
+
+def _mega_moe_frees_decline(knobs, reason: str) -> None:
+    for knob in knobs:
+        _mega_moe_note_once(
+            f"decline:{knob}:{reason}",
+            f"MegaMoE {knob} declined ({reason})",
+        )
+
+
 def _check_mega_moe_no_fallback_rows() -> None:
     """FREE_SHARED_ORIG / FREE_FALLBACK_SF remove the forward_normal fallback, so rows above
     NUM_MAX_TOKENS_PER_RANK would assert mid-run. Refuse to boot unless every batch fits: prefill
@@ -970,11 +988,22 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     KV budget charges them like the weights rather than the runtime slack."""
     if envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_MEM_CENSUS.get():
         _log_mega_moe_mem_census(model, "pre")
+    knobs = [
+        k
+        for k, on in (
+            ("FREE_SHARED_ORIG", envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_FREE_SHARED_ORIG.get()),
+            ("FREE_FALLBACK_SF", envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_FREE_FALLBACK_SF.get()),
+        )
+        if on
+    ]
     a2a_backend = get_moe_a2a_backend()
     if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
+        _mega_moe_frees_decline(knobs, "the MoE a2a backend is not DeepGEMM MegaMoE")
         return
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
+    if knobs and _is_mega_moe_localization_enabled():
+        _mega_moe_frees_decline(knobs, "SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE is on")
     buffers = {}
     shared_cache = {}
     # SGLANG_OPT_DEEPGEMM_MEGA_MOE_FREE_SHARED_ORIG: gate_up originals to free once every layer has been fused
@@ -998,7 +1027,13 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             if _ep_fp8_block_experts(module.experts):
                 _attach_ep_fp8_block(module)
             ex = module.experts
-            if free_sf and getattr(ex, "_mega_moe_weight_layout", None) is None:
+            layout = getattr(ex, "_mega_moe_weight_layout", None)
+            if free_sf and layout is not None:
+                _mega_moe_frees_decline(
+                    ["FREE_FALLBACK_SF"],
+                    f"routed experts use the {layout} layout, which keeps no fallback scale copy",
+                )
+            elif free_sf:
                 for name, utccp in (
                     ("w13_weight_scale_inv", "mega_w13_weight_scale_utccp"),
                     ("w2_weight_scale_inv", "mega_w2_weight_scale_utccp"),
@@ -1013,6 +1048,11 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
                     ):
                         to_free_sf[id(p)] = p
                         ex._mega_moe_no_fallback = True
+                    elif p is not None and p.numel() > 0:
+                        _mega_moe_frees_decline(
+                            ["FREE_FALLBACK_SF"],
+                            f"{name} has no separate UTCCP copy ({utccp} absent or aliased)",
+                        )
             if (
                 module.mega_shared_l1_weights is None
                 and should_auto_fuse_mega_moe_shared_experts(module)
@@ -1041,6 +1081,16 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
                 and should_fuse_mega_moe_shared_experts(module)
             ):
                 _mark_fused_shared_weight_cache_error(module)
+                if free_orig:
+                    _mega_moe_frees_decline(
+                        ["FREE_SHARED_ORIG"],
+                        "shared expert fused before allocate_mega_moe_buffers (prebuilt copy)",
+                    )
+            elif free_orig:
+                _mega_moe_frees_decline(
+                    ["FREE_SHARED_ORIG"],
+                    f"shared expert not fused in-kernel (routed layout {layout})",
+                )
             buf = _mega_moe_buffer(module)
             buffers[id(buf)] = buf
         elif callable(getattr(module, "mega_moe_buffer", None)) and (
@@ -1053,6 +1103,10 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             buf = module.allocate_mega_moe_buffer()
             if buf is not None:
                 buffers[id(buf)] = buf
+    if free_orig and not to_free:
+        _mega_moe_frees_decline(["FREE_SHARED_ORIG"], "no shared-expert original to free")
+    if free_sf and not to_free_sf:
+        _mega_moe_frees_decline(["FREE_FALLBACK_SF"], "no routed fallback scales to free")
     if to_free or to_free_sf:
         _check_mega_moe_no_fallback_rows()
     if to_free:
@@ -1761,6 +1815,13 @@ def run_mega_routed_experts(
         dtype=output_dtype,
         device=hidden_states.device,
     )
+    fast_math = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_FAST_MATH.get()
+    if not fast_math:
+        _mega_moe_note_once(
+            "engage:FAST_MATH=0",
+            "MegaMoE fast_math OFF engaged (SGLANG_OPT_DEEPGEMM_MEGA_MOE_FAST_MATH=0: "
+            f"expf + IEEE division SwiGLU), first call {num_tokens} rows",
+        )
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms):
         deep_gemm.fp8_fp4_mega_moe(
             y,
@@ -1771,7 +1832,7 @@ def run_mega_routed_experts(
             shared_l2_weights=shared_l2_weights,
             activation=activation,
             activation_clamp=activation_clamp,
-            fast_math=envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_FAST_MATH.get(),
+            fast_math=fast_math,
             **mega_kwargs,
         )
     return y[:num_tokens]
