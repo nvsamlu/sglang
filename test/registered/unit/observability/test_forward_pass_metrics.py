@@ -1,3 +1,9 @@
+import os
+
+# These tests read the dp_attention_* / scheduler_stage families, which the campaign build registers only with
+# SGLANG_FULL_PROM_METRICS=1 (slim server metrics; test_slim_prom_metrics.py covers the slim default).
+os.environ.setdefault("SGLANG_FULL_PROM_METRICS", "1")
+
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 

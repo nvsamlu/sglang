@@ -1,6 +1,11 @@
 import json
 import os
 import tempfile
+
+# The launched server must register the dp_attention_* / scheduler_stage families, which the campaign build does
+# only with SGLANG_FULL_PROM_METRICS=1 (slim server metrics); the server inherits this process env.
+os.environ.setdefault("SGLANG_FULL_PROM_METRICS", "1")
+
 import unittest
 from typing import Dict, List
 

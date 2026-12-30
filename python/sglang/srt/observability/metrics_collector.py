@@ -55,6 +55,38 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class _NoopMetricFamily:
+    """Campaign slim server metrics (harness-7, lead 12-30): stands in for a heavy Prometheus family the campaign
+    build does not register (SGLANG_FULL_PROM_METRICS=1 registers it). Its children are itself and every update is a
+    no-op. The family is never constructed at all: in multiprocess mode any created child writes a .db file that the
+    exporter reads back on every scrape."""
+
+    def labels(self, *args, **kwargs):
+        return self
+
+    def observe(self, *args, **kwargs):
+        return None
+
+    def inc(self, *args, **kwargs):
+        return None
+
+    def dec(self, *args, **kwargs):
+        return None
+
+    def set(self, *args, **kwargs):
+        return None
+
+
+_NOOP_METRIC_FAMILY = _NoopMetricFamily()
+
+
+def _slim_family(cls):
+    """``cls`` when SGLANG_FULL_PROM_METRICS is set, else a constructor returning the shared no-op family."""
+    if envs.SGLANG_FULL_PROM_METRICS.get():
+        return cls
+    return lambda *args, **kwargs: _NOOP_METRIC_FAMILY
+
+
 @dataclass
 class QueueCount:
     """Holds both the total count and optional per-priority breakdown for a queue."""
@@ -688,13 +720,13 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.num_prefill_retries_total = counter(
             "sglang:num_prefill_retries_total", "Total number of prefill retries."
         )
-        self.kv_transfer_bootstrap_ms = Histogram(
+        self.kv_transfer_bootstrap_ms = _slim_family(Histogram)(
             name="sglang:kv_transfer_bootstrap_ms",
             documentation="Histogram of KV transfer bootstrap time in ms.",
             labelnames=labels.keys(),
             buckets=(1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500),
         )
-        self.kv_transfer_alloc_ms = Histogram(
+        self.kv_transfer_alloc_ms = _slim_family(Histogram)(
             name="sglang:kv_transfer_alloc_ms",
             documentation="Histogram of KV transfer allocation waiting time in ms.",
             labelnames=labels.keys(),
@@ -809,7 +841,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Request latency
         # =================================================================
-        self.queue_time = Histogram(
+        self.queue_time = _slim_family(Histogram)(
             name="sglang:queue_time_seconds",
             documentation="Histogram of queueing time in seconds.",
             labelnames=labels.keys(),
@@ -856,7 +888,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 3000,
             ],
         )
-        self.per_stage_req_latency_seconds = Histogram(
+        self.per_stage_req_latency_seconds = _slim_family(Histogram)(
             name="sglang:per_stage_req_latency_seconds",
             documentation="The latency of each stage of requests.",
             # captures latency in range [1ms - ~1191s]
@@ -1043,7 +1075,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             "sglang:scheduler_process_cpu_seconds_total",
             "Total CPU time consumed by the scheduler process across all threads.",
         )
-        self.scheduler_stage_seconds_total = Counter(
+        self.scheduler_stage_seconds_total = _slim_family(Counter)(
             name="sglang:scheduler_stage_seconds_total",
             documentation=(
                 "Total scheduler-loop wall time exclusively attributed to each stage."
@@ -1092,7 +1124,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=list(labels.keys()) + ["category", "num_prefill_ranks"],
         )
-        self.dp_attention_tokens_total = Counter(
+        self.dp_attention_tokens_total = _slim_family(Counter)(
             name="sglang:dp_attention_tokens_total",
             documentation=(
                 "Tokens of MLP-sync steps on this DP rank. kind=scheduled: tokens "
@@ -1102,7 +1134,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=list(labels.keys()) + ["kind"],
         )
-        self.dp_attention_steps_total = Counter(
+        self.dp_attention_steps_total = _slim_family(Counter)(
             name="sglang:dp_attention_steps_total",
             documentation=(
                 "MLP-sync steps on this DP rank. rank_state=idle: this rank had no "
@@ -1110,7 +1142,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=list(labels.keys()) + ["rank_state"],
         )
-        self.dp_attention_pairs_total = Counter(
+        self.dp_attention_pairs_total = _slim_family(Counter)(
             name="sglang:dp_attention_pairs_total",
             documentation=(
                 "Causal (query, key) pairs attended by MLP-sync steps on this DP "
@@ -1125,7 +1157,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=list(labels.keys()) + ["kind"],
         )
-        self.dp_attention_token_imbalance_ratio = Histogram(
+        self.dp_attention_token_imbalance_ratio = _slim_family(Histogram)(
             name="sglang:dp_attention_token_imbalance_ratio",
             documentation=(
                 "Per MLP-sync step, max tokens over mean tokens across the DP "
@@ -1152,7 +1184,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 60.0,
             ),
         )
-        self.dp_attention_sync_wait_seconds = Histogram(
+        self.dp_attention_sync_wait_seconds = _slim_family(Histogram)(
             name="sglang:dp_attention_sync_wait_seconds",
             documentation=(
                 "Wall time of this DP rank's scheduler MLP-sync all-gather per step. "

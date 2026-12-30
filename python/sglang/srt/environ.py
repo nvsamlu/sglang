@@ -1925,6 +1925,12 @@ class Envs:
     # maps cached by the launcher) instead of one lane-serialized bulk copy per row. Any 8-head launch. Bitwise. Read
     # per call at capture (set_internal_state key l3cmb1_attn bit 2 recaptures). Off = stock.
     SGLANG_L3CMB1_G4 = EnvBool(False)
+    # Campaign slim server metrics (harness-7 / lead 12-30): the campaign build does NOT register the heavy scheduler
+    # Prometheus families (per_stage_req_latency_seconds, scheduler_stage_seconds_total, queue_time_seconds,
+    # kv_transfer_{bootstrap,alloc}_ms, dp_attention_*), which made ~60 % of aiperf's server_metrics_export.json and
+    # its post-window processing tail. Kept: every spec counter, num_running_reqs, num_queue_reqs,
+    # e2e_request_latency_seconds, prefill_effective_tokens_total and the rest. 1 = register them all (dev diagnosis).
+    SGLANG_FULL_PROM_METRICS = EnvBool(False)
     # hop-1 (campaign) push AR early tail and K2b router aux split. The C++ launchers read these with getenv at
     # every host launch (launch.cuh push_ar_early_tail, router_k2b.cuh k2b_aux_split; nonzero = on), so a CUDA
     # graph keeps the value of its capture. Declared here so the push_ar_early_tail / k2b_aux_split
