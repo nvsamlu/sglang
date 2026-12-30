@@ -866,6 +866,55 @@ def _mark_fused_shared_weight_cache_error(target) -> None:
         target._derived_weight_cache_error = _FUSED_SHARED_WEIGHT_UPDATE_ERROR
 
 
+def _log_mega_moe_mem_census(model: torch.nn.Module) -> None:
+    """SGLANG_OPT_DEEPGEMM_MEGA_MOE_MEM_CENSUS: resident bytes of the MegaMoE layers by kind, each storage counted
+    once (in the first kind that reaches it, in the order below)."""
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+    seen = set()
+    kinds = {}
+
+    def add(kind, t):
+        if not isinstance(t, torch.Tensor) or t.numel() == 0 or not t.is_cuda:
+            return
+        st = t.untyped_storage()
+        if st.data_ptr() in seen:
+            return
+        seen.add(st.data_ptr())
+        kinds[kind] = kinds.get(kind, 0) + st.nbytes()
+
+    num_layers = 0
+    for module in model.modules():
+        if not isinstance(module, DeepseekV2MoE) or not is_mega_moe_experts_ready(
+            module.experts
+        ):
+            continue
+        num_layers += 1
+        ex = module.experts
+        add("routed_utccp_sf", getattr(ex, "mega_w13_weight_scale_utccp", None))
+        add("routed_utccp_sf", getattr(ex, "mega_w2_weight_scale_utccp", None))
+        for pname, p in ex.named_parameters(recurse=False):
+            add("routed_sf" if "scale" in pname else "routed_w", p.data)
+        for t in tuple(getattr(ex, "mega_l1_weights", None) or ()) + tuple(
+            getattr(ex, "mega_l2_weights", None) or ()
+        ):
+            add("routed_mega_extra", t)
+        # The MegaMoE shared L2 weight aliases down_proj's storage, so it is counted here.
+        for t in tuple(module.mega_shared_l1_weights or ()) + tuple(
+            module.mega_shared_l2_weights or ()
+        ):
+            add("shared_mega", t)
+        se = getattr(module, "shared_experts", None)
+        if se is not None:
+            for pname, p in se.named_parameters():
+                add("shared_orig_sf" if "scale" in pname else "shared_orig_w", p.data)
+    logger.info(
+        f"MegaMoE mem census: {num_layers} layers, "
+        + ", ".join(f"{k}={v / (1 << 30):.3f} GB" for k, v in sorted(kinds.items()))
+        + f", memory_allocated={torch.cuda.memory_allocated() / (1 << 30):.2f} GB"
+    )
+
+
 def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
     KV budget charges them like the weights rather than the runtime slack."""
@@ -876,6 +925,13 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
 
     buffers = {}
     shared_cache = {}
+    # SGLANG_OPT_DEEPGEMM_MEGA_MOE_FREE_SHARED_ORIG: gate_up originals to free once every layer has been fused
+    # (freed only after the loop, so a layer tied to an earlier one still passes the canonical-layout check).
+    free_orig = (
+        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_FREE_SHARED_ORIG.get()
+        and not _is_mega_moe_localization_enabled()
+    )
+    to_free = {}
     for module in model.modules():
         if isinstance(module, DeepseekV2MoE) and is_mega_moe_experts_ready(
             module.experts
@@ -895,6 +951,16 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
                     shared_cache[skey] = shared
                 module.mega_shared_l1_weights, module.mega_shared_l2_weights = shared
                 _mark_fused_shared_weight_cache_error(module)
+                if free_orig:
+                    # L1 is an interleaved copy, so the gate_up original only serves the forward_normal
+                    # fallback (L2 aliases down_proj's storage, which therefore stays). Without it the layer
+                    # has no fallback: rows above NUM_MAX_TOKENS_PER_RANK assert in should_use_mega_moe.
+                    assert (
+                        shared[0][0].untyped_storage().data_ptr()
+                        != gu.weight.data.untyped_storage().data_ptr()
+                    )
+                    to_free[id(gu.weight)] = gu.weight
+                    module.experts._mega_moe_no_fallback = True
             elif (
                 module.mega_shared_l1_weights is not None
                 and should_fuse_mega_moe_shared_experts(module)
@@ -912,6 +978,16 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             buf = module.allocate_mega_moe_buffer()
             if buf is not None:
                 buffers[id(buf)] = buf
+    if to_free:
+        freed = 0
+        for p in to_free.values():
+            freed += p.data.numel() * p.data.element_size()
+            p.data = p.data.new_empty(0)
+        torch.cuda.empty_cache()
+        logger.info(
+            f"MegaMoE freed {len(to_free)} shared-expert gate_up originals "
+            f"({freed / (1 << 30):.2f} GB; FREE_SHARED_ORIG, no forward_normal fallback)"
+        )
     num_fused = sum(
         isinstance(m, DeepseekV2MoE) and m.mega_shared_l1_weights is not None
         for m in model.modules()
@@ -924,6 +1000,8 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             f"{len(buffers)}, "
             f"{sum(b.buffer.nbytes for b in buffers.values()) / (1 << 30):.2f} GB"
         )
+    if envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_MEM_CENSUS.get():
+        _log_mega_moe_mem_census(model)
     hf_config = getattr(model, "config", None)
     if getattr(model, "_derived_weight_cache_error", None) is None and (
         buffers or _config_has_routed_experts(hf_config)

@@ -2444,6 +2444,14 @@ class Envs:
     # ex2 / rcp SwiGLU (the historical hard-coded value); False compiles DeepGEMM's kFastMath=false
     # variant (expf + IEEE division). Read per call; captured graphs keep the value they were captured with.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_FAST_MATH = EnvBool(True)
+    # Free the in-kernel shared expert's original gate_up weight after its MegaMoE (interleaved) copy is built, and
+    # drop the non-mega fallback of those layers: more than NUM_MAX_TOKENS_PER_RANK rows per rank then asserts
+    # instead of running forward_normal. For deployments whose per-rank rows are bounded by the cap (CP prefill
+    # at chunk <= cap x attn_cp_size). The down_proj weight is shared with the MegaMoE L2 copy, so it stays.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_FREE_SHARED_ORIG = EnvBool(False)
+    # Log, on rank 0 after the MegaMoE buffers are allocated, the resident bytes of the MegaMoE layers' weights by
+    # kind (routed weights / scales / UTCCP scales, shared originals, MegaMoE shared copies), deduplicated by storage.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_MEM_CENSUS = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     # Under --enable-eplb (static dispatch, MegaMoE fp8 in-kernel load count): GLM-5's fused
     # sigmoid top-k + MegaMoE pre-dispatch applies the logical -> physical map itself (bitwise
