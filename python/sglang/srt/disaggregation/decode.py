@@ -4701,6 +4701,12 @@ class SchedulerDisaggregationDecodeMixin:
             if ret is not None and ret.is_empty():
                 ret = None
 
+        # b2cap-1: decode-step batch-size histogram, only while an admission cap
+        # object exists (boot flag or runtime key); None on the default path.
+        admit_cap = getattr(self, "disagg_decode_admit_cap", None)
+        if ret is not None and admit_cap is not None:
+            admit_cap.on_step(ret.batch_size())
+
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:
             set_schedule_time_batch(ret)

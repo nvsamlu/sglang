@@ -1027,6 +1027,10 @@ class Envs:
     # Enable deferred decode pre-allocation and non-blocking admission under
     # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
+    # b2cap-1: with --disaggregation-decode-admission-cap and a max wait, read the
+    # max-wait clock (and MAX-reduce it over the attention TP / CP CPU groups) on
+    # every N-th held scheduler iteration only. 1 (default) = every held iteration.
+    SGLANG_DECODE_ADMIT_GUARD_EVERY = EnvInt(1)
     # Capture a seedless ("no_dsa_seed") EAGLE draft CUDA graph variant on CUDA
     # disaggregated decode so newly admitted batches without step-0 DSA seeds
     # avoid eager fallback; set False to opt out.

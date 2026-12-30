@@ -72,12 +72,19 @@ class SchedulerInternalStateController:
             self._add_pfk5_glue,
             self._add_pfk8_ag,
             self._add_session_demote,
+            self._add_decode_admit_cap,
         ):
             contribute(state)
         # A bound signal handler is not msgpack-serializable, and no reader
         # consumes it.
         state.pop("custom_sigquit_handler", None)
         return GetInternalStateReqOutput(internal_state=msgspec_to_builtins(state))
+
+    def _add_decode_admit_cap(self, state: Dict[str, Any]) -> None:
+        # b2cap-1: PD decode admission cap counters (only while the object exists).
+        cap = getattr(self.scheduler, "disagg_decode_admit_cap", None)
+        if cap is not None:
+            state["decode_admit_cap"] = cap.summary()
 
     def _add_session_demote(self, state: Dict[str, Any]) -> None:
         demoter = getattr(self.scheduler.tree_cache, "session_demoter", None)
@@ -400,7 +407,94 @@ class SchedulerInternalStateController:
             "session_demote": _UpdateHandler(
                 self._validate_session_demote, self._apply_session_demote
             ),
+            # b2cap-1: PD decode admission cap (--disaggregation-decode-admission-cap /
+            # -max-wait-ms / SGLANG_DECODE_ADMIT_GUARD_EVERY) at runtime; host-side only.
+            "decode_admit_cap": _UpdateHandler(
+                self._validate_decode_admit, self._apply_decode_admit
+            ),
+            "decode_admit_max_wait_ms": _UpdateHandler(
+                self._validate_decode_admit, self._apply_decode_admit
+            ),
+            "decode_admit_guard_every": _UpdateHandler(
+                self._validate_decode_admit, self._apply_decode_admit
+            ),
         }
+
+    def _validate_decode_admit(self, key: str, value: Any) -> None:
+        """b2cap-1 runtime switches for the PD decode admission cap (admit_cap.py):
+        decode_admit_cap: integer in [0, max_running_requests] (0 = off);
+        decode_admit_max_wait_ms: number >= 0, or -1 for no guard;
+        decode_admit_guard_every: integer in [1, 100000].
+        Only on a PD decode server, without PP or decode host receive (as the boot
+        flag), with control requests broadcast over the TP group so every rank
+        applies the change at the same scheduler iteration. Allowed while requests
+        run: the switch only changes which waiting requests the next batch
+        selection admits, the same on every rank; no graph or kernel changes."""
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.runtime_context import get_disagg, is_control_broadcast_local
+
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise UpdateRejected(f"{key} must be a number, got {value!r}.")
+        if key == "decode_admit_cap":
+            upper = self.scheduler.max_running_requests
+            if value != int(value) or not 0 <= value <= upper:
+                raise UpdateRejected(
+                    f"{key} must be an integer in [0, {upper}], got {value!r}."
+                )
+        elif key == "decode_admit_max_wait_ms":
+            if value != -1 and value < 0:
+                raise UpdateRejected(
+                    f"{key} must be >= 0 ms, or -1 for no guard, got {value!r}."
+                )
+        elif value != int(value) or not 1 <= value <= 100000:
+            raise UpdateRejected(
+                f"{key} must be an integer in [1, 100000], got {value!r}."
+            )
+        if self.scheduler.disaggregation_mode != DisaggregationMode.DECODE:
+            raise UpdateRejected(f"{key} needs a PD decode server.")
+        if get_parallel().pp_size > 1:
+            raise UpdateRejected(f"{key} does not support pipeline parallelism.")
+        if get_disagg().disaggregation_decode_host_receive_threshold < 1:
+            raise UpdateRejected(f"{key} does not support decode host receive.")
+        if is_control_broadcast_local():
+            raise UpdateRejected(
+                f"Updating {key} needs control requests broadcast over the TP group; "
+                "start without --enable-dp-attention-local-control-broadcast."
+            )
+
+    def _apply_decode_admit(self, key: str, value: Any) -> None:
+        import math
+
+        from sglang.srt.disaggregation.admit_cap import maybe_create_decode_admit_cap
+        from sglang.srt.runtime_context import get_disagg
+
+        scheduler = self.scheduler
+        cap = scheduler.disagg_decode_admit_cap
+        if cap is None:
+            # Off at boot: build a live object (k = 0 keeps it off) with the boot
+            # max wait; sync groups as the boot path (scheduler.py).
+            cap = maybe_create_decode_admit_cap(
+                k=0,
+                max_wait_ms=get_disagg().disaggregation_decode_admission_max_wait_ms,
+                sync_groups=[scheduler.attn_tp_cpu_group, scheduler.attn_cp_cpu_group],
+                log_stats=get_parallel().tp_rank == 0,
+                force=True,
+            )
+            scheduler.disagg_decode_admit_cap = cap
+        before = cap.summary()
+        if key == "decode_admit_cap":
+            cap.set_k(int(value))
+        elif key == "decode_admit_max_wait_ms":
+            cap.set_max_wait_s(math.inf if value == -1 else float(value) / 1e3)
+        else:
+            cap.set_guard_every(int(value))
+        after = cap.summary()
+        logger.info(
+            f"{key}: k {before['k']} -> {after['k']}, max_wait_ms "
+            f"{before['max_wait_ms']} -> {after['max_wait_ms']}, guard_every "
+            f"{before['guard_every']} -> {after['guard_every']}"
+        )
+        return None
 
     def _validate_session_demote(self, key: str, value: Any) -> None:
         """Measurement switch for same-server A/Bs of session demotion: sets the
