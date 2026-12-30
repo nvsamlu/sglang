@@ -20,6 +20,7 @@ import torch
 
 from sglang.srt.disaggregation import prefill as P
 from sglang.srt.disaggregation.common import conn as C
+from sglang.srt.disaggregation.fake.conn import FakeKVSender
 from sglang.srt.disaggregation.utils import filter_kv_indices_for_cp_rank
 
 
@@ -172,6 +173,11 @@ class TestLines(unittest.TestCase):
                     self.assertTrue(P._send_takes_host_indices(_sender(True, 1, True, cp_rank=2)))
                 self.assertFalse(P._send_takes_host_indices(_sender(True, 1, True), True))
                 self.assertFalse(P._send_takes_host_indices(_sender(True, 1, True), True))
+                # warmup / health-check requests: FakeKVSender, never a decline line
+                fake = FakeKVSender.__new__(FakeKVSender)
+                fake.kv_mgr = _sender(True, 1, True).kv_mgr
+                self.assertFalse(P._send_takes_host_indices(fake))
+                self.assertNotIn("sender takes no host-tensor indices", P._EC1_HIX["declined"])
                 self.assertFalse(P._send_takes_host_indices(_sender(False, 1, True)))
                 P._ec1_hix_count("host_sends")
                 P._ec1_hix_count("prefetch_used")

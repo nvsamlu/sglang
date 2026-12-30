@@ -211,7 +211,7 @@ def _send_takes_host_indices(sender, staging: bool = False) -> bool:
     SGLANG_EC1_CP_HOST_INDICES it takes host-tensor indices, since its CP filter
     (filter_kv_indices_for_cp_rank) slices by position and reads no value."""
     if not getattr(sender, "supports_host_tensor_indices", False):
-        if _ec1_hix_enabled():
+        if _ec1_hix_enabled() and not _ec1_hix_fake_sender(sender):
             _ec1_hix_decline("sender takes no host-tensor indices")
         return False
     kv_mgr = sender.kv_mgr
@@ -261,6 +261,14 @@ def ec1_hix_summary() -> dict:
         "declined": sorted(_EC1_HIX["declined"]),
         **_EC1_HIX["stats"],
     }
+
+
+def _ec1_hix_fake_sender(sender) -> bool:
+    """A FAKE_BOOTSTRAP_HOST request (server warmup, health checks) transfers nothing, so
+    its sender is not a hix decline (every boot's warmup request takes this path)."""
+    from sglang.srt.disaggregation.fake.conn import FakeKVSender
+
+    return isinstance(sender, FakeKVSender)
 
 
 def _ec1_hix_decline(reason: str) -> None:
