@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -20,6 +23,46 @@ _FB_LOGITS_ELEMS = 128 * 1024 * 1024
 _MAX_FB_SLOTS = 256
 _FAST_TIE_CAP = 1024
 _FB_LOGITS_SCRATCH: dict[int, torch.Tensor] = {}
+
+logger = logging.getLogger(__name__)
+
+# pfglue-1 site-2 fix (default off): SGLANG_PFGLUE1_FB_SCRATCH_POOL=1 allocates the persistent exact-fallback scratch
+# (the 512 MiB logits buffer and the aux buffers) in its own MemPool. Allocated lazily on the first exact-path call in
+# the default pool, the logits scratch split the cached ~2.3 GiB MoE workspace block, so the next MoE call cudaMalloc'd
+# a fresh 2.25 GiB segment, once per server (pfglue1-fix1 arm A, LONG1). Placement only: same buffers, same sizes,
+# same contents (zeros / written before read), same kernels (Q1).
+_PFGLUE1_FB_SCRATCH_POOL = os.environ.get("SGLANG_PFGLUE1_FB_SCRATCH_POOL", "0") == "1"
+_PFGLUE1_FB_POOLS: dict[int, object] = {}
+_PFGLUE1_FB_LOGGED: set = set()
+
+
+def _pfglue1_fb_note(key, msg: str, *args) -> None:
+    if key not in _PFGLUE1_FB_LOGGED:
+        _PFGLUE1_FB_LOGGED.add(key)
+        logger.warning(msg, *args)
+
+
+def _pfglue1_fb_alloc_ctx(dev_idx: int, what: str, nbytes: int):
+    """Context for (re)allocating the persistent fallback scratch: its own MemPool when the key is on."""
+    if not _PFGLUE1_FB_SCRATCH_POOL:
+        return contextlib.nullcontext()
+    if not (hasattr(torch.cuda, "MemPool") and hasattr(torch.cuda, "use_mem_pool")):
+        _pfglue1_fb_note("nopool", "pfglue1 fb-scratch-pool declined (no torch MemPool): dev %d", dev_idx)
+        return contextlib.nullcontext()
+    if torch.cuda.is_current_stream_capturing():
+        _pfglue1_fb_note("capturing", "pfglue1 fb-scratch-pool declined (stream capturing): dev %d %s", dev_idx, what)
+        return contextlib.nullcontext()
+    if torch.cuda.current_device() != dev_idx:
+        _pfglue1_fb_note("otherdev", "pfglue1 fb-scratch-pool declined (not the current device): dev %d current %d",
+                         dev_idx, torch.cuda.current_device())
+        return contextlib.nullcontext()
+    pool = _PFGLUE1_FB_POOLS.get(dev_idx)
+    if pool is None:
+        pool = torch.cuda.MemPool()
+        _PFGLUE1_FB_POOLS[dev_idx] = pool
+    _pfglue1_fb_note(("engaged", dev_idx, what), "pfglue1 fb-scratch-pool engaged: dev %d %s %.1f MiB (own MemPool)",
+                     dev_idx, what, nbytes / float(1 << 20))
+    return torch.cuda.use_mem_pool(pool)
 _FB_AUX_SCRATCH: dict[
     int,
     tuple[
@@ -33,7 +76,8 @@ def _fb_logits_scratch(device: torch.device, min_elems: int) -> torch.Tensor:
     buf = _FB_LOGITS_SCRATCH.get(dev_idx)
     need = max(_FB_LOGITS_ELEMS, min_elems)
     if buf is None or buf.numel() < need:
-        buf = torch.empty((need,), dtype=torch.float32, device=device)
+        with _pfglue1_fb_alloc_ctx(dev_idx, "logits", need * 4):
+            buf = torch.empty((need,), dtype=torch.float32, device=device)
         _FB_LOGITS_SCRATCH[dev_idx] = buf
     return buf
 
@@ -48,11 +92,13 @@ def _fb_aux_scratch(
     if entry is None or entry[0] < need_slots or entry[1] < topk:
         slots = max(need_slots, entry[0] if entry is not None else 0)
         cap_k = max(topk, entry[1] if entry is not None else 2048)
-        g_hist12 = torch.zeros((slots * 4096,), dtype=torch.int32, device=device)
-        g_meta = torch.zeros((slots * 4,), dtype=torch.int32, device=device)
-        g_counters = torch.zeros((slots * 4,), dtype=torch.int32, device=device)
-        g_ids = torch.empty((slots * cap_k,), dtype=torch.int32, device=device)
-        g_ties = torch.empty((slots * _FAST_TIE_CAP,), dtype=torch.int64, device=device)
+        aux_bytes = slots * (4096 * 4 + 4 * 4 + 4 * 4 + cap_k * 4 + _FAST_TIE_CAP * 8)
+        with _pfglue1_fb_alloc_ctx(dev_idx, "aux", aux_bytes):
+            g_hist12 = torch.zeros((slots * 4096,), dtype=torch.int32, device=device)
+            g_meta = torch.zeros((slots * 4,), dtype=torch.int32, device=device)
+            g_counters = torch.zeros((slots * 4,), dtype=torch.int32, device=device)
+            g_ids = torch.empty((slots * cap_k,), dtype=torch.int32, device=device)
+            g_ties = torch.empty((slots * _FAST_TIE_CAP,), dtype=torch.int64, device=device)
         entry = (slots, cap_k, g_hist12, g_meta, g_counters, g_ids, g_ties)
         _FB_AUX_SCRATCH[dev_idx] = entry
     return entry[2], entry[3], entry[4], entry[5], entry[6]
