@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dftd-1 <dftd-1@localhost>
+Date: Tue, 29 Dec 2026 01:28:42 -0800
+Subject: [PATCH 7/7] mega_moe: wider decode BLOCK_M for MXFP8FP4 at <=16 local
+ experts
+
+dftd-1's decode tile rule (dftd/patches/dg-bm-decode.patch): 128 rows at
+24 < expected <= 48 and 192 rows (32/8 store rows) at 48 < expected <= 128
+when num_experts <= 16 * num_ranks (DEP16 and wider). fp8xfp8 maps to
+MmaKind::MXFP8FP4, so it fires on the served GLM-5.4 path.
+
+engine-1: DG_MEGA_MOE_DECODE_WIDE_TILE=0 turns the rule off for A/B
+(default on).
+---
+ csrc/jit_kernels/heuristics/mega_moe.hpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index 5590c75..b21dbfd 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -297,6 +297,21 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
+         if (allow_block_m_256 and can_use_block_m_256(mma_kind) and num_expected_tokens >= 256)
+             block_m = 256;
+     }
++    // MXFP8FP4 decode with <= 16 local experts (DEP16-64): real routing puts 7-10x the mean rows on hub experts
++    // and 1.4-1.8x the mean rows on the busiest rank, so a tile sized to the mean spills them into extra M blocks.
++    // Keyed on shape only. 1-GPU replay of captured GLM-5.4 routing re-sharded to EP16/32/64, ms per cycle of
++    // 103 layers: 128 rows at 32 expected (DEP32 B4 -0.55, DEP64 B2 -0.15 vs 64 rows) and 52 expected (DEP16 B13
++    // -1.15); 192 rows at 64 / 76 expected (DEP16 B16 -0.08, B19 -0.22 vs 128). At <= 24 expected (DEP32 B2,
++    // DEP64 B1) 64 rows stay: 128 measured +0.01..+0.15 on the served path.
++    // `DG_MEGA_MOE_DECODE_WIDE_TILE=0` restores the mean-sized tile (A/B switch; default on).
++    bool decode_wide_tile = false;
++    if (deep_jit::get_env<int>("DG_MEGA_MOE_DECODE_WIDE_TILE", 1) != 0 and
++        mma_kind == MmaKind::MXFP8FP4 and num_experts <= 16 * num_ranks and
++        num_expected_tokens > 24 and num_expected_tokens <= 128) {
++        const int wide = num_expected_tokens <= 48 ? 128 : 192;
++        decode_wide_tile = block_m < wide;
++        block_m = std::max(block_m, wide);
++    }
+ 
+     // Must divide `WG_BLOCK_M` (= block_m / 2), which pins each arm: 240 -> 120 and
+     // 128 -> 64 cannot take 48, 192 -> 96 can and halves its store iterations.
+@@ -304,6 +319,9 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
+     int store_block_m_l1 = block_m <= 16 ? 8 : block_m <= 64 ? 16 : block_m <= 128 ? 32 : block_m <= 192 ? 48 :
+                            mma_kind == MmaKind::MXFP8FP4 ? 24 : 40;
+     int store_block_m_l2 = (block_m == 240 and mma_kind == MmaKind::MXFP8FP4) ? 8 : store_block_m_l1;
++    // The decode 192-row tile was measured with 32 / 8 store rows (48 / 48 not measured)
++    if (decode_wide_tile and block_m == 192)
++        store_block_m_l1 = 32, store_block_m_l2 = 8;
+     int block_k = 128 * 8 / get_element_bits(mma_kind);
+     int cluster_size = 2, num_epilogue_warpgroups = 2;
+ 

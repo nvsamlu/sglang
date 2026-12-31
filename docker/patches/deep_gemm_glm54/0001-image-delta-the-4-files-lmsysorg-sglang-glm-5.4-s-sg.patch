@@ -1,0 +1,442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: engine-1 <engine-1@localhost>
+Date: Mon, 28 Dec 2026 13:53:48 -0800
+Subject: [PATCH 1/7] image delta: the 4 files lmsysorg/sglang:glm-5.4's
+ sgl-deep-gemm 0.3.0 carries on top of v0.3.0 (9e63a8d8dc)
+
+The image's deep_gemm package (installed from a local wheel, version 0.3.0, no commit) equals this repo's
+sgl_deep_gemm build of 9e63a8d8dc (deep_gemm/ + sgl_deep_gemm overlay + cutlass 2c85f497 cute/cutlass headers +
+DeepJIT 6e4bba88 headers, all tree-hash identical) except these 4 files, taken verbatim from the image:
+  deep_gemm/include/deep_gemm/common/types.cuh                       (blob efad65f9, = c95527e's)
+  deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh (blob 7463586c)
+  deep_gemm/include/deep_gemm/scheduler/mega_moe/inference.cuh       (blob 19b30a99)
+  deep_gemm/mega/__init__.py                                         (blob c566479b)
+---
+ deep_gemm/include/deep_gemm/common/types.cuh  |   4 +-
+ .../sm100_fp8_fp4_mega_moe_inference.cuh      |  38 ++-
+ .../scheduler/mega_moe/inference.cuh          | 232 +++++++++++++++++-
+ deep_gemm/mega/__init__.py                    |  18 +-
+ 4 files changed, 268 insertions(+), 24 deletions(-)
+
+diff --git a/deep_gemm/include/deep_gemm/common/types.cuh b/deep_gemm/include/deep_gemm/common/types.cuh
+index 301c2a4..efad65f 100644
+--- a/deep_gemm/include/deep_gemm/common/types.cuh
++++ b/deep_gemm/include/deep_gemm/common/types.cuh
+@@ -38,13 +38,15 @@ enum class MegaMoEWeightLayout {
+     GateUpBlock8        = 0,
+     // TRT-LLM `shuffle_matrix_a` order. L1 per 16 pairs: [u0 u2 .. u14, g0 g2 .. g14, u1 u3 .. u15, g1 g3 .. g15].
+     // L2: in each 32-row group, row 8 * i1 + i2 holds row 4 * i2 + i1. BF16 weights are also K-blocked,
+-    // `[E, K / 64, N, 64]`. SFs in CUTLASS 128x4 atoms.
++    // `[E, K / 64, N, 64]`. SFs in CUTLASS 128x4 atoms. NVFP4, FP8xFP8 (FlashInfer trtllm-gen MXFP8) or BF16.
+     RowShuffled         = 1,
+     // L1 [g0 u0 g1 u1 ..], L2 rows plain, SFs in CUTLASS 128x4 atoms.
+     GateUpInterleaved   = 2,
+     // FlashInfer CuTe DSL swap-AB order. L1 per 16 pairs: [u0 .. u15, g0 .. g15]. L2 rows plain,
+     // SFs in CUTLASS 128x4 atoms.
+     UpGateBlock16       = 3,
++    // Checkpoint order: L1 [g0 .. g(I - 1), u0 .. u(I - 1)], L2 rows plain, SFs as `GateUpBlock8`; FP8xFP8 only.
++    GateUpConcat        = 4,
+ };
+ 
+ // SM10x architecture variants
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh
+index ba0572f..7463586 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh
+@@ -273,6 +273,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     constexpr bool kUseShuffledWeights = kWeightLayout == MegaMoEWeightLayout::RowShuffled;
+     constexpr bool kUseUpGateBlock16 = kWeightLayout == MegaMoEWeightLayout::UpGateBlock16;
+     constexpr bool kUseInterleavedWeights = kWeightLayout == MegaMoEWeightLayout::GateUpInterleaved or kUseUpGateBlock16;
++    constexpr bool kUseConcatWeights = kWeightLayout == MegaMoEWeightLayout::GateUpConcat;
+     constexpr bool kUseSitu = kActivation == MegaMoEActivation::SiTU;
+     constexpr bool kUsePowLU = kActivation == MegaMoEActivation::PowLU3p5;
+     constexpr bool kUseReLU2 = kActivation == MegaMoEActivation::ReLU2;
+@@ -304,8 +305,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                       kActivationClamp == cute::numeric_limits<float>::infinity()),
+                      "ReLU2 requires MXFP8FP4 (gran_k=32), gate_up_block8 weights, no shared experts, and no clamp");
+     DG_STATIC_ASSERT(not kUseShuffledWeights or
+-                     (kMmaKind == MmaKind::NVFP4 and kNumSharedExperts == 0),
+-                     "TRT weight layout requires routed NVFP4 experts");
++                     (kNumSharedExperts == 0 and
++                      (kMmaKind == MmaKind::NVFP4 or (kMmaKind == MmaKind::MXFP8FP4 and
++                                                      cute::is_same_v<weight_dtype_t, cutlass::float_e4m3_t>))),
++                     "TRT weight layout requires routed NVFP4 or FP8xFP8 experts");
++    DG_STATIC_ASSERT(not kUseConcatWeights or
++                     (kMmaKind == MmaKind::MXFP8FP4 and kIsGated and
++                      cute::is_same_v<weight_dtype_t, cutlass::float_e4m3_t>),
++                     "Gate/up concatenated weight layout requires gated FP8xFP8 experts");
+     DG_STATIC_ASSERT(not kUseInterleavedWeights or
+                      (kNumSharedExperts == 0 and
+                       (kMmaKind == MmaKind::NVFP4 or (kMmaKind == MmaKind::MXFP8FP4 and
+@@ -1622,8 +1629,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                             shared_storage.full_barriers[stage_idx].arrive(0u);
+                         }
+                     } else if (task_info.is_shared()) {
+-                        tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 4>(
+-                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
++                        if (kUseConcatWeights and task_info.block_phase == sched::BlockPhase::SharedLinear1) {
++                            // `[gate; up]` rows, read like a routed expert's (the shared expert is expert 0 of its own tensor)
++                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 5>(
++                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, 0u, 0u, n_idx / 16, 0u);
++                        } else {
++                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 4>(
++                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
++                        }
+                         if (load_sfb) {
+                             tma::copy<BLOCK_N, 1, 0>(
+                                 tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
+@@ -1643,6 +1656,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                                 tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleK64Mode, cutlass::float_e2m1_t, 4, kWeightEvictNormal>(
+                                     tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<cutlass::float_e2m1_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
+                             }
++                        } else if (kUseConcatWeights and task_info.block_phase == sched::BlockPhase::Linear1) {
++                            if (reuse_weights_in_l2) {
++                                tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5, kWeightEvictLast>(
++                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, 0u, 0u, n_idx / 16, expert_idx);
++                            } else {
++                                tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5, kWeightEvictNormal>(
++                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, 0u, 0u, n_idx / 16, expert_idx);
++                            }
+                         } else if (reuse_weights_in_l2) {
+                             tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kWeightEvictLast>(
+                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
+@@ -2516,7 +2537,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                                         static_cast<uint8_t>(packed >> (t * 8));
+                                 }
+                             } else {
+-                                const auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
++                                auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
++                                if constexpr (kUseShuffledWeights) {
++                                    // Row-shuffled L1: lane group `r` holds channels (2r, 2r + 1) of its warp, the store takes (r, r + 8)
++                                    const uint32_t src_lane = (lane_idx / 8) * 4 + lane_idx % 4;
++                                    const uint32_t lo = __shfl_sync(0xffffffff, fp8x4_values.__x, src_lane);
++                                    const uint32_t hi = __shfl_sync(0xffffffff, fp8x4_values.__x, src_lane + 16);
++                                    fp8x4_values.__x = __byte_perm(lo, hi, (lane_idx / 4) % 2 ? 0x7632 : 0x5410);
++                                }
+ 
+                                 // STSM
+                                 uint32_t row = lane_idx;
+diff --git a/deep_gemm/include/deep_gemm/scheduler/mega_moe/inference.cuh b/deep_gemm/include/deep_gemm/scheduler/mega_moe/inference.cuh
+index 7e25d88..19b30a9 100644
+--- a/deep_gemm/include/deep_gemm/scheduler/mega_moe/inference.cuh
++++ b/deep_gemm/include/deep_gemm/scheduler/mega_moe/inference.cuh
+@@ -263,9 +263,7 @@ struct MegaMoEScheduler {
+     static constexpr uint32_t kNumSchedL1WavesDone = 0xffffffffu;
+     uint32_t num_sched_l1_waves = 0;
+ 
+-    // Locality domain affinity. When a queue is drained, we try work stealing to ensure load balancing.
+-    // But when there are few tasks, we disable work stealing to avoid cross-die latency.
+-    static constexpr uint32_t kNumMinStealWaves = 2;
++    // Locality domain affinity: prefer the SM's own domain and steal from the peer when drained.
+     DG_STATIC_ASSERT(kNumLocalityDomains == 1 or kNumLocalityDomains == kNumDeviceLocalityDomains, "Invalid locality domain count");
+     DG_STATIC_ASSERT(kNumL1Clusters % kNumLocalityDomains == 0 and kNumL2Clusters % kNumLocalityDomains == 0, "Each domain must take whole clusters");
+     uint32_t sm_locality_domain_idx = 0;
+@@ -531,33 +529,243 @@ struct MegaMoEScheduler {
+         return true;
+     }
+ 
++    static CUTLASS_DEVICE uint32_t load_task_count_uniform(const uint32_t* task_count_ptr) {
++        uint32_t count = 0;
++        const auto [is_leader, leader_lane_idx] = cute::elect_one_leader_sync();
++        if (is_leader)
++            count = ptx::ld_volatile(task_count_ptr);
++        return ptx::exchange(count, leader_lane_idx);
++    }
++
++    template <uint32_t kNumClusters>
++    static CUTLASS_DEVICE bool try_claim_bounded_task_idx(
++        const uint32_t* task_count_ptr, const uint32_t& locality_domain_idx, const uint32_t& limit_tasks,
++        uint32_t& m_block_idx, uint32_t& local_n_cluster_idx, uint32_t& domain_idx) {
++        constexpr uint32_t kNumLocalClusters = kNumClusters / kNumLocalityDomains;
++        uint32_t task_idx = limit_tasks;
++        const auto [is_leader, leader_lane_idx] = cute::elect_one_leader_sync();
++        if (is_leader) {
++            const uint32_t* ptr = task_count_ptr + locality_domain_idx;
++            uint32_t cur = ptx::ld_volatile(ptr);
++            while (cur < limit_tasks) {
++                uint32_t prev = 0;
++                asm volatile("atom.global.cas.b32 %0, [%1], %2, %3;" : "=r"(prev) : "l"(ptr), "r"(cur), "r"(cur + 1u));
++                if (prev == cur) {
++                    task_idx = cur;
++                    break;
++                }
++                cur = prev;
++            }
++        }
++        task_idx = ptx::exchange(task_idx, leader_lane_idx);
++        if (task_idx >= limit_tasks)
++            return false;
++        m_block_idx = task_idx / kNumLocalClusters;
++        local_n_cluster_idx = task_idx % kNumLocalClusters;
++        domain_idx = locality_domain_idx;
++        return true;
++    }
++
++    CUTLASS_DEVICE void get_chunk_range(const uint32_t& linear_m_block,
++                                        uint32_t& chunk_start_block,
++                                        uint32_t& chunk_end_block) const {
++        chunk_start_block = linear_m_block;
++        chunk_end_block = linear_m_block + 1u;
++        if constexpr (kSwizzleGroupM > 1u) {
++            constexpr uint32_t kGroupM = kSwizzleGroupM;
++            const uint32_t lane_idx = ptx::get_lane_idx();
++            uint32_t block_offset = 0;
++            #pragma unroll
++            for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
++                const uint32_t slot_idx = i * 32 + lane_idx;
++                const uint32_t num_tokens = stored_num_tokens_per_expert[i];
++                const uint32_t num_m_blocks = math::ceil_div(num_tokens, BLOCK_M);
++                const uint32_t inclusive_num_m_blocks = math::warp_inclusive_sum(num_m_blocks, lane_idx);
++                const uint32_t lane_pool_block_offset = block_offset + inclusive_num_m_blocks - num_m_blocks;
++                const bool is_owner = slot_idx < kNumExpertsPerRank and
++                    linear_m_block >= lane_pool_block_offset and linear_m_block < lane_pool_block_offset + num_m_blocks;
++                const uint32_t owner_mask = __ballot_sync(0xffffffff, is_owner);
++                if (owner_mask) {
++                    const uint32_t owner_lane_idx = static_cast<uint32_t>(__ffs(owner_mask) - 1);
++                    const uint32_t owner_m_block_idx = linear_m_block - lane_pool_block_offset;
++                    const uint32_t chunk_m_start = (owner_m_block_idx / kGroupM) * kGroupM;
++                    const uint32_t chunk_m_size = is_owner ? cute::min(kGroupM, num_m_blocks - chunk_m_start) : 1u;
++                    chunk_start_block = ptx::exchange(lane_pool_block_offset + chunk_m_start, owner_lane_idx);
++                    chunk_end_block = ptx::exchange(lane_pool_block_offset + chunk_m_start + chunk_m_size, owner_lane_idx);
++                }
++                block_offset += ptx::exchange(inclusive_num_m_blocks, 31);
++            }
++        }
++    }
++
++    CUTLASS_DEVICE bool is_chunk_ring_ready(const uint32_t& chunk_start_block,
++                                            const uint32_t& chunk_end_block) const {
++        uint32_t ready = 1u;
++        const auto [is_leader, leader_lane_idx] = cute::elect_one_leader_sync();
++        if (is_leader) {
++            for (uint32_t p = chunk_start_block; p < chunk_end_block; ++ p) {
++                if (p >= kNumRingBlocks) {
++                    const uint32_t expected = kNumL2BlockNs * (p / kNumRingBlocks);
++                    if (ptx::ld_acq(workspace.get_l2_empty_count_ptr(p % kNumRingBlocks)) < expected) {
++                        ready = 0u;
++                        break;
++                    }
++                }
++            }
++        }
++        return ptx::exchange(ready, leader_lane_idx) != 0u;
++    }
++
++    template <uint32_t kNumLocalClusters>
++    CUTLASS_DEVICE uint32_t pick_balanced_domain_wrapping(const uint32_t& local_idx,
++                                                          const uint32_t& peer_idx,
++                                                          const uint32_t& total_local) const {
++        const uint32_t peer_domain = sm_locality_domain_idx ^ 1u;
++        if (local_idx >= total_local)
++            return peer_domain;
++        if (peer_idx < total_local and (local_idx / kNumLocalClusters) > (peer_idx / kNumLocalClusters))
++            return peer_domain;
++        return sm_locality_domain_idx;
++    }
++
++    CUTLASS_DEVICE bool try_claim_ring_safe_l1(const uint32_t& target_domain, const uint32_t& max_tasks,
++                                               uint32_t& m_block_idx, uint32_t& local_n_cluster_idx, uint32_t& domain_idx) const {
++        constexpr uint32_t kNumLocalL1 = kNumL1Clusters / kNumLocalityDomains;
++        const uint32_t cur = load_task_count_uniform(workspace.get_l1_task_count_ptr() + target_domain);
++        if (cur >= max_tasks)
++            return false;
++        uint32_t cs = 0, ce = 0;
++        get_chunk_range(cur / kNumLocalL1, cs, ce);
++        if (not is_chunk_ring_ready(cs, ce))
++            return false;
++        const uint32_t limit = cute::min(max_tasks, ce * kNumLocalL1);
++        return try_claim_bounded_task_idx<kNumL1Clusters>(
++            workspace.get_l1_task_count_ptr(), target_domain, limit, m_block_idx, local_n_cluster_idx, domain_idx);
++    }
++
+     template <uint32_t kNumClusters>
+     CUTLASS_DEVICE bool get_next_task_idx(const uint32_t* task_count_ptr, const uint32_t& num_m_blocks,
+                                           uint32_t& m_block_idx, uint32_t& local_n_cluster_idx, uint32_t& domain_idx) const {
+         if (get_next_task_idx<kNumClusters>(task_count_ptr, sm_locality_domain_idx, num_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx))
+             return true;
+-        return kNumLocalityDomains > 1 and num_m_blocks * kNumClusters >= kNumMinStealWaves * (kNumSMs / 2) and
+-               get_next_task_idx<kNumClusters>(task_count_ptr, sm_locality_domain_idx ^ 1, num_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx);
++        if constexpr (kNumLocalityDomains > 1) {
++            constexpr uint32_t kNumLocalClusters = kNumClusters / kNumLocalityDomains;
++            const uint32_t peer_domain_idx = sm_locality_domain_idx ^ 1u;
++            if (load_task_count_uniform(task_count_ptr + peer_domain_idx) < num_m_blocks * kNumLocalClusters)
++                return get_next_task_idx<kNumClusters>(task_count_ptr, peer_domain_idx, num_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx);
++        }
++        return false;
+     }
+ 
+     CUTLASS_DEVICE task_info_t get_next_task() {
+         uint32_t m_block_idx, local_n_cluster_idx, domain_idx;
++        const bool ring_wraps = num_total_m_blocks > kNumRingBlocks;
+         while (true) {
+             if (num_sched_l1_waves != kNumSchedL1WavesDone and num_sched_l1_waves) {
+-                // One local L1 task per scheduler; globally this is one CTA-pair wave.
+-                -- num_sched_l1_waves;
++                if constexpr (kNumLocalityDomains > 1) {
++                    if (ring_wraps) {
++                        constexpr uint32_t kNumLocalL1 = kNumL1Clusters / kNumLocalityDomains;
++                        const uint32_t total_local_l1 = num_total_m_blocks * kNumLocalL1;
++                        const uint32_t peer_domain = sm_locality_domain_idx ^ 1u;
++                        const uint32_t local_l1_idx = load_task_count_uniform(workspace.get_l1_task_count_ptr() + sm_locality_domain_idx);
++                        const uint32_t peer_l1_idx = load_task_count_uniform(workspace.get_l1_task_count_ptr() + peer_domain);
++                        if (local_l1_idx >= total_local_l1 and peer_l1_idx >= total_local_l1) {
++                            num_sched_l1_waves = kNumSchedL1WavesDone;
++                            continue;
++                        }
++                        const uint32_t pref_l1 = pick_balanced_domain_wrapping<kNumLocalL1>(local_l1_idx, peer_l1_idx, total_local_l1);
++                        if (not try_claim_ring_safe_l1(pref_l1, total_local_l1, m_block_idx, local_n_cluster_idx, domain_idx) and
++                            not try_claim_ring_safe_l1(pref_l1 ^ 1u, total_local_l1, m_block_idx, local_n_cluster_idx, domain_idx)) {
++                            if (load_task_count_uniform(workspace.get_l1_task_count_ptr() + 0u) >= total_local_l1 and
++                                load_task_count_uniform(workspace.get_l1_task_count_ptr() + 1u) >= total_local_l1)
++                                num_sched_l1_waves = kNumSchedL1WavesDone;
++                            else
++                                num_sched_l1_waves = 0u;
++                            continue;
++                        }
++                        -- num_sched_l1_waves;
++                        return create_task<kNumL1Clusters>(BlockPhase::Linear1, m_block_idx, local_n_cluster_idx, domain_idx, L1_SHAPE_N, L1_SHAPE_K);
++                    }
++                }
+ 
+-                // No more L1 tasks
++                // Non-wrapping fast path (or single locality domain): hardware atomic_add with zero CAS overhead.
++                -- num_sched_l1_waves;
+                 if (not get_next_task_idx<kNumL1Clusters>(workspace.get_l1_task_count_ptr(), num_total_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx)) {
+                     num_sched_l1_waves = kNumSchedL1WavesDone;
+                     continue;
+                 }
+-
+-                // Create task
+                 return create_task<kNumL1Clusters>(BlockPhase::Linear1, m_block_idx, local_n_cluster_idx, domain_idx, L1_SHAPE_N, L1_SHAPE_K);
+             } else {
+-                if (not get_next_task_idx<kNumL2Clusters>(workspace.get_l2_task_count_ptr(), num_total_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx))
+-                    break;
++                if constexpr (kNumLocalityDomains > 1) {
++                    constexpr uint32_t kNumLocalL1 = kNumL1Clusters / kNumLocalityDomains;
++                    constexpr uint32_t kNumLocalL2 = kNumL2Clusters / kNumLocalityDomains;
++                    const uint32_t total_local_l2 = num_total_m_blocks * kNumLocalL2;
++                    const uint32_t peer_domain = sm_locality_domain_idx ^ 1u;
++                    const uint32_t local_l2_idx = load_task_count_uniform(workspace.get_l2_task_count_ptr() + sm_locality_domain_idx);
++                    const uint32_t peer_l2_idx = load_task_count_uniform(workspace.get_l2_task_count_ptr() + peer_domain);
++                    if (local_l2_idx >= total_local_l2 and peer_l2_idx >= total_local_l2)
++                        break;
++
++                    if (ring_wraps) {
++                        // Ring-wrapping path: CAS-bounded L1/L2 claims keep domains balanced and ring slots released.
++                        const uint32_t pref_l2 = pick_balanced_domain_wrapping<kNumLocalL2>(local_l2_idx, peer_l2_idx, total_local_l2);
++                        const uint32_t next_l2_idx = pref_l2 == sm_locality_domain_idx ? local_l2_idx : peer_l2_idx;
++                        uint32_t cs_l2 = 0, ce_l2 = 0;
++                        get_chunk_range(next_l2_idx / kNumLocalL2, cs_l2, ce_l2);
++                        const uint32_t needed_l1 = ce_l2 * kNumLocalL1;
++
++                        bool l1_ready = true;
++                        #pragma unroll
++                        for (uint32_t step = 0; step < kNumLocalityDomains; ++ step) {
++                            const uint32_t d = step == 0u ? sm_locality_domain_idx : peer_domain;
++                            if (load_task_count_uniform(workspace.get_l1_task_count_ptr() + d) < needed_l1) {
++                                if (try_claim_ring_safe_l1(d, needed_l1, m_block_idx, local_n_cluster_idx, domain_idx))
++                                    return create_task<kNumL1Clusters>(
++                                        BlockPhase::Linear1, m_block_idx, local_n_cluster_idx, domain_idx, L1_SHAPE_N, L1_SHAPE_K);
++                                if (load_task_count_uniform(workspace.get_l1_task_count_ptr() + d) < needed_l1)
++                                    l1_ready = false;
++                            }
++                        }
++                        if (not l1_ready)
++                            continue;
++
++                        const uint32_t limit_l2 = cute::min(total_local_l2, ce_l2 * kNumLocalL2);
++                        if (not try_claim_bounded_task_idx<kNumL2Clusters>(
++                                workspace.get_l2_task_count_ptr(), pref_l2, limit_l2, m_block_idx, local_n_cluster_idx, domain_idx))
++                            continue;
++                    } else {
++                        // Non-wrapping fast path: ring reuse cannot occur; drain lagging L1 ahead of L2 race margin
++                        // and use single-instruction hardware atomic_add to preserve peak bandwidth.
++                        constexpr uint32_t kL2RaceBlocks = math::constexpr_ceil_div(kNumSMs / 2u, kNumLocalL2);
++                        const uint32_t pref_l2 = (local_l2_idx >= total_local_l2 or
++                            (peer_l2_idx < total_local_l2 and local_l2_idx > peer_l2_idx and
++                             (local_l2_idx - peer_l2_idx) >= kSwizzleGroupM * kNumLocalL2))
++                            ? peer_domain : sm_locality_domain_idx;
++                        const uint32_t next_l2_idx = pref_l2 == sm_locality_domain_idx ? local_l2_idx : peer_l2_idx;
++                        const uint32_t next_l2_m = next_l2_idx / kNumLocalL2;
++                        const uint32_t needed_l1 = cute::min(num_total_m_blocks, next_l2_m + kSwizzleGroupM + kL2RaceBlocks) * kNumLocalL1;
++                        #pragma unroll
++                        for (uint32_t step = 0; step < kNumLocalityDomains; ++ step) {
++                            const uint32_t d = step == 0u ? sm_locality_domain_idx : peer_domain;
++                            if (load_task_count_uniform(workspace.get_l1_task_count_ptr() + d) < needed_l1 and
++                                get_next_task_idx<kNumL1Clusters>(workspace.get_l1_task_count_ptr(), d, num_total_m_blocks,
++                                                                  m_block_idx, local_n_cluster_idx, domain_idx)) {
++                                return create_task<kNumL1Clusters>(
++                                    BlockPhase::Linear1, m_block_idx, local_n_cluster_idx, domain_idx, L1_SHAPE_N, L1_SHAPE_K);
++                            }
++                        }
++                        if (not get_next_task_idx<kNumL2Clusters>(
++                                workspace.get_l2_task_count_ptr(), pref_l2, num_total_m_blocks,
++                                m_block_idx, local_n_cluster_idx, domain_idx)) {
++                            if (load_task_count_uniform(workspace.get_l2_task_count_ptr() + (pref_l2 ^ 1u)) < total_local_l2)
++                                continue;
++                            break;
++                        }
++                    }
++                } else {
++                    if (not get_next_task_idx<kNumL2Clusters>(workspace.get_l2_task_count_ptr(), num_total_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx))
++                        break;
++                }
+ 
+                 // The next task should be L1
+                 if (num_sched_l1_waves != kNumSchedL1WavesDone)
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index 7559860..c566479 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -292,21 +292,25 @@ _WEIGHT_LAYOUTS = {
+     'row_shuffled': 'row_shuffled', 'trtllm': 'row_shuffled',
+     'gate_up_interleaved': 'gate_up_interleaved',
+     'up_gate_block16': 'up_gate_block16',
++    'gate_up_concat': 'gate_up_concat',
+ }
+ 
+ 
+ def _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights) -> str:
+     # Row orders are spelled out on `MegaMoEWeightLayout` (`common/types.cuh`).
+     # `gate_up_block8`: `transform_weights_for_mega_moe` output; supports shared experts.
+-    # `row_shuffled`: TRT-LLM / FlashInfer `shuffle_matrix_a` order, CUTLASS 128x4-atom SFs; NVFP4 or BF16.
++    # `row_shuffled`: TRT-LLM / FlashInfer `shuffle_matrix_a` order, CUTLASS 128x4-atom SFs; NVFP4, FP8xFP8
++    # (FlashInfer trtllm-gen MXFP8 MoE weights, uint8 UE8M0 SFs) or BF16.
+     # `gate_up_interleaved`: L1 gate/up rows interleaved per row, unpacked `[E, N, K]` weights,
+     # CUTLASS 128x4-atom SFs (`[E][N / 128][K / (4 * gran_k)][128 words]`); NVFP4 or FP8xFP8.
+     # `up_gate_block16`: as `gate_up_interleaved`, with L1 rows in 16-row blocks of up then gate
+     # (FlashInfer CuTe DSL swap-AB MoE order); NVFP4 or FP8xFP8.
++    # `gate_up_concat`: checkpoint `[gate; up]` L1 and plain L2 weights, SFs as `gate_up_block8`; FP8xFP8 (supports shared experts).
+     if weight_layout not in _WEIGHT_LAYOUTS:
+         raise ValueError(f'Unsupported MegaMoE weight layout: {weight_layout!r}')
+     weight_layout = _WEIGHT_LAYOUTS[weight_layout]
+-    if weight_layout != 'gate_up_block8' and (shared_l1_weights is not None or shared_l2_weights is not None):
++    if weight_layout not in ('gate_up_block8', 'gate_up_concat') and \
++            (shared_l1_weights is not None or shared_l2_weights is not None):
+         raise ValueError(f'{weight_layout} weight layout does not support shared experts')
+     return weight_layout
+ 
+@@ -412,8 +416,10 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)
+     if activation == 'relu2' and weight_layout != 'gate_up_block8':
+         raise ValueError('ReLU2 requires gate_up_block8 weight layout')
+-    if weight_layout == 'row_shuffled' and sym_buffer.mma_type != 'nvfp4xnvfp4':
+-        raise ValueError('Row-shuffled (TRT-LLM) weights require NVFP4 MMA')
++    if weight_layout == 'row_shuffled' and sym_buffer.mma_type not in ('nvfp4xnvfp4', 'fp8xfp8'):
++        raise ValueError('Row-shuffled (TRT-LLM) weights require NVFP4 or FP8xFP8 MMA')
++    if weight_layout == 'gate_up_concat' and sym_buffer.mma_type != 'fp8xfp8':
++        raise ValueError('Gate/up concatenated weights require FP8xFP8 MMA')
+     if weight_layout in ('gate_up_interleaved', 'up_gate_block16') and sym_buffer.mma_type not in ('nvfp4xnvfp4', 'fp8xfp8'):
+         raise ValueError('Gate/up interleaved weights require NVFP4 or FP8xFP8 MMA')
+     if post_expert_norm_weight is not None and post_expert_norm_weight.dim() == 2:
+@@ -540,8 +546,8 @@ def bf16_mega_moe(y: torch.Tensor,
+                   post_expert_norm_eps: float = 1e-6,
+                   post_expert_norm_weight_first: bool = False):
+     weight_layout = _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights)
+-    if weight_layout in ('gate_up_interleaved', 'up_gate_block16'):
+-        raise ValueError('Gate/up interleaved weights require NVFP4 or FP8xFP8 MMA')
++    if weight_layout in ('gate_up_interleaved', 'up_gate_block16', 'gate_up_concat'):
++        raise ValueError(f'{weight_layout} weights require NVFP4 or FP8xFP8 MMA')
+     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)
+     _C.bf16_mega_moe(
+         y,

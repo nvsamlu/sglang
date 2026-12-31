@@ -1,0 +1,564 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: idxk-1 <idxk-1@localhost>
+Date: Mon, 28 Dec 2026 17:54:42 -0800
+Subject: [PATCH 5/7] idxk-1 single-pass indexer logits: legacy paged MQA
+ logits single-pass path for H32 x D128 FP8 e4m3 / fp32 logits at next_n 5-8
+ (next_n 1-4 run the stock two-pass code). Header only; bitwise-equal to the
+ two-pass kernel (142/142 check cases: next_n 1-8, B1-8, ctx 4k-500k, ragged).
+ TP16 K5 p90 view -0.17 ms/cycle; DEP32 K7 B4 -0.10..-0.16. Squash of idxk-1
+ branch idxk-1pass 2ac24f1597..777614c (work/idxk/idxk-1pass.patch md5
+ 6668ac677c98e110297c4eec16875589)
+
+---
+ .../legacy/impls/sm100_mqa_logits.cuh         |  43 +-
+ .../impls/sm100_paged_mqa_logits_1pass.cuh    | 479 ++++++++++++++++++
+ 2 files changed, 507 insertions(+), 15 deletions(-)
+ create mode 100644 deep_gemm/include/deep_gemm/legacy/impls/sm100_paged_mqa_logits_1pass.cuh
+
+diff --git a/deep_gemm/include/deep_gemm/legacy/impls/sm100_mqa_logits.cuh b/deep_gemm/include/deep_gemm/legacy/impls/sm100_mqa_logits.cuh
+index 801cb8d..8432801 100644
+--- a/deep_gemm/include/deep_gemm/legacy/impls/sm100_mqa_logits.cuh
++++ b/deep_gemm/include/deep_gemm/legacy/impls/sm100_mqa_logits.cuh
+@@ -18,6 +18,7 @@
+ #include <deep_gemm/ptx/utils.cuh>
+ #include <deep_gemm/legacy/scheduler/sm100_mqa_logits.cuh>
+ #include <deep_gemm/legacy/scheduler/sm100_paged_mqa_logits.cuh>
++#include <deep_gemm/legacy/impls/sm100_paged_mqa_logits_1pass.cuh>
+ 
+ // Shared SM100 MQA logits core plus contiguous-KV and paged entries
+ // Both entries use the same q / sf_q / kv / sf_kv / weights TMA signature
+@@ -711,22 +712,34 @@ void sm100_paged_mqa_logits(const uint32_t num_q_tokens_total,
+     static constexpr uint32_t kNumPagesPerSplit = SPLIT_KV / PAGE_KV;
+     DG_STATIC_ASSERT(SPLIT_KV == PAGE_KV * kNumPagesPerSplit, "Invalid split/page size");
+ 
+-    const auto make_scheduler = [&](const uint32_t& sm_idx) {
+-        return sched::SM100PagedMQALogitsScheduler<kTokensPerRequest, kIsContextLens2D, kIsVarlen,
+-                                                   kNumHeads, SPLIT_KV, PAGE_KV, kSplitsPerChunk>(
+-            sm_idx, context_lens, schedule_meta, indices,
+-            block_table, block_table_stride, num_q_tokens_total);
+-    };
++    if constexpr (use_paged_mqa_logits_1pass<kTokensPerRequest, kNumHeads, kHeadDim, kIsMXSF, kIsContextLens2D,
++                                             kIsVarlen, SPLIT_KV, kNumSpecializedThreads, kNumMathThreads,
++                                             qk_dtype_t, logits_dtype_t, reduce_dtype_t>()) {
++        // 32 heads at next_n 5-8: one pass over KV for both 4-token Q-blocks (bitwise-equal logits)
++        using StockSharedStorage = layout::MQALogitsSharedStorage<kNumHeads, kHeadDim, kIsMXSF, BLOCK_Q, SPLIT_KV,
++                                                                  kNumQStages, kNumKVStages, 3, qk_dtype_t, reduce_dtype_t>;
++        sm100_paged_mqa_logits_1pass_impl<kTokensPerRequest, kNumHeads, kHeadDim, PAGE_KV, SPLIT_KV,
++                                          kNumSpecializedThreads, kNumMathThreads, logits_dtype_t, StockSharedStorage>(
++            num_q_tokens_total, logits_stride, block_table_stride, context_lens, logits, block_table, schedule_meta,
++            tensor_map_q, tensor_map_kv, tensor_map_sf_kv, tensor_map_weights);
++    } else {
++        const auto make_scheduler = [&](const uint32_t& sm_idx) {
++            return sched::SM100PagedMQALogitsScheduler<kTokensPerRequest, kIsContextLens2D, kIsVarlen,
++                                                       kNumHeads, SPLIT_KV, PAGE_KV, kSplitsPerChunk>(
++                sm_idx, context_lens, schedule_meta, indices,
++                block_table, block_table_stride, num_q_tokens_total);
++        };
+ 
+-    // Paged uses `kNumSMs = 0`; schedule meta drives the grid stride
+-    sm100_mqa_logits_core_impl<kNumHeads, kHeadDim, kIsMXSF, false, false,
+-                               BLOCK_Q, SPLIT_KV,
+-                               kNumQStages, kNumKVStages, 0,
+-                               kNumSpecializedThreads, kNumMathThreads, qk_dtype_t, logits_dtype_t,
+-                               reduce_dtype_t, decltype(make_scheduler), kNumMathWarpGroups>(
+-        logits_stride, logits,
+-        tensor_map_q, tensor_map_sf_q, tensor_map_kv, tensor_map_sf_kv, tensor_map_weights,
+-        make_scheduler);
++        // Paged uses `kNumSMs = 0`; schedule meta drives the grid stride
++        sm100_mqa_logits_core_impl<kNumHeads, kHeadDim, kIsMXSF, false, false,
++                                   BLOCK_Q, SPLIT_KV,
++                                   kNumQStages, kNumKVStages, 0,
++                                   kNumSpecializedThreads, kNumMathThreads, qk_dtype_t, logits_dtype_t,
++                                   reduce_dtype_t, decltype(make_scheduler), kNumMathWarpGroups>(
++            logits_stride, logits,
++            tensor_map_q, tensor_map_sf_q, tensor_map_kv, tensor_map_sf_kv, tensor_map_weights,
++            make_scheduler);
++    }
+ }
+ 
+ } // namespace deep_gemm::legacy
+diff --git a/deep_gemm/include/deep_gemm/legacy/impls/sm100_paged_mqa_logits_1pass.cuh b/deep_gemm/include/deep_gemm/legacy/impls/sm100_paged_mqa_logits_1pass.cuh
+new file mode 100644
+index 0000000..e21d0b7
+--- /dev/null
++++ b/deep_gemm/include/deep_gemm/legacy/impls/sm100_paged_mqa_logits_1pass.cuh
+@@ -0,0 +1,479 @@
++#pragma once
++
++// Single-pass SM100 paged MQA logits for 32 heads x 128 dim FP8 at next_n 5-8 (MTP verify K4-K7).
++//
++// The shared core (sm100_mqa_logits_core_impl) fixes BLOCK_Q = 128 / num_heads = 4 tokens for 32 heads, so
++// next_n 5-8 runs two Q-blocks and its paged scheduler walks chunk-outer / Q-block-inner: every KV split is
++// TMA-loaded and multiplied once per Q-block. This path keeps the host side (descriptors, schedule metadata, launch
++// shape) unchanged and instead:
++//   - holds all next_n tokens of a request in one Q stage (two 4-token TMA boxes of the host descriptor),
++//   - loads every KV split once and issues 4 MMA units on it: KV row tile r (rows r * 128 + [0, 128)) x token group
++//     g (the shared core's own Q-block split of next_n), each M128 x N(tokens * 32) x K128 into its own 128-column
++//     TMEM slot; math warpgroup g reduces token group g for both row tiles (its weights stay in registers),
++//   - reduces every (KV row, token) with the exact per-element code of the shared core (ReLU-weighted FP32 head sum in
++//     the same order, same KV-scale multiply), so logits are bitwise equal to the two-pass kernel.
++// Selected at compile time by `use_paged_mqa_logits_1pass`; every other instantiation keeps the shared core.
++
++#include <cutlass/arch/reg_reconfig.h>
++
++#include <cute/arch/cluster_sm90.hpp>
++#include <cute/arch/copy_sm90_desc.hpp>
++
++#include <deep_gemm/common/cute_tie.cuh>
++#include <deep_gemm/common/math.cuh>
++#include <deep_gemm/common/ring_pipeline.cuh>
++#include <deep_gemm/common/tma_copy.cuh>
++#include <deep_gemm/common/utils.cuh>
++#include <deep_gemm/mma/sm100.cuh>
++#include <deep_gemm/ptx/ld_st.cuh>
++#include <deep_gemm/ptx/tcgen05.cuh>
++#include <deep_gemm/ptx/utils.cuh>
++
++namespace deep_gemm::legacy {
++
++template <uint32_t kNextN, uint32_t kNumHeads, uint32_t kHeadDim,
++          bool kIsMXSF, bool kIsContextLens2D, bool kIsVarlen,
++          uint32_t SPLIT_KV, uint32_t kNumSpecializedThreads, uint32_t kNumMathThreads,
++          typename qk_dtype_t, typename logits_dtype_t, typename reduce_dtype_t>
++CUTLASS_HOST_DEVICE constexpr bool use_paged_mqa_logits_1pass() {
++    return kNextN > 4 and kNextN <= 8 and kNumHeads == 32 and kHeadDim == 128 and
++        not kIsMXSF and kIsContextLens2D and not kIsVarlen and SPLIT_KV == 256 and
++        kNumSpecializedThreads == 128 and kNumMathThreads == 256 and
++        cute::is_same_v<qk_dtype_t, cutlass::float_e4m3_t> and
++        cute::is_same_v<logits_dtype_t, float> and cute::is_same_v<reduce_dtype_t, float>;
++}
++
++namespace layout {
++
++template <uint32_t kNumHeads, uint32_t kHeadDim, uint32_t SPLIT_KV,
++          uint32_t kNumQTokens, uint32_t kNumQStages, uint32_t kNumKVStages, uint32_t kNumTmemSlots>
++struct PagedMQALogits1PassSharedStorage {
++    using Barrier = cutlass::arch::ClusterTransactionBarrier;
++    // One 8-row x 128-byte swizzle atom
++    static constexpr uint32_t kSwizzleAlignment = 8 * kHeadDim;
++    static constexpr uint32_t kNumQBytesPerStage = kNumQTokens * kNumHeads * kHeadDim;
++    static constexpr uint32_t kNumKVBytesPerStage = SPLIT_KV * kHeadDim;
++    DG_STATIC_ASSERT(kNumQBytesPerStage % kSwizzleAlignment == 0 and kNumKVBytesPerStage % kSwizzleAlignment == 0,
++                     "Unaligned TMA swizzling");
++
++    alignas(kSwizzleAlignment) cutlass::float_e4m3_t smem_q[kNumQStages][kNumQBytesPerStage];
++    alignas(kSwizzleAlignment) cutlass::float_e4m3_t smem_kv[kNumKVStages][kNumKVBytesPerStage];
++    alignas(128) float smem_sf_kv[kNumKVStages][SPLIT_KV];
++    alignas(128) float smem_weights[kNumQStages][kNumQTokens * kNumHeads];
++    Barrier full_q_barriers[kNumQStages];
++    Barrier empty_q_barriers[kNumQStages];
++    Barrier full_kv_barriers[kNumKVStages];
++    Barrier empty_kv_barriers[kNumKVStages];
++    Barrier full_tmem_barriers[kNumTmemSlots];
++    Barrier empty_tmem_barriers[kNumTmemSlots];
++    uint32_t tmem_ptr_in_smem;
++};
++
++} // namespace layout
++
++namespace sched {
++
++// Same work partition as `SM100PagedMQALogitsScheduler` (schedule metadata = per-SM (q_token, kv_split) starts), but
++// one task per (request, all of this SM's splits of it): there is a single Q-block per request.
++template <uint32_t kNextN, uint32_t SPLIT_KV, uint32_t PAGE_KV>
++struct SM100PagedMQALogits1PassScheduler {
++    const uint32_t* context_lens;
++    uint32_t num_q_tokens_total;
++    uint32_t end_q_token_idx, end_kv_split_idx;
++    uint32_t cur_q_token_idx, cur_kv_split_base;
++    bool done;
++
++    CUTLASS_DEVICE SM100PagedMQALogits1PassScheduler(const uint32_t& sm_idx,
++                                                     const uint32_t* context_lens,
++                                                     const uint32_t* schedule_meta,
++                                                     const uint32_t& num_q_tokens_total) {
++        this->context_lens = context_lens;
++        this->num_q_tokens_total = num_q_tokens_total;
++        const auto start = reinterpret_cast<const uint2*>(schedule_meta)[sm_idx];
++        const auto end = reinterpret_cast<const uint2*>(schedule_meta)[sm_idx + 1];
++        end_q_token_idx = end.x;
++        end_kv_split_idx = end.y;
++        cur_q_token_idx = start.x;
++        cur_kv_split_base = start.y;
++        done = (start.x >= num_q_tokens_total) or
++               (start.x == end_q_token_idx and start.y >= end_kv_split_idx);
++    }
++
++    // Emits the request's first token row, its first split, its number of splits and its page count
++    CUTLASS_DEVICE bool next_task(uint32_t& q_token_base, uint32_t& kv_split_base, uint32_t& num_kv_splits,
++                                  uint32_t& num_kv_pages) {
++        if (done)
++            return false;
++        // 2D context lengths: the request's length is its last token's
++        const uint32_t context_len = context_lens[cur_q_token_idx + kNextN - 1];
++        const uint32_t upper = (cur_q_token_idx == end_q_token_idx) ? end_kv_split_idx
++                                                                    : math::ceil_div(context_len, SPLIT_KV);
++        q_token_base = cur_q_token_idx;
++        kv_split_base = cur_kv_split_base;
++        num_kv_splits = upper - cur_kv_split_base;
++        num_kv_pages = math::ceil_div(context_len, PAGE_KV);
++
++        // Advance to the next request, owned from split 0
++        if (cur_q_token_idx == end_q_token_idx) {
++            done = true;
++        } else {
++            const uint32_t next_q_token = cur_q_token_idx + kNextN;
++            cur_kv_split_base = 0;
++            if (next_q_token >= num_q_tokens_total) {
++                done = true;
++            } else {
++                cur_q_token_idx = next_q_token;
++                if (cur_q_token_idx == end_q_token_idx and end_kv_split_idx == 0)
++                    done = true;
++            }
++        }
++        return true;
++    }
++};
++
++} // namespace sched
++
++template <uint32_t kNextN, uint32_t kNumHeads, uint32_t kHeadDim, uint32_t PAGE_KV,
++          uint32_t SPLIT_KV, uint32_t kNumSpecializedThreads, uint32_t kNumMathThreads,
++          typename logits_dtype_t, typename StockSharedStorage,
++          uint32_t kNumQStages = 2, uint32_t kNumKVStages = 4>
++CUTLASS_DEVICE void sm100_paged_mqa_logits_1pass_impl(const uint32_t num_q_tokens_total,
++                                                      const uint32_t logits_stride,
++                                                      const uint32_t block_table_stride,
++                                                      const uint32_t* context_lens,
++                                                      logits_dtype_t* logits,
++                                                      const uint32_t* block_table,
++                                                      const uint32_t* schedule_meta,
++                                                      const cute::TmaDescriptor& tensor_map_q,
++                                                      const cute::TmaDescriptor& tensor_map_kv,
++                                                      const cute::TmaDescriptor& tensor_map_sf_kv,
++                                                      const cute::TmaDescriptor& tensor_map_weights) {
++    // Host geometry (unchanged): Q box = 4 tokens x 32 heads rows x 128 bytes, weights box = 4 rows x 32 floats
++    static constexpr uint32_t BLOCK_Q = 128 / kNumHeads;
++    static constexpr uint32_t kNumQTokens = 2 * BLOCK_Q;
++    // Token groups = the shared core's Q-blocks (`RequestInfo::get_q_block_span` with 2 blocks)
++    static constexpr uint32_t kNumTokens0 = kNextN / 2 + kNextN % 2;
++    static constexpr uint32_t kNumTokens1 = kNextN / 2;
++    static constexpr uint32_t kTokenOffset1 = kNumTokens0;
++    static constexpr uint32_t kNumMathWarpGroups = kNumMathThreads / 128;
++    static constexpr uint32_t kSpecWarpStart = kNumMathWarpGroups * 4;
++    static constexpr uint32_t UMMA_M = 128;
++    static constexpr uint32_t UMMA_K = 32;
++    static constexpr uint32_t UMMA_N0 = kNumTokens0 * kNumHeads;
++    static constexpr uint32_t UMMA_N1 = kNumTokens1 * kNumHeads;
++    static constexpr uint32_t kNumTmemSlots = 2 * kNumMathWarpGroups;
++    static constexpr uint32_t kNumTmemSlotCols = 128;
++    static constexpr uint32_t kNumTmemCols = kNumTmemSlots * kNumTmemSlotCols;
++    static constexpr uint32_t kNumPagesPerSplit = SPLIT_KV / PAGE_KV;
++    static constexpr uint32_t kNumWeightElementsPerRow = kNumHeads;
++    static constexpr uint32_t SMEM_Q_BOX_BYTES = BLOCK_Q * kNumHeads * kHeadDim;
++    static constexpr uint32_t SMEM_WEIGHT_BOX_BYTES = BLOCK_Q * kNumWeightElementsPerRow * sizeof(float);
++    static constexpr uint32_t SMEM_KV_SIZE_PER_STAGE = SPLIT_KV * kHeadDim;
++    static constexpr uint32_t SMEM_SF_KV_SIZE_PER_STAGE = SPLIT_KV * sizeof(float);
++
++    DG_STATIC_ASSERT(kNumHeads == 32 and kHeadDim == 128, "Single-pass path is specialized for 32 x 128");
++    DG_STATIC_ASSERT(kNextN > BLOCK_Q and kNextN <= kNumQTokens, "Single-pass path needs 5-8 tokens");
++    DG_STATIC_ASSERT(kNumSpecializedThreads == 128 and kNumMathWarpGroups == 2, "Invalid threads");
++    DG_STATIC_ASSERT(SPLIT_KV == kNumMathWarpGroups * UMMA_M, "Invalid `SPLIT_KV`");
++    DG_STATIC_ASSERT(SPLIT_KV == PAGE_KV * kNumPagesPerSplit and kNumPagesPerSplit <= 32, "Invalid page size");
++    DG_STATIC_ASSERT(kNumTokens0 <= BLOCK_Q and kNumTokens1 <= BLOCK_Q and kNumTokens1 >= kNumTokens0 - 1, "Invalid groups");
++    DG_STATIC_ASSERT(UMMA_N0 % 16 == 0 and UMMA_N1 % 16 == 0 and UMMA_N0 <= kNumTmemSlotCols, "Invalid N");
++    DG_STATIC_ASSERT(kNumTmemCols == 512, "Invalid TMEM columns");
++
++    using SharedStorage = layout::PagedMQALogits1PassSharedStorage<kNumHeads, kHeadDim, SPLIT_KV, kNumQTokens,
++                                                                   kNumQStages, kNumKVStages, kNumTmemSlots>;
++    // The host launches with the shared core's storage size
++    DG_STATIC_ASSERT(sizeof(SharedStorage) <= sizeof(StockSharedStorage), "Shared memory exceeds the launch size");
++    extern __shared__ __align__(SharedStorage::kSwizzleAlignment) uint8_t smem_buffer[];
++    auto& smem = *reinterpret_cast<SharedStorage*>(smem_buffer);
++
++    const auto sm_idx = blockIdx.x;
++    const auto warp_idx = cutlass::canonical_warp_idx_sync();
++    const auto lane_idx = ptx::get_lane_idx();
++
++    if (warp_idx == kSpecWarpStart) {
++        cute::prefetch_tma_descriptor(&tensor_map_q);
++        cute::prefetch_tma_descriptor(&tensor_map_weights);
++        cute::prefetch_tma_descriptor(&tensor_map_kv);
++        cute::prefetch_tma_descriptor(&tensor_map_sf_kv);
++    }
++
++    if (warp_idx == kSpecWarpStart + 1 and cute::elect_one_sync()) {
++        #pragma unroll
++        for (uint32_t i = 0; i < kNumQStages; ++ i) {
++            smem.full_q_barriers[i].init(1);
++            smem.empty_q_barriers[i].init(kNumMathThreads + 32);
++        }
++        #pragma unroll
++        for (uint32_t i = 0; i < kNumKVStages; ++ i) {
++            smem.full_kv_barriers[i].init(1);
++            smem.empty_kv_barriers[i].init(kNumMathThreads);
++        }
++        #pragma unroll
++        for (uint32_t i = 0; i < kNumTmemSlots; ++ i) {
++            smem.full_tmem_barriers[i].init(1);
++            smem.empty_tmem_barriers[i].init(128);
++        }
++        cutlass::arch::fence_barrier_init();
++    }
++    __syncwarp();
++
++    if (warp_idx == kSpecWarpStart + 2)
++        cute::TMEM::Allocator1Sm().allocate(kNumTmemCols, &smem.tmem_ptr_in_smem);
++    __syncthreads();
++
++    RingPipeline<kNumQStages> q_pipeline;
++    RingPipeline<kNumKVStages> kv_pipeline;
++
++    constexpr uint32_t kNumSpecializedRegisters = 56;
++    constexpr uint32_t kNumMathRegisters = 224;
++
++    const auto make_scheduler = [&]() {
++        return sched::SM100PagedMQALogits1PassScheduler<kNextN, SPLIT_KV, PAGE_KV>(
++            sm_idx, context_lens, schedule_meta, num_q_tokens_total);
++    };
++
++    cudaGridDependencySynchronize();
++
++    if (warp_idx == kSpecWarpStart) {
++        // Q + weights producer: both 4-token boxes into one stage
++        cutlass::arch::warpgroup_reg_dealloc<kNumSpecializedRegisters>();
++        if (cute::elect_one_sync()) {
++            auto scheduler = make_scheduler();
++            uint32_t q_token_base, kv_split_base, num_kv_splits, num_kv_pages;
++            while (scheduler.next_task(q_token_base, kv_split_base, num_kv_splits, num_kv_pages)) {
++                CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
++                smem.empty_q_barriers[q_stage_idx].wait(q_phase ^ 1);
++                #pragma unroll
++                for (uint32_t b = 0; b < 2; ++ b) {
++                    tma::copy<kHeadDim, BLOCK_Q * kNumHeads, 0>(
++                        &tensor_map_q, &smem.full_q_barriers[q_stage_idx],
++                        smem.smem_q[q_stage_idx] + b * SMEM_Q_BOX_BYTES, 0, (q_token_base + b * kTokenOffset1) * kNumHeads);
++                    tma::copy<kNumWeightElementsPerRow, BLOCK_Q, 0>(
++                        &tensor_map_weights, &smem.full_q_barriers[q_stage_idx],
++                        smem.smem_weights[q_stage_idx] + b * BLOCK_Q * kNumWeightElementsPerRow, 0,
++                        q_token_base + b * kTokenOffset1);
++                }
++                smem.full_q_barriers[q_stage_idx].arrive_and_expect_tx(2 * (SMEM_Q_BOX_BYTES + SMEM_WEIGHT_BOX_BYTES));
++            }
++        }
++        __syncwarp();
++    } else if (warp_idx == kSpecWarpStart + 1) {
++        // KV producer: each split once
++        cutlass::arch::warpgroup_reg_dealloc<kNumSpecializedRegisters>();
++        auto scheduler = make_scheduler();
++        uint32_t cached_kv_page_base = 0;
++        uint32_t cached_kv_page_coord = 0;
++        uint32_t q_token_base, kv_split_base, num_kv_splits, num_kv_pages;
++        while (scheduler.next_task(q_token_base, kv_split_base, num_kv_splits, num_kv_pages)) {
++            const auto block_table_offset = (q_token_base / kNextN) * static_cast<uint64_t>(block_table_stride);
++            cached_kv_page_base = cute::numeric_limits<uint32_t>::max();
++            #pragma unroll 1
++            for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++ kv_split_idx) {
++                const uint32_t kv_page_base = (kv_split_base + kv_split_idx) * kNumPagesPerSplit;
++                if (kv_page_base < cached_kv_page_base or kv_page_base + kNumPagesPerSplit > cached_kv_page_base + 32) {
++                    cached_kv_page_base = (kv_page_base / 32) * 32;
++                    const uint32_t page_offset = cached_kv_page_base + lane_idx;
++                    cached_kv_page_coord = page_offset < num_kv_pages ? block_table[block_table_offset + page_offset] : 0;
++                }
++
++                CUTE_TIE_DECL(kv_pipeline.advance(), kv_stage_idx, kv_phase);
++                if (cute::elect_one_sync())
++                    smem.empty_kv_barriers[kv_stage_idx].wait(kv_phase ^ 1);
++                __syncwarp();
++
++                int page_coords[kNumPagesPerSplit];
++                #pragma unroll
++                for (uint32_t page_idx = 0; page_idx < kNumPagesPerSplit; ++ page_idx) {
++                    const auto src_lane = static_cast<int>(kv_page_base - cached_kv_page_base + page_idx);
++                    page_coords[page_idx] = __shfl_sync(0xffffffff, cached_kv_page_coord, src_lane);
++                }
++
++                if (cute::elect_one_sync()) {
++                    #pragma unroll
++                    for (uint32_t page_idx = 0; page_idx < kNumPagesPerSplit; ++ page_idx) {
++                        tma::copy<kHeadDim, PAGE_KV, 0, cutlass::float_e4m3_t, true>(
++                            &tensor_map_kv, &smem.full_kv_barriers[kv_stage_idx],
++                            smem.smem_kv[kv_stage_idx] + page_idx * PAGE_KV * kHeadDim,
++                            0, 0, 1, page_coords[page_idx]);
++                        tma::copy<PAGE_KV, 1, 0>(&tensor_map_sf_kv, &smem.full_kv_barriers[kv_stage_idx],
++                                                 smem.smem_sf_kv[kv_stage_idx] + page_idx * PAGE_KV,
++                                                 0, page_coords[page_idx]);
++                    }
++                    smem.full_kv_barriers[kv_stage_idx].arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_SF_KV_SIZE_PER_STAGE);
++                }
++                __syncwarp();
++            }
++        }
++    } else if (warp_idx == kSpecWarpStart + 2) {
++        // MMA issuer: per split, row tile r outer, token group g inner; unit (r, g) into TMEM slot g * 2 + r
++        cutlass::arch::warpgroup_reg_dealloc<kNumSpecializedRegisters>();
++        DG_TRAP_ONLY_DEVICE_ASSERT(ptx::ld_shared(&smem.tmem_ptr_in_smem) == 0);
++
++        auto instr_desc_0 = cute::UMMA::make_instr_desc<cutlass::float_e4m3_t, cutlass::float_e4m3_t, float,
++                                                         UMMA_M, UMMA_N0, cute::UMMA::Major::K, cute::UMMA::Major::K>();
++        auto instr_desc_1 = cute::UMMA::make_instr_desc<cutlass::float_e4m3_t, cutlass::float_e4m3_t, float,
++                                                         UMMA_M, UMMA_N1, cute::UMMA::Major::K, cute::UMMA::Major::K>();
++        const auto runtime_instr_desc_0 = cute::UMMA::make_runtime_instr_desc(instr_desc_0);
++        const auto runtime_instr_desc_1 = cute::UMMA::make_runtime_instr_desc(instr_desc_1);
++
++        auto scheduler = make_scheduler();
++        uint32_t tmem_phase = 0;
++        uint32_t q_token_base, kv_split_base, num_kv_splits, num_kv_pages;
++        while (scheduler.next_task(q_token_base, kv_split_base, num_kv_splits, num_kv_pages)) {
++            CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
++            smem.full_q_barriers[q_stage_idx].wait(q_phase);
++
++            for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++ kv_split_idx) {
++                CUTE_TIE_DECL(kv_pipeline.advance(), kv_stage_idx, kv_phase);
++                smem.full_kv_barriers[kv_stage_idx].wait(kv_phase);
++
++                if (cute::elect_one_sync()) {
++                    #pragma unroll
++                    for (uint32_t r = 0; r < kNumMathWarpGroups; ++ r) {
++                        #pragma unroll
++                        for (uint32_t g = 0; g < 2; ++ g) {
++                            smem.empty_tmem_barriers[g * 2 + r].wait(tmem_phase ^ 1);
++                            ptx::tcgen05_after_thread_sync();
++                            #pragma unroll
++                            for (uint32_t k = 0; k < kHeadDim / UMMA_K; ++ k) {
++                                auto a_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, 0, kHeadDim, kHeadDim>(
++                                    smem.smem_kv[kv_stage_idx], r * UMMA_M, k * UMMA_K);
++                                auto b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, 0, kHeadDim, kHeadDim>(
++                                    smem.smem_q[q_stage_idx], g * BLOCK_Q * kNumHeads, k * UMMA_K);
++                                ptx::SM100_MMA_F8F6F4_SS::fma(a_desc, b_desc, (g * 2 + r) * kNumTmemSlotCols, k,
++                                                              g == 0 ? runtime_instr_desc_0 : runtime_instr_desc_1);
++                            }
++                            ptx::umma_arrive_no_elect(smem.full_tmem_barriers[g * 2 + r]);
++                        }
++                    }
++                }
++                __syncwarp();
++                tmem_phase ^= 1;
++            }
++            smem.empty_q_barriers[q_stage_idx].arrive();
++        }
++    } else if (warp_idx == kSpecWarpStart + 3) {
++        cutlass::arch::warpgroup_reg_dealloc<kNumSpecializedRegisters>();
++    } else if (warp_idx < kSpecWarpStart) {
++        cutlass::arch::warpgroup_reg_alloc<kNumMathRegisters>();
++
++        const auto math_warpgroup_idx = warp_idx / 4;
++        // TMEM lane = KV row within a 128-row tile
++        const auto tile_row_idx = (warp_idx % 4) * 32 + lane_idx;
++        uint32_t q_token_base_math = 0;
++
++        float weights[BLOCK_Q][kNumHeads];
++        // Double-buffered per-token accumulators: the next token's TMEM load overlaps this token's reduction
++        float accum[2][kNumHeads];
++
++        // Per-element reduction: verbatim the shared core's FP32 path
++        const auto reduce = [&](const float* acc, const uint32_t& i) -> float {
++            auto sum_0 = make_float2(0, 0);
++            auto sum_1 = make_float2(0, 0);
++            const auto transform = [&](const uint32_t& j, const float2& sum) {
++                auto a_0 = make_float2(acc[j], acc[j + 1]);
++                auto a_1 = make_float2(fabsf(acc[j]), fabsf(acc[j + 1]));
++                auto b = make_float2(weights[i][j], weights[i][j + 1]);
++                return __ffma2_rn(__fadd2_rn(a_0, a_1), b, sum);
++            };
++            #pragma unroll
++            for (uint32_t j = 0; j < kNumHeads; j += 4) {
++                sum_0 = transform(j, sum_0);
++                sum_1 = transform(j + 2, sum_1);
++            }
++            auto sum = __fadd2_rn(sum_0, sum_1);
++            return (sum.x + sum.y) / 2;
++        };
++
++        // `tcgen05.wait::ld`, then tie the destination registers to it so no use is scheduled above the wait
++        const auto tmem_load_wait = [&](float* acc) {
++            cutlass::arch::fence_view_async_tmem_load();
++            #pragma unroll
++            for (uint32_t j = 0; j < kNumHeads; j += 8) {
++                asm volatile("" : "+f"(acc[j + 0]), "+f"(acc[j + 1]), "+f"(acc[j + 2]), "+f"(acc[j + 3]),
++                                  "+f"(acc[j + 4]), "+f"(acc[j + 5]), "+f"(acc[j + 6]), "+f"(acc[j + 7]));
++            }
++        };
++
++        // One TMEM slot (row tile x token group): load token i + 1 while token i reduces; release after the last load
++        const auto process_slot = [&](auto num_tokens_t, const uint32_t& slot, const uint32_t& token_offset,
++                                      const float& scale_kv, const uint32_t& kv_offset) {
++            constexpr uint32_t kNumTokens = decltype(num_tokens_t)::value;
++            ptx::tmem_load_32dp32b<kNumHeads>(slot * kNumTmemSlotCols, reinterpret_cast<uint32_t*>(accum[0]));
++            tmem_load_wait(accum[0]);
++            #pragma unroll
++            for (uint32_t i = 0; i < kNumTokens; ++ i) {
++                if (i + 1 < kNumTokens) {
++                    ptx::tmem_load_32dp32b<kNumHeads>(slot * kNumTmemSlotCols + (i + 1) * kNumHeads,
++                                                      reinterpret_cast<uint32_t*>(accum[(i + 1) & 1]));
++                } else {
++                    ptx::tcgen05_before_thread_sync();
++                    smem.empty_tmem_barriers[slot].arrive();
++                }
++                const float reduced = reduce(accum[i & 1], i);
++                const auto result = static_cast<logits_dtype_t>(reduced * scale_kv);
++                logits[(q_token_base_math + token_offset + i) * static_cast<uint64_t>(logits_stride) + kv_offset] = result;
++                if (i + 1 < kNumTokens)
++                    tmem_load_wait(accum[(i + 1) & 1]);
++            }
++        };
++
++        const auto run = [&](auto num_tokens_t, const uint32_t& group_idx, const uint32_t& token_offset) {
++            constexpr uint32_t kNumTokens = decltype(num_tokens_t)::value;
++            const uint32_t slot_0 = group_idx * 2, slot_1 = group_idx * 2 + 1;
++            auto scheduler = make_scheduler();
++            uint32_t tmem_phase = 0;
++            uint32_t q_token_base, kv_split_base, num_kv_splits, num_kv_pages;
++            while (scheduler.next_task(q_token_base, kv_split_base, num_kv_splits, num_kv_pages)) {
++                CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
++                smem.full_q_barriers[q_stage_idx].wait(q_phase);
++                q_token_base_math = q_token_base;
++
++                const float* smem_weights = smem.smem_weights[q_stage_idx] + group_idx * BLOCK_Q * kNumWeightElementsPerRow;
++                #pragma unroll
++                for (uint32_t i = 0; i < kNumTokens; ++ i) {
++                    #pragma unroll
++                    for (uint32_t j = 0; j < kNumHeads; ++ j)
++                        weights[i][j] = ptx::ld_shared(smem_weights + i * kNumWeightElementsPerRow + j);
++                }
++
++                for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++ kv_split_idx) {
++                    const uint32_t kv_offset = (kv_split_base + kv_split_idx) * SPLIT_KV + tile_row_idx;
++
++                    CUTE_TIE_DECL(kv_pipeline.advance(), kv_stage_idx, kv_phase);
++                    smem.full_kv_barriers[kv_stage_idx].wait(kv_phase);
++                    const float scale_kv_0 = ptx::ld_shared(smem.smem_sf_kv[kv_stage_idx] + tile_row_idx);
++                    const float scale_kv_1 = ptx::ld_shared(smem.smem_sf_kv[kv_stage_idx] + UMMA_M + tile_row_idx);
++
++                    // Row tile 0
++                    smem.full_tmem_barriers[slot_0].wait(tmem_phase);
++                    ptx::tcgen05_after_thread_sync();
++                    process_slot(num_tokens_t, slot_0, token_offset, scale_kv_0, kv_offset);
++
++                    // Row tile 1; this group's MMAs on the KV stage have all committed
++                    smem.full_tmem_barriers[slot_1].wait(tmem_phase);
++                    ptx::tcgen05_after_thread_sync();
++                    cutlass::arch::fence_view_async_shared();
++                    smem.empty_kv_barriers[kv_stage_idx].arrive();
++                    process_slot(num_tokens_t, slot_1, token_offset, scale_kv_1, kv_offset + UMMA_M);
++
++                    tmem_phase ^= 1;
++                }
++
++                cutlass::arch::fence_view_async_shared();
++                smem.empty_q_barriers[q_stage_idx].arrive();
++            }
++        };
++        if (math_warpgroup_idx == 0)
++            run(cute::Int<kNumTokens0>{}, 0, 0);
++        else
++            run(cute::Int<kNumTokens1>{}, 1, kTokenOffset1);
++
++        cutlass::arch::NamedBarrier(kNumMathThreads, 0).sync();
++        if (warp_idx == 0)
++            cute::TMEM::Allocator1Sm().free(0, kNumTmemCols);
++    }
++}
++
++} // namespace deep_gemm::legacy

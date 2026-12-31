@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: idxk-2 <idxk-2@localhost>
+Date: Mon, 28 Dec 2026 21:43:05 -0800
+Subject: [PATCH 6/7] idxk-2: 1pass indexer logits KV / KV-scale TMA loads
+ EVICT_FIRST (DG_IDXK2_KV_EVICT_FIRST, default 1; 0 = previous EVICT_NORMAL).
+ Cache hint only, logits bitwise unchanged (108-case check + graph replay).
+ Keeps the 23 MB of fp32 logits L2-resident for the top-k: GB300 nn8 at 0.72M,
+ logits -1.5..-2.1 us, logits->top-k chain -1.5..-3.4 us/call
+
+---
+ .../impls/sm100_paged_mqa_logits_1pass.cuh      | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/deep_gemm/include/deep_gemm/legacy/impls/sm100_paged_mqa_logits_1pass.cuh b/deep_gemm/include/deep_gemm/legacy/impls/sm100_paged_mqa_logits_1pass.cuh
+index e21d0b7..481e56a 100644
+--- a/deep_gemm/include/deep_gemm/legacy/impls/sm100_paged_mqa_logits_1pass.cuh
++++ b/deep_gemm/include/deep_gemm/legacy/impls/sm100_paged_mqa_logits_1pass.cuh
+@@ -29,6 +29,13 @@
+ #include <deep_gemm/ptx/tcgen05.cuh>
+ #include <deep_gemm/ptx/utils.cuh>
+ 
++// DG_IDXK2_KV_EVICT_FIRST (idxk-2): the KV and KV-scale TMA loads carry EVICT_FIRST. Each split is read once per call,
++// so the 4-byte logits this kernel writes meanwhile stay in L2 for the top-k that reads them next. A cache hint only:
++// the logits are bitwise unchanged. 0 = EVICT_NORMAL (the previous behaviour).
++#ifndef DG_IDXK2_KV_EVICT_FIRST
++#define DG_IDXK2_KV_EVICT_FIRST 1
++#endif
++
+ namespace deep_gemm::legacy {
+ 
+ template <uint32_t kNextN, uint32_t kNumHeads, uint32_t kHeadDim,
+@@ -170,6 +177,8 @@ CUTLASS_DEVICE void sm100_paged_mqa_logits_1pass_impl(const uint32_t num_q_token
+     static constexpr uint32_t SMEM_WEIGHT_BOX_BYTES = BLOCK_Q * kNumWeightElementsPerRow * sizeof(float);
+     static constexpr uint32_t SMEM_KV_SIZE_PER_STAGE = SPLIT_KV * kHeadDim;
+     static constexpr uint32_t SMEM_SF_KV_SIZE_PER_STAGE = SPLIT_KV * sizeof(float);
++    static constexpr uint64_t kKVCacheHint = static_cast<uint64_t>(
++        DG_IDXK2_KV_EVICT_FIRST ? cute::TMA::CacheHintSm100::EVICT_FIRST : cute::TMA::CacheHintSm100::EVICT_NORMAL);
+ 
+     DG_STATIC_ASSERT(kNumHeads == 32 and kHeadDim == 128, "Single-pass path is specialized for 32 x 128");
+     DG_STATIC_ASSERT(kNextN > BLOCK_Q and kNextN <= kNumQTokens, "Single-pass path needs 5-8 tokens");
+@@ -292,13 +301,13 @@ CUTLASS_DEVICE void sm100_paged_mqa_logits_1pass_impl(const uint32_t num_q_token
+                 if (cute::elect_one_sync()) {
+                     #pragma unroll
+                     for (uint32_t page_idx = 0; page_idx < kNumPagesPerSplit; ++ page_idx) {
+-                        tma::copy<kHeadDim, PAGE_KV, 0, cutlass::float_e4m3_t, true>(
++                        tma::copy<kHeadDim, PAGE_KV, 0, cutlass::float_e4m3_t, true, kKVCacheHint>(
+                             &tensor_map_kv, &smem.full_kv_barriers[kv_stage_idx],
+                             smem.smem_kv[kv_stage_idx] + page_idx * PAGE_KV * kHeadDim,
+                             0, 0, 1, page_coords[page_idx]);
+-                        tma::copy<PAGE_KV, 1, 0>(&tensor_map_sf_kv, &smem.full_kv_barriers[kv_stage_idx],
+-                                                 smem.smem_sf_kv[kv_stage_idx] + page_idx * PAGE_KV,
+-                                                 0, page_coords[page_idx]);
++                        tma::copy<PAGE_KV, 1, 0, float, false, kKVCacheHint>(
++                            &tensor_map_sf_kv, &smem.full_kv_barriers[kv_stage_idx],
++                            smem.smem_sf_kv[kv_stage_idx] + page_idx * PAGE_KV, 0, page_coords[page_idx]);
+                     }
+                     smem.full_kv_barriers[kv_stage_idx].arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_SF_KV_SIZE_PER_STAGE);
+                 }

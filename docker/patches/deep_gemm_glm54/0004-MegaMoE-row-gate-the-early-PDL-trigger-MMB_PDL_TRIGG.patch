@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mm-2 <mm2@localhost>
+Date: Mon, 28 Dec 2026 17:46:38 -0800
+Subject: [PATCH 4/7] MegaMoE: row-gate the early PDL trigger
+ (MMB_PDL_TRIGGER_MAX_ROWS 16, runtime num_tokens gate like the direct
+ publish); above 16 rows/rank the dependents launch at grid exit. Scheduling
+ only, outputs unchanged. Fixes the +0.3..+0.5 ms/cycle at 64-128 rows/rank
+ (engine-1 eng-v753-pair).
+
+---
+ .../impls/sm100_fp8_fp4_mega_moe_inference.cuh         | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh
+index 468f6d2..96794ef 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_inference.cuh
+@@ -99,6 +99,13 @@
+ #ifndef MMB_PDL_TRIGGER
+ #define MMB_PDL_TRIGGER 1
+ #endif
++// Runtime row gate of the early trigger (like the direct publish): it fires only when this rank's rows (num_tokens)
++// are <= MMB_PDL_TRIGGER_MAX_ROWS; above that the dependents launch at grid exit as without the trigger. At 64-128
++// rows/rank the early-resident next kernel cost +0.3..+0.5 ms/cycle beside the all-SM MegaMoE (engine-1, DEP4 K7
++// C32/C64). Scheduling only: outputs are unchanged.
++#ifndef MMB_PDL_TRIGGER_MAX_ROWS
++#define MMB_PDL_TRIGGER_MAX_ROWS 16
++#endif
+ #define MMB_TS(slot) do { if (mmb_trace) { uint64_t _mmb_t; \
+     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_mmb_t)); \
+     reinterpret_cast<volatile uint64_t*>(mmb_cfg + 1024)[blockIdx.x * 32 + (slot)] = _mmb_t; } } while (0)
+@@ -751,7 +758,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     // Wait for primary kernel completion
+     cudaGridDependencySynchronize();
+ #if MMB_PDL_TRIGGER
+-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
++    if (num_tokens <= MMB_PDL_TRIGGER_MAX_ROWS)
++        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+ #endif
+     if (threadIdx.x == 0) MMB_TS(1);
+     const uint32_t tmem_base = ptx::ld_shared(&shared_storage.tmem_ptr_in_smem);

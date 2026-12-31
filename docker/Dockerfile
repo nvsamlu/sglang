@@ -30,6 +30,8 @@ ARG GITHUB_ARTIFACTORY=github.com
 ARG INSTALL_FLASHINFER_JIT_CACHE=0
 ARG FLASHINFER_VERSION=0.7.8
 ARG MOONCAKE_VERSION=0.3.14
+ARG NIXL_VERSION=1.6.0
+ARG DYNAMO_VERSION=1.9.0.dev20261214
 ARG MSCCLPP_VERSION=sglang-v0.10.4
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -417,6 +419,8 @@ ARG SGL_VERSION
 ARG USE_LATEST_SGLANG
 ARG GITHUB_ARTIFACTORY
 ARG MOONCAKE_VERSION
+ARG NIXL_VERSION
+ARG DYNAMO_VERSION
 ARG MSCCLPP_VERSION
 # Renamed from NCCL_VERSION: the nvidia/cuda base image sets ENV NCCL_VERSION
 # (Debian apt format, e.g. 2.28.3-1), which shadows a same-named ARG inside RUN.
@@ -552,13 +556,15 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # unconditionally requires nixl-cu12, so install it with --no-deps and pair it
 # with the nixl-cu13 binary to avoid shipping wrong-CUDA libs.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install nixl nixl-cu13 --no-deps \
+    uv pip install "nixl==${NIXL_VERSION}" "nixl-cu13==${NIXL_VERSION}" --no-deps \
     && uv pip install "cuda-python>=13,<14"
 
-# Install the latest available AI Dynamo prerelease from NVIDIA's package index.
+# AI Dynamo from NVIDIA's package index, pinned to the build the GLM-5.4 AgentX
+# configurations were measured with.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --prerelease=allow --index-strategy unsafe-best-match \
-        --extra-index-url https://pypi.nvidia.com/ ai-dynamo
+        --extra-index-url https://pypi.nvidia.com/ \
+        "ai-dynamo==${DYNAMO_VERSION}" "ai-dynamo-runtime==${DYNAMO_VERSION}"
 
 # Install the AWS EFA userspace for NIXL's LIBFABRIC backend, Mooncake's EFA
 # transport and NCCL over aws-ofi-nccl.
@@ -616,12 +622,12 @@ FROM scratch AS mega_source_0
 WORKDIR /src
 
 FROM scratch AS mega_source_1
-ARG SGL_NVIDIA_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
-# Keep the legacy commit argument as a fallback for existing build scripts.
-ARG SGL_NVIDIA_MEGA_COMMIT
-# Explicit REF takes precedence; otherwise use the legacy commit or main.
-ARG SGL_NVIDIA_MEGA_REF=${SGL_NVIDIA_MEGA_COMMIT:-main}
-ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${SGL_NVIDIA_MEGA_REF} /src/
+# GLM-5.4 AgentX (GB300): this branch always builds the Mega commit it was validated
+# with (also in docker/mega-release-ref.txt); SGL_NVIDIA_MEGA_REF and
+# SGL_NVIDIA_MEGA_COMMIT are ignored.
+ARG GLM54_AGENTX_MEGA_REPO="https://github.com/nvsamlu/sgl-nvidia-mega.git"
+ARG GLM54_AGENTX_MEGA_COMMIT=6f09c3a9ad09e8927717842a896f3831092795c7
+ADD --keep-git-dir=true ${GLM54_AGENTX_MEGA_REPO}#${GLM54_AGENTX_MEGA_COMMIT} /src/
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
 
@@ -719,6 +725,27 @@ RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
         && cd / \
         && python3 -c "from importlib.metadata import entry_points; assert any(e.name == 'nvidia_megakernel' for e in entry_points(group='sglang.srt.plugins')), 'sgl-nvidia-mega plugin not registered'"; \
     fi
+
+# GLM-5.4 AgentX (GB300): sgl-deep-gemm built from DeepGEMM v0.3.0 plus
+# docker/patches/deep_gemm_glm54 (MegaMoE low-M combine and expert-count publish,
+# single-pass indexer logits), replacing the 0.3.0 wheel. The JIT headers ship in the
+# wheel, so the patched kernels are what the server compiles.
+ARG GITHUB_ARTIFACTORY
+ARG GLM54_DEEPGEMM_REF=v0.3.0
+ARG GLM54_DEEPGEMM_VERSION=0.3.0+glm54.agentx
+COPY docker/patches/deep_gemm_glm54 /tmp/deep_gemm_glm54
+RUN --mount=type=cache,target=/root/.cache/uv \
+    set -eux; \
+    git clone --recursive --depth 1 --branch "${GLM54_DEEPGEMM_REF}" \
+        "https://${GITHUB_ARTIFACTORY:-github.com}/sgl-project/DeepGEMM.git" /tmp/deepgemm; \
+    cd /tmp/deepgemm; \
+    for p in /tmp/deep_gemm_glm54/*.patch; do git apply "$p"; done; \
+    printf '%s' "${GLM54_DEEPGEMM_VERSION}" > sgl_deep_gemm/VERSION; \
+    bash build_sgl_deep_gemm.sh; \
+    uv pip install --no-deps --reinstall dist/*.whl; \
+    cd /; \
+    rm -rf /tmp/deepgemm /tmp/deep_gemm_glm54; \
+    python3 -c "import importlib.metadata as m; v = m.version('sgl-deep-gemm'); assert v == '${GLM54_DEEPGEMM_VERSION}', v"
 
 # MiniMax MSA (https://github.com/MiniMax-AI/MSA, MIT), editable because prefill compiles
 # against its CUTLASS submodule; installed last so nothing overwrites its top-level packages.
