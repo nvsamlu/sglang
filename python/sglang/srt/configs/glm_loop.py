@@ -367,6 +367,14 @@ class GlmLoopTextConfig(PretrainedConfig):
     def is_kda_layer(self, layer_idx: int) -> bool:
         return False
 
+    @property
+    def linear_layer_ids(self) -> List[int]:
+        return []
+
+    @property
+    def full_attention_layer_ids(self) -> List[int]:
+        return list(range(self.num_hidden_layers))
+
 
 class GlmLoopVisionConfig(PretrainedConfig):
     """The LoopLM vision tower, built as GLM-5-Next's."""
