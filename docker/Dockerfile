@@ -736,6 +736,10 @@ ARG GLM54_DEEPGEMM_VERSION=0.3.0+glm54.agentx
 COPY docker/patches/deep_gemm_glm54 /tmp/deep_gemm_glm54
 RUN --mount=type=cache,target=/root/.cache/uv \
     set -eux; \
+    # DeepJIT's exception handling includes elfutils/libdwfl.h.
+    apt-get update; \
+    apt-get install -y --no-install-recommends libdw-dev libelf-dev; \
+    rm -rf /var/lib/apt/lists/*; \
     git clone --recursive --depth 1 --branch "${GLM54_DEEPGEMM_REF}" \
         "https://${GITHUB_ARTIFACTORY:-github.com}/sgl-project/DeepGEMM.git" /tmp/deepgemm; \
     cd /tmp/deepgemm; \
