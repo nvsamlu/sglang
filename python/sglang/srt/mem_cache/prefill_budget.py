@@ -244,6 +244,9 @@ class PrefillBudget:
         # rest (later passes write it); `without_chunk_rest` admits around it.
         self.chunk_rest_tokens = 0
 
+        self._pricing_match: Optional[MatchScope] = None
+        self._total_window: Optional[str] = None
+
     @contextmanager
     def without_chunk_rest(self):
         """Price the admissions inside against a total without the resumed chunked
@@ -256,9 +259,6 @@ class PrefillBudget:
             yield
         finally:
             self.total_offset += rest
-
-        self._pricing_match: Optional[MatchScope] = None
-        self._total_window: Optional[str] = None
 
     @contextmanager
     def pricing_match(self, match: "MatchScope") -> Iterator[None]:
